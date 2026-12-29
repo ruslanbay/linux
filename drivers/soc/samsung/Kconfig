@@ -104,6 +104,18 @@ config S9P_ACPM
 	  power-cycles the touch controller's rails (LDO35, LDO43), which the
 	  previous kernel leaves off, and reprobes the S6SY761 until it binds.
 
+config EXYNOS9810_MFC_PD
+	tristate "Exynos 9810 MFC (video codec) power domain"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on ARM64 && PM_GENERIC_DOMAINS && OF
+	help
+	  The power domain of the Exynos 9810's MFC video decoder and encoder
+	  and its two SysMMUs (Galaxy S9, S9+, Note9). Besides the PMU write,
+	  it does what Samsung's kernel does around the domain: the EL3 call
+	  that saves and restores its TrustZone protection, and saving the
+	  MFC block's own clock registers, which the domain loses when it
+	  powers down. A provider for "samsung,exynos9810-mfc-pd" nodes.
+
 config S9P_MAX77705_MUIC
 	tristate "MAX77705 USB-C D+/D- path switch (Galaxy S9, S9+)"
 	depends on I2C && (ARCH_EXYNOS || COMPILE_TEST)

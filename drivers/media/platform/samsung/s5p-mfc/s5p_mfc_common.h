@@ -234,6 +234,17 @@ struct s5p_mfc_variant {
 	const char	*clk_names[MFC_MAX_CLOCKS];
 	int		num_clocks;
 	bool		use_clock_gating;
+	/*
+	 * Samsung's phone firmware (Exynos 9810 v12, 9820 v13), not the FSD's:
+	 * the stock drivers' decode options and buffer rules (phone_fw), the
+	 * hardware version the firmware reports at SYS_INIT (0: not checked),
+	 * the lowest IOVA, which the firmware's base must be (0: anywhere),
+	 * and v13's context clearing at OPEN_INSTANCE.
+	 */
+	bool		phone_fw;
+	unsigned int	hw_version;
+	dma_addr_t	iova_start;
+	bool		clear_ctx_mem;
 };
 
 /**
@@ -790,7 +801,22 @@ void s5p_mfc_cleanup_queue(struct list_head *lh, struct vb2_queue *vq);
 #define IS_MFCV8_PLUS(dev)	((dev)->variant->version >= 0x80)
 #define IS_MFCV10_PLUS(dev)	((dev)->variant->version >= 0xA0)
 #define IS_MFCV12(dev)		((dev)->variant->version >= 0xC0)
+#define IS_MFCV13(dev)		((dev)->variant->version >= 0xD0)
+#define IS_MFC_PHONE_FW(dev)	((dev)->variant->phone_fw)
 #define FW_HAS_E_MIN_SCRATCH_BUF(dev) (IS_MFCV10_PLUS(dev))
+
+/*
+ * The rows of a v12+ encoder source plane, as the OUTPUT format's height: the
+ * 16-aligned height and two more macroblock rows, which hold the 256 bytes
+ * the MFC reads past the end of each plane. Every plane is then a whole number
+ * of rows, so a client that places plane n at the sum of the earlier planes'
+ * bytesperline x height (GStreamer's v4l2 elements do) finds it at the start
+ * of its own buffer instead of inside the one before.
+ */
+static inline unsigned int s5p_mfc_enc_src_rows_v12(unsigned int height)
+{
+	return ALIGN(height, 16) + 32;
+}
 
 #define MFC_V5_BIT	BIT(0)
 #define MFC_V6_BIT	BIT(1)
@@ -798,14 +824,17 @@ void s5p_mfc_cleanup_queue(struct list_head *lh, struct vb2_queue *vq);
 #define MFC_V8_BIT	BIT(3)
 #define MFC_V10_BIT	BIT(5)
 #define MFC_V12_BIT	BIT(7)
+#define MFC_V13_BIT	BIT(8)
 
 #define MFC_V5PLUS_BITS		(MFC_V5_BIT | MFC_V6_BIT | MFC_V7_BIT | \
-					MFC_V8_BIT | MFC_V10_BIT | MFC_V12_BIT)
+					MFC_V8_BIT | MFC_V10_BIT | MFC_V12_BIT | \
+					MFC_V13_BIT)
 #define MFC_V6PLUS_BITS		(MFC_V6_BIT | MFC_V7_BIT | MFC_V8_BIT | \
-					MFC_V10_BIT | MFC_V12_BIT)
+					MFC_V10_BIT | MFC_V12_BIT | MFC_V13_BIT)
 #define MFC_V7PLUS_BITS		(MFC_V7_BIT | MFC_V8_BIT | MFC_V10_BIT | \
-					MFC_V12_BIT)
+					MFC_V12_BIT | MFC_V13_BIT)
 
-#define MFC_V10PLUS_BITS	(MFC_V10_BIT | MFC_V12_BIT)
+#define MFC_V10PLUS_BITS	(MFC_V10_BIT | MFC_V12_BIT | MFC_V13_BIT)
+#define MFC_V12PLUS_BITS	(MFC_V12_BIT | MFC_V13_BIT)
 
 #endif /* S5P_MFC_COMMON_H_ */

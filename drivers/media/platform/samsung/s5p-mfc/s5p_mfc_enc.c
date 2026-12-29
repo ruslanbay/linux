@@ -64,14 +64,14 @@ static const struct s5p_mfc_fmt formats[] = {
 		.codec_mode     = S5P_MFC_CODEC_NONE,
 		.type           = MFC_FMT_RAW,
 		.num_planes     = 3,
-		.versions       = MFC_V12_BIT,
+		.versions       = MFC_V12PLUS_BITS,
 	},
 	{
 		.fourcc         = V4L2_PIX_FMT_YVU420M,
 		.codec_mode     = S5P_MFC_CODEC_NONE,
 		.type           = MFC_FMT_RAW,
 		.num_planes     = 3,
-		.versions       = MFC_V12_BIT,
+		.versions       = MFC_V12PLUS_BITS,
 	},
 	{
 		.fourcc		= V4L2_PIX_FMT_H264,
@@ -1236,6 +1236,9 @@ static int enc_post_frame_start(struct s5p_mfc_ctx *ctx)
 	int slice_type;
 	unsigned int strm_size;
 	bool src_ready;
+	/* the encoded source frame's timestamp, for its bitstream buffer */
+	u64 enc_ts = 0;
+	bool enc_ts_found = false;
 
 	slice_type = s5p_mfc_hw_call(dev->mfc_ops, get_enc_slice_type, dev);
 	strm_size = s5p_mfc_hw_call(dev->mfc_ops, get_enc_strm_size, dev);
@@ -1261,6 +1264,8 @@ static int enc_post_frame_start(struct s5p_mfc_ctx *ctx)
 				mb_c_1_addr = 0;
 			if (enc_y_addr == mb_y_addr && enc_c_addr == mb_c_addr && enc_c_1_addr
 					== mb_c_1_addr) {
+				enc_ts = mb_entry->b->vb2_buf.timestamp;
+				enc_ts_found = true;
 				list_del(&mb_entry->list);
 				ctx->src_queue_cnt--;
 				vb2_buffer_done(&mb_entry->b->vb2_buf,
@@ -1282,6 +1287,8 @@ static int enc_post_frame_start(struct s5p_mfc_ctx *ctx)
 				mb_c_1_addr = 0;
 			if (enc_y_addr == mb_y_addr && enc_c_addr == mb_c_addr && enc_c_1_addr
 					== mb_c_1_addr) {
+				enc_ts = mb_entry->b->vb2_buf.timestamp;
+				enc_ts_found = true;
 				list_del(&mb_entry->list);
 				ctx->ref_queue_cnt--;
 				vb2_buffer_done(&mb_entry->b->vb2_buf,
@@ -1319,6 +1326,9 @@ static int enc_post_frame_start(struct s5p_mfc_ctx *ctx)
 			mb_entry->b->flags |= V4L2_BUF_FLAG_BFRAME;
 			break;
 		}
+		/* V4L2_BUF_FLAG_TIMESTAMP_COPY: the source frame's timestamp */
+		if (enc_ts_found)
+			mb_entry->b->vb2_buf.timestamp = enc_ts;
 		vb2_set_plane_payload(&mb_entry->b->vb2_buf, 0, strm_size);
 		vb2_buffer_done(&mb_entry->b->vb2_buf, VB2_BUF_STATE_DONE);
 	}
@@ -1406,7 +1416,9 @@ static int vidioc_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		/* This is run on capture (encoder src) */
 		pix_fmt_mp->width = ctx->img_width;
-		pix_fmt_mp->height = ctx->img_height;
+		pix_fmt_mp->height = IS_MFCV12(ctx->dev) ?
+			s5p_mfc_enc_src_rows_v12(ctx->img_height) :
+			ctx->img_height;
 
 		pix_fmt_mp->field = V4L2_FIELD_NONE;
 		pix_fmt_mp->pixelformat = ctx->src_fmt->fourcc;
@@ -1506,6 +1518,13 @@ static int vidioc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 			ctx->img_width, ctx->img_height);
 
 		s5p_mfc_hw_call(dev->mfc_ops, enc_calc_src_size, ctx);
+		/*
+		 * v12+: the frame's rows with the padding (the image itself
+		 * is still img_width x img_height, the encoded size).
+		 */
+		if (IS_MFCV12(dev))
+			pix_fmt_mp->height =
+				s5p_mfc_enc_src_rows_v12(ctx->img_height);
 		pix_fmt_mp->plane_fmt[0].sizeimage = ctx->luma_size;
 		pix_fmt_mp->plane_fmt[0].bytesperline = ctx->stride[0];
 		pix_fmt_mp->plane_fmt[1].sizeimage = ctx->chroma_size;
@@ -1908,6 +1927,32 @@ static int s5p_mfc_enc_s_ctrl(struct v4l2_ctrl *ctrl)
 		p->num_b_frame = ctrl->val;
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_PROFILE:
+		/*
+		 * v12+ number the profiles as Samsung's own driver for v13
+		 * does (E_PICTURE_PROFILE: baseline 0, main 1, high 2,
+		 * constrained baseline 3), as this driver's UHD case already
+		 * assumes (0x2 for high); with the older numbers below a
+		 * request for high gave main, and main gave baseline.
+		 */
+		if (IS_MFCV12(dev)) {
+			switch (ctrl->val) {
+			case V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE:
+				p->codec.h264.profile = 0;
+				break;
+			case V4L2_MPEG_VIDEO_H264_PROFILE_MAIN:
+				p->codec.h264.profile = 1;
+				break;
+			case V4L2_MPEG_VIDEO_H264_PROFILE_HIGH:
+				p->codec.h264.profile = 2;
+				break;
+			case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE:
+				p->codec.h264.profile = 3;
+				break;
+			default:
+				ret = -EINVAL;
+			}
+			break;
+		}
 		switch (ctrl->val) {
 		case V4L2_MPEG_VIDEO_H264_PROFILE_MAIN:
 			p->codec.h264.profile =
@@ -2630,6 +2675,8 @@ static void s5p_mfc_buf_queue(struct vb2_buffer *vb)
 	if (vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		mfc_buf = &ctx->dst_bufs[vb->index];
 		mfc_buf->flags &= ~MFC_BUF_FLAG_USED;
+		/* a bitstream buffer is progressive, never V4L2_FIELD_ANY */
+		to_vb2_v4l2_buffer(vb)->field = V4L2_FIELD_NONE;
 		/* Mark destination as available for use by MFC */
 		spin_lock_irqsave(&dev->irqlock, flags);
 		list_add_tail(&mfc_buf->list, &ctx->dst_queue);
@@ -2637,7 +2684,8 @@ static void s5p_mfc_buf_queue(struct vb2_buffer *vb)
 		spin_unlock_irqrestore(&dev->irqlock, flags);
 	} else if (vq->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		mfc_buf = &ctx->src_bufs[vb->index];
-		mfc_buf->flags &= ~MFC_BUF_FLAG_USED;
+		/* a source frame marked last (V4L2_ENC_CMD_STOP) is new when queued again */
+		mfc_buf->flags &= ~(MFC_BUF_FLAG_USED | MFC_BUF_FLAG_EOS);
 		spin_lock_irqsave(&dev->irqlock, flags);
 		list_add_tail(&mfc_buf->list, &ctx->src_queue);
 		ctx->src_queue_cnt++;
@@ -2713,11 +2761,23 @@ int s5p_mfc_enc_ctrls_setup(struct s5p_mfc_ctx *ctx)
 			if ((controls[i].type == V4L2_CTRL_TYPE_MENU) ||
 				(controls[i].type ==
 					V4L2_CTRL_TYPE_INTEGER_MENU)) {
+				s32 def = controls[i].default_value;
+
+				/*
+				 * v12+: the sequence header comes with the
+				 * first frame, not in a buffer of its own,
+				 * so every encoded buffer belongs to one
+				 * source frame (GStreamer's v4l2 encoders
+				 * pair them by timestamp).
+				 */
+				if (controls[i].id ==
+				    V4L2_CID_MPEG_VIDEO_HEADER_MODE &&
+				    IS_MFCV12(ctx->dev))
+					def = V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME;
 				ctx->ctrls[i] = v4l2_ctrl_new_std_menu(
 					&ctx->ctrl_handler,
 					&s5p_mfc_enc_ctrl_ops, controls[i].id,
-					controls[i].maximum, 0,
-					controls[i].default_value);
+					controls[i].maximum, 0, def);
 			} else {
 				ctx->ctrls[i] = v4l2_ctrl_new_std(
 					&ctx->ctrl_handler,

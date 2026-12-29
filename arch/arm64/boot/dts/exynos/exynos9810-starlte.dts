@@ -355,6 +355,19 @@
 	};
 
 	/*
+	 * The MFC block's bus clock, MUX_CLKCMU_MFC_BUS (PLL_SHARED4 / 1 as
+	 * S-Boot leaves it, and as ACPM's INT DVFS sets it at its top level).
+	 * Its gates in CMU_MFC are Q-channels (stock's GATE_MFC and
+	 * GATE_SMMU_MFCD0/1, whose enable does nothing), so this is a stand-in.
+	 */
+	mfc_bus_clk: clock-mfc-bus {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <666250000>;
+		clock-output-names = "mfc_bus";
+	};
+
+	/*
 	 * The AUD block's bus clock, DIV_CLK_AUD_BUS (PLL_AUD / 2 at CMUCAL's
 	 * boot values), for SysMMU_AUD until there is a CMU_AUD driver. Its
 	 * gates are on HWACG: this is a stand-in only.
@@ -445,6 +458,12 @@
 		#address-cells = <2>;
 		#size-cells = <1>;
 		ranges;
+
+		/* the MFC's IOVA outside its window (no memory: its cells are the bus's) */
+		mfc_iova: mfc-iova {
+			iommu-addresses = <&mfc 0x0 0x10000000>,
+					  <&mfc 0xd0000000 0x30000000>;
+		};
 
 		/*
 		 * The firmware's carve-outs, from the FDT S-Boot hands this phone
@@ -1180,6 +1199,69 @@
 			#address-cells = <0>;
 			#interrupt-cells = <1>;
 		};
+	};
+};
+
+/*
+ * The MFC, the video decoder and encoder (stock's mfc0@178D0000, ip_ver 0x11:
+ * MFC v12.0), its block's power domain (pd-mfc@14064068) and its two SysMMUs,
+ * sysmmu@17880000 ("MFC port0", SPI 364) and sysmmu@178A0000 ("MFC port1,
+ * WFD", SPI 366; their secure interrupts and secure_base are EL3's). The
+ * firmware is the phone's own, copied to /lib/firmware at first boot.
+ */
+&soc {
+	/*
+	 * S-Boot leaves the domain on. exynos9810-mfc-pd runs stock's
+	 * sequence: EL3 saves and restores the domain's TrustZone protection
+	 * around the PMU write, and CMU_MFC, inside the domain, has the
+	 * registers of stock's mfc_save[] (and no others) saved and restored.
+	 */
+	pd_mfc: power-domain@14064068 {
+		compatible = "samsung,exynos9810-mfc-pd";
+		reg = <0x14064068 0x8>,		/* PMU MFC_CONFIGURATION/STATUS */
+		      <0x17800000 0x4000>,	/* CMU_MFC */
+		      <0x17810000 0x1000>,	/* SYSREG_MFC */
+		      <0x140649b0 0x4>;		/* PMU MEMORY_MFC_OPTION */
+		#power-domain-cells = <0>;
+		label = "MFC";
+	};
+
+	/* v7.2 (VERSION 0x7040000f; CAPA1 without the VM control register) */
+	sysmmu_mfc0: iommu@17880000 {
+		compatible = "samsung,exynos-sysmmu";
+		reg = <0x17880000 0x9000>;
+		interrupts = <GIC_SPI 364 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&mfc_bus_clk>;
+		clock-names = "sysmmu";
+		power-domains = <&pd_mfc>;
+		#iommu-cells = <0>;
+	};
+
+	sysmmu_mfc1: iommu@178a0000 {
+		compatible = "samsung,exynos-sysmmu";
+		reg = <0x178a0000 0x9000>;
+		interrupts = <GIC_SPI 366 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&mfc_bus_clk>;
+		clock-names = "sysmmu";
+		power-domains = <&pd_mfc>;
+		#iommu-cells = <0>;
+	};
+
+	/*
+	 * GATE_MFC is a Q-channel clock: the bus clock stands in. The firmware
+	 * takes buffer addresses as offsets from its own, which must be the
+	 * lowest IOVA, and stock gives the MFC [0x10000000, 0xd0000000) only:
+	 * mfc_iova reserves the IOVA outside that window.
+	 */
+	mfc: video-codec@178d0000 {
+		compatible = "samsung,exynos9810-mfc";
+		reg = <0x178d0000 0x10000>;
+		interrupts = <GIC_SPI 356 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&mfc_bus_clk>;
+		clock-names = "mfc";
+		iommus = <&sysmmu_mfc0>, <&sysmmu_mfc1>;
+		power-domains = <&pd_mfc>;
+		memory-region = <&mfc_iova>;
 	};
 };
 
