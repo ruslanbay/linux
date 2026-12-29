@@ -11,9 +11,9 @@ phone's build):
     scripts/config --file build/.config --disable TOOLS_MKEFICAPSULE
     make O=build CROSS_COMPILE=aarch64-linux-gnu- olddefconfig all
 
-It is eight changes in one diff. The first five add the Galaxy S20 FE (r8s, Exynos 990), whose board
+It is nine changes in one diff. The first five add the Galaxy S20 FE (r8s, Exynos 990), whose board
 code (the DRAM banks from U-Boot's own devicetree, the DECON trigger, the debug-snapshot console ring)
-the S9 reuses; the last three add the S9:
+the S9 reuses; the last four add the S9:
 
     exynos-mobile: Samsung Galaxy S20 FE (r8s, Exynos 990)
     exynos990-r8s: no autoboot countdown, menu only on Volume Down
@@ -23,6 +23,7 @@ the S9 reuses; the last three add the S9:
     exynos-mobile: the Galaxy S9 (starlte, SM-G960F, Exynos 9810), chainloaded from S-Boot
     exynos-mobile: starlte: boot the FIT from the kernel slot, where the shim finds it
     exynos-mobile: starlte: quiet boot without Plymouth, kernel log entry, framebuffer copy
+    exynos-mobile: starlte: all eight cores, an A55-only fallback, and TWRP after a kernel reset
 
 U-Boot's own devicetree for the S9 is upstream's exynos9810-starlte.dts (dts/upstream). The kernel
 boots with the devicetree this kernel tree builds (in the FIT), not with U-Boot's.
@@ -352,10 +353,10 @@ index 9416c8a5..ad101a9d 100644
  	 * memory and internal storage. The lowest bank base has been
 diff --git a/board/samsung/exynos-mobile/exynos9810-starlte.env b/board/samsung/exynos-mobile/exynos9810-starlte.env
 new file mode 100644
-index 00000000..52a38425
+index 00000000..8ca6ded0
 --- /dev/null
 +++ b/board/samsung/exynos-mobile/exynos9810-starlte.env
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,128 @@
 +/* Old hush: never a single quote in a command, even inside "..." (syntax error). */
 +/* Galaxy S9 (starlte, SM-G960F, Exynos 9810). S-Boot loads the shim with
 + * this U-Boot from BOOT as the "kernel" and runs it where it read the boot
@@ -394,8 +395,11 @@ index 00000000..52a38425
 + * comes back with DECON's KMS driver (the vibeos theme is installed).
 + * starlte_args_log: the bring-up one, every kernel message on the panel
 + * (menu: "VibeOS, kernel log"). starlte_base goes after either at boot
-+ * (hush expands a variable once: none inside another). */
-+starlte_base=nr_cpus=4 clk_ignore_unused pd_ignore_unused panic=10 printk.devkmsg=on starlte.uboot starlte.debug
++ * (hush expands a variable once: none inside another). All eight cores:
++ * the M3 cluster comes up with the A55s at boot, never later (its cores do
++ * not come up by hotplug, and userspace picks its code by the features all
++ * cores share). The menu's "VibeOS, A55 cores only" is the fallback. */
++starlte_base=clk_ignore_unused pd_ignore_unused panic=10 printk.devkmsg=on starlte.uboot starlte.debug
 +starlte_args=console=tty0 quiet loglevel=3 fbcon=vc:2-63 vt.global_cursor_default=0 plymouth.enable=0 systemd.show_status=error rd.udev.log_level=3 udev.log_level=3
 +starlte_args_log=console=tty0 loglevel=7 ignore_loglevel fbcon=font:TER16x32
 +
@@ -445,13 +449,19 @@ index 00000000..52a38425
 + * Linux can read where S-Boot drew logo.jpg. 1440 x 2960 words. */
 +starlte_fbcopy=cp.l 0xcc000000 0x96000000 0x410a00
 +
++/* Bring-up: INFORM3 = recovery before the kernel starts, so that a reset
++ * anywhere in the kernel's boot (a panic, the watchdog) lands in TWRP and
++ * not in the same kernel again; a clean reboot from VibeOS writes "normal"
++ * through reboot-mode. The initramfs sets it again at the switch. */
 +starlte_boot=run starlte_pick;
 +	echo "starlte: kernel from the boot image FIT at ${starlte_itb}";
 +	run starlte_fbcopy;
 +	run starlte_usb;
 +	setenv bootargs "${starlte_args} ${starlte_base}";
++	mw.l 0x1406080c 0x12345674;
 +	bootm ${starlte_itb}
 +starlte_boot_log=setenv starlte_args "${starlte_args_log}"; run starlte_boot
++starlte_boot_a55=setenv starlte_args "${starlte_args} nr_cpus=4"; run starlte_boot
 +
 +/* The panel console, then the menu. */
 +starlte_menu=setenv stdout serial,vidconsole; setenv stderr serial,vidconsole; bootmenu
@@ -467,10 +477,11 @@ index 00000000..52a38425
 +bootmenu_0=VibeOS=run starlte_boot
 +bootmenu_1=TWRP=run reboot_twrp
 +bootmenu_2=VibeOS, kernel log=run starlte_boot_log
-+bootmenu_3=Download mode=run reboot_download
-+bootmenu_4=Restart=run reboot_uboot
-+bootmenu_5=Power off=run starlte_poweroff
-+bootmenu_6=U-Boot console=echo "type: bootmenu"
++bootmenu_3=VibeOS, A55 cores only=run starlte_boot_a55
++bootmenu_4=Download mode=run reboot_download
++bootmenu_5=Restart=run reboot_uboot
++bootmenu_6=Power off=run starlte_poweroff
++bootmenu_7=U-Boot console=echo "type: bootmenu"
 +
 +button_cmd_0_name=Volume Down
 +button_cmd_0=run starlte_menu

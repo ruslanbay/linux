@@ -28,24 +28,41 @@ ls /sys/fs/pstore/* > /dev/null 2>&1 && { mkdir -p /tmp/pstore; cp /sys/fs/pstor
 # Stage 2a, UFS read-only: every block device is set read-only as soon as it appears (whole disks and
 # partitions: each has its own flag), and /dev/disk/by-partlabel/NAME is made from the GPT names
 # (no udev here). Nothing is mounted. "blockdev --setrw" from a shell undoes it for one device.
+# Both with shell builtins only (boot #19: their sed and blockdev processes, 0.3 s per pass, and the
+# fixed waits around them made 1.6 s of the initramfs's 1.9 s): the flag is read from sysfs, the same
+# one BLKROGET reads, and a process starts only to set it. The switch stops the loop through
+# /run/setro.stop and waits for it to end.
 partlinks() {
-	mkdir -p /dev/disk/by-partlabel
+	[ -d /dev/disk/by-partlabel ] || mkdir -p /dev/disk/by-partlabel
 	for u in /sys/class/block/sd*/uevent; do
 		[ -e "$u" ] || continue
-		n=$(sed -n 's/^PARTNAME=//p' "$u"); d=$(sed -n 's/^DEVNAME=//p' "$u")
-		[ -n "$n" ] && [ -n "$d" ] && ln -sf /dev/$d /dev/disk/by-partlabel/$n
+		n= d=
+		while IFS='=' read -r k v; do
+			case $k in PARTNAME) n=$v ;; DEVNAME) d=$v ;; esac
+		done < "$u"
+		[ -n "$n" ] && [ -n "$d" ] && [ ! -L "/dev/disk/by-partlabel/$n" ] && ln -s "/dev/$d" "/dev/disk/by-partlabel/$n"
 	done
 }
-( while true; do
-	for b in /dev/sd*; do
+# Partitions before their disks: once a disk is read-only, BLKROGET and sysfs say 1 for each of its
+# partitions whatever their own flag, so with the disk first (the glob's order, sda before sda1) the
+# partitions' own flags stayed unset and the switch's --setrw of the disk made every one of them
+# writable (boot #19, in VibeOS: sda10 BOOT and sda25 USERDATA ro=0). A partition made after its disk
+# was set (a partition table read again) still has only the disk's flag.
+( while [ ! -e /run/setro.stop ]; do
+	for b in /dev/sd[a-z]*[0-9] /dev/sd[a-z]; do
 		[ -b "$b" ] || continue
-		[ "$(blockdev --getro $b 2>/dev/null)" = 1 ] || blockdev --setro $b 2>/dev/null
+		read r 2>/dev/null < /sys/class/block/${b#/dev/}/ro || r=$(blockdev --getro $b 2>/dev/null)
+		[ "$r" = 1 ] || blockdev --setro $b 2>/dev/null
 	done
-	sleep 0.2
+	sleep 0.1
   done ) &
 echo $! > /run/setro.pid
+arg() { tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=//p" | tail -n 1; }
 for i in $(seq 50); do ls /dev/sd* > /dev/null 2>&1 && break; sleep 0.2; done
-sleep 1; partlinks
+# The kernel has scanned every LU before it runs /init (UFS's scan is async, and the kernel waits for
+# it): up to 1 s more for one still settling, but only until the root's partition has its name.
+ROOTNAME=$(arg starlte.root); ROOTNAME=${ROOTNAME:-linux}
+for i in $(seq 10); do partlinks; [ -L "/dev/disk/by-partlabel/$ROOTNAME" ] && break; sleep 0.1; done
 log "ufs: $(ls -d /sys/block/sd* 2>/dev/null | wc -l) LUs, $(ls /dev/disk/by-partlabel | wc -l) named partitions, BOOT -> $(readlink /dev/disk/by-partlabel/BOOT)"
 
 IP=10.66.9.1
@@ -144,7 +161,6 @@ log "ready: ssh root@$IP (USB), a shell on the ACM port"
 # last resort, grown to the partition, then switch_root. Only that partition and the disk it is on are
 # made writable; every other partition keeps its own read-only flag. starlte.stay, or no root, keeps
 # this shell (and the return to TWRP when no USB host is seen).
-arg() { tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=//p" | tail -n 1; }
 rootfs() {
 	N=$(arg starlte.root); N=${N:-linux}
 	# never an Android or Samsung partition (all upper case on the S9): only the names s10e-part makes
@@ -152,7 +168,19 @@ rootfs() {
 	R=$(readlink /dev/disk/by-partlabel/$N)
 	[ -n "$R" ] || { log "root: no partition named $N"; return 1; }
 	grep -qw starlte.stay /proc/cmdline && { log "root: $N is $R, staying (starlte.stay)"; return 1; }
-	kill $(cat /run/setro.pid) && sleep 0.5
+	# The same from the root itself (12-25, for tests that must not run on a mounted root, such as suspend
+	# trials that can break the UFS link): a /starlte-stay file there keeps this shell. Looked for
+	# read-only and without the journal; the shell removes it with a read-write mount when done.
+	mkdir -p /mnt/root
+	if mount -t ext4 -o ro,noload $R /mnt/root 2>/dev/null; then
+		if [ -e /mnt/root/starlte-stay ]; then
+			umount /mnt/root; log "root: $N is $R, staying (/starlte-stay on it; remove it to boot)"; return 1
+		fi
+		umount /mnt/root
+	fi
+	# the read-only loop ends after its current pass, and its last blockdev --setro with it: none can
+	# come after the --setrw below
+	touch /run/setro.stop; wait $(cat /run/setro.pid)
 	D=/dev/$(basename $(readlink -f /sys/class/block/${R#/dev/}/..))
 	blockdev --setrw $D; blockdev --setrw $R
 	log "root: $N is $R on $D, writable; the other partitions stay read-only"
