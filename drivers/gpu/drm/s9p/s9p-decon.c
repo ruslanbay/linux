@@ -1264,17 +1264,29 @@ static void s9p_night_work(struct work_struct *work)
  * From the commit, first thing: the panel CRTC's level, if its GAMMA_LUT
  * changed, for night_work. A pipe's enable in the same commit sends it
  * itself, and night_work then finds it sent.
+ *
+ * Only a level not yet on the panel wakes night_work. gsd-color's fades give
+ * mutter a new LUT for each step (a new blob, so color_mgmt_changed, even
+ * with the same contents), and most of the steps land on the level already
+ * sent: those take nothing here, not even cmd_lock for a moment. A level
+ * asked for but not sent (blanked, or a write that failed) still wakes it.
+ * Steps that come faster than the item runs coalesce in it: the last level
+ * asked for is the one sent.
  */
 static void s9p_night_commit(struct s9p_decon *priv,
 			     struct drm_atomic_commit *state)
 {
 	struct drm_crtc_state *crtc_state =
 		drm_atomic_get_new_crtc_state(state, &priv->pipe.crtc);
+	int level;
 
 	if (!crtc_state || !crtc_state->color_mgmt_changed)
 		return;
-	WRITE_ONCE(priv->night_want,
-		   s9p_night_level_from_lut(crtc_state->gamma_lut));
+	level = s9p_night_level_from_lut(crtc_state->gamma_lut);
+	if (level == READ_ONCE(priv->night_want) &&
+	    level == READ_ONCE(priv->night_applied))
+		return;
+	WRITE_ONCE(priv->night_want, level);
 	queue_work(system_freezable_wq, &priv->night_work);
 }
 
