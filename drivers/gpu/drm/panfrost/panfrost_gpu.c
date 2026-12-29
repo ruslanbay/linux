@@ -116,6 +116,54 @@ void panfrost_gpu_amlogic_quirk(struct panfrost_device *pfdev)
 	gpu_write(pfdev, GPU_PWR_OVERRIDE1, 0xfff | (0x20 << 16));
 }
 
+/*
+ * The Exynos 9810's Mali-G72 MP18 (r0p1, not IO-coherent): two registers
+ * that Samsung's kbase (r19p0, the Galaxy S9's stock kernel) writes after
+ * every reset and power-up of the GPU, and that panfrost otherwise leaves at
+ * their reset values:
+ *
+ *  - COHERENCY_ENABLE: the system's coherency, COHERENCY_NONE here. kbase
+ *    takes it from the GPU node's "system-coherency", which stock's node
+ *    does not have (kbase_device_coherency_init(), mali_kbase_core_linux.c),
+ *    and writes it from kbase_pm_init_hw() through
+ *    kbase_cache_set_coherency_mode() (mali_kbase_pm_driver.c,
+ *    mali_kbase_cache_policy_backend.c). panfrost picks the same mode
+ *    (selected_coherency, NONE without dma-coherent) but only reports it.
+ *  - L2_MMU_CONFIG: LIMIT_EXTERNAL_READS and LIMIT_EXTERNAL_WRITES set to
+ *    KBASE_AID_32 (0), no limit on the outstanding reads and writes, the
+ *    default kbase_set_mmu_quirks() (mali_kbase_l2_mmu_config.c) uses for a
+ *    GPU outside its table, which the G72 (tHEx) is; kbase_pm_init_hw()
+ *    writes it through kbase_pm_hw_issues_apply().
+ *
+ * Stock's third kernel workaround for this revision, TTRX_921 (the L2
+ * cleaned before the shader cores power down), is already in
+ * panfrost_gpu_power_off(), the only place this driver powers them down.
+ *
+ * The first time, the registers are logged as they were and as written,
+ * with JM_CONFIG, SHADER_CONFIG and TILER_CONFIG, which kbase leaves as they
+ * are on this GPU.
+ */
+void panfrost_gpu_exynos9810_quirk(struct panfrost_device *pfdev)
+{
+	static bool logged;
+	u32 coh = gpu_read(pfdev, GPU_COHERENCY_ENABLE);
+	u32 l2 = gpu_read(pfdev, GPU_L2_MMU_CONFIG);
+
+	gpu_write(pfdev, GPU_COHERENCY_ENABLE, pfdev->features.selected_coherency);
+	gpu_write(pfdev, GPU_L2_MMU_CONFIG,
+		  l2 & ~(L2_MMU_CONFIG_LIMIT_EXTERNAL_READS |
+			 L2_MMU_CONFIG_LIMIT_EXTERNAL_WRITES));
+	if (logged)
+		return;
+	logged = true;
+	dev_info(pfdev->base.dev,
+		 "exynos9810: COHERENCY_FEATURES %08x, COHERENCY_ENABLE %08x -> %08x, L2_MMU_CONFIG %08x -> %08x, JM_CONFIG %08x, SHADER_CONFIG %08x, TILER_CONFIG %08x\n",
+		 gpu_read(pfdev, GPU_COHERENCY_FEATURES), coh,
+		 gpu_read(pfdev, GPU_COHERENCY_ENABLE), l2,
+		 gpu_read(pfdev, GPU_L2_MMU_CONFIG), gpu_read(pfdev, GPU_JM_CONFIG),
+		 gpu_read(pfdev, GPU_SHADER_CONFIG), gpu_read(pfdev, GPU_TILER_CONFIG));
+}
+
 static void panfrost_gpu_init_quirks(struct panfrost_device *pfdev)
 {
 	u32 quirks = 0;

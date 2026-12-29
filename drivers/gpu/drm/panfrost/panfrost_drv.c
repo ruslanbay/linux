@@ -1082,6 +1082,18 @@ static const struct panfrost_compatible default_data = {
 	.pm_domain_names = NULL,
 };
 
+/*
+ * Exynos 9810 (Galaxy S9): the generic Bifrost data, with the two registers
+ * stock's kbase sets on this GPU (panfrost_gpu_exynos9810_quirk()).
+ */
+static const struct panfrost_compatible exynos9810_data = {
+	.num_supplies = ARRAY_SIZE(default_supplies) - 1,
+	.supply_names = default_supplies,
+	.num_pm_domains = 1, /* optional */
+	.pm_domain_names = NULL,
+	.vendor_quirk = panfrost_gpu_exynos9810_quirk,
+};
+
 static const struct panfrost_compatible default_pm_rt_data = {
 	.num_supplies = ARRAY_SIZE(default_supplies) - 1,
 	.supply_names = default_supplies,
@@ -1198,6 +1210,7 @@ static const struct of_device_id dt_match[] = {
 	{ .compatible = "mediatek,mt8188-mali", .data = &mediatek_mt8188_data },
 	{ .compatible = "mediatek,mt8192-mali", .data = &mediatek_mt8192_data },
 	{ .compatible = "samsung,exynos990-mali", .data = &exynos990_data },
+	{ .compatible = "samsung,exynos9810-mali", .data = &exynos9810_data },
 	{ .compatible = "mediatek,mt8370-mali", .data = &mediatek_mt8370_data },
 	{ .compatible = "allwinner,sun50i-h616-mali", .data = &default_pm_rt_data },
 	{}
