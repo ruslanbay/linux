@@ -12,8 +12,8 @@
  * compass device turns the hub's calibrated magnetometer and the accelerometer
  * into a tilt-compensated heading, buffered, for iio-sensor-proxy.
  *
- * The chip's GNSS engine is reached through /dev/bcm4775-gnss, for a GNSS host
- * engine in userspace (see the GNSS section).
+ * The chip's GNSS engine is reached through /dev/bcm4775-gnss, for Broadcom's
+ * gpsd behind a small relay that stands in for lhd (see the GNSS section).
  *
  * The patch is loaded with request_firmware() in the text format lhd reads
  * (<AsicVersion=..>, <PatchAddress=..>, <Blob=hex>).
@@ -1873,13 +1873,13 @@ static void shub_compass_work(struct work_struct *w)
 /* ---------------------------------------------------------------- GNSS */
 
 /*
- * The chip's GNSS engine is driven by a position engine on the host, which
- * reaches it through three RPCs over this TL:
- * RPC 28 switches GNSS on ([01]) and off ([00]), RPC 30 takes the host's frames
+ * The chip's GNSS engine belongs to Broadcom's gpsd, which runs the position
+ * engine on the host. On stock, Samsung's lhd carried its RPCs over this TL:
+ * RPC 28 switches GNSS on ([01]) and off ([00]), RPC 30 takes gpsd's GLL frames
  * to the chip and RPC 31 brings the chip's back, both as [le16 length][bytes].
- * /dev/bcm4775-gnss passes them through for that host engine, one
+ * /dev/bcm4775-gnss passes them through for a relay that stands in for lhd, one
  * record per read() or write(): [u8 RPC id][payload]. Writes take RPC 28 and
- * RPC 30 only and go out reliable; reads return RPC 31.
+ * RPC 30 only and go out reliable, as lhd sent them; reads return RPC 31.
  * One opener at a time. Closing it with GNSS on switches GNSS off, and a hub
  * reboot (which power-cycles the chip) switches it back on if it was on.
  */
@@ -2086,7 +2086,7 @@ static ssize_t shub_gnss_write(struct file *f, const char __user *buf, size_t co
 	}
 	if (ret)
 		goto out;
-	/* the hub boots in the background; an opener can ask before it runs */
+	/* the hub boots in the background; gpsd can ask before it runs */
 	ret = wait_for_completion_interruptible_timeout(&h->booted, 10 * HZ);
 	if (ret < 0)
 		goto out;

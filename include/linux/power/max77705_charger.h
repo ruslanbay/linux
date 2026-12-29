@@ -154,8 +154,8 @@
 
 /*
  * AICL: the input limit comes down 100 mA per 100 ms while the charger has to
- * hold VBUS up, to no less than 300 mA (the stock kernel's step and
- * floor). 30 s after that it tries going back up, a step
+ * hold VBUS up, to no less than 300 mA (the stock kernel's REDUCE_CURRENT_STEP
+ * and MINIMUM_INPUT_CURRENT). 30 s after that it tries going back up, a step
  * every 5 s while each one holds, to the limit that was asked for. In
  * CHGIN_LIM steps.
  */

@@ -262,7 +262,7 @@ out_hw:
 
 /*
  * Ask the S3NRN4V which RF (hwreg) and SW (swreg) calibration versions it
- * holds. Stock's userspace sends this after CORE_INIT and uploads the files only
+ * holds. Stock's HAL sends this after CORE_INIT and uploads the files only
  * when their trailing version differs, so the chip keeps them between
  * power-ups. Read-only; the answer is logged raw for comparison with the
  * last 16 bytes of each file.

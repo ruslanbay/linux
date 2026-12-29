@@ -484,7 +484,7 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 				tlv_nvm->data[0] |= 0x01;
 
 				/* DEBUG (S20 FE): 1 = no deep sleep,
-				 * 2 = stock userspace's out-of-band sleep
+				 * 2 = the vendor HAL's out-of-band sleep
 				 * (BT_WAKE on chip GPIO 9, HOST_WAKE on 8)
 				 */
 				if (soc_type == QCA_QCA6390 && nvm_sleep == 1)

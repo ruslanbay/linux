@@ -1707,7 +1707,7 @@ static const struct qmi_elem_info qmi_wlfw_fw_init_done_ind_msg_v01_ei[] = {
 
 /*
  * TEST (S20 FE, 2026-11-20): a board that feeds the QCA6390 an external 32 kHz sleep clock, like Samsung's,
- * whose own driver never sends nm_modem. With the internal sleep clock selected the chip's Bluetooth ROM
+ * whose own cnss2 never sends nm_modem. With the internal sleep clock selected the chip's Bluetooth ROM
  * ignores the baud-rate change (fc48) and never starts its patch.
  */
 static bool ath11k_external_sleep_clock;

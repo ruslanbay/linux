@@ -63,7 +63,7 @@
 /* max retry count when init fails */
 #define MAX_INIT_RETRIES 3
 
-/* DEBUG (S20 FE): change the QCA6390 baudrate the way stock userspace does */
+/* DEBUG (S20 FE): change the QCA6390 baudrate the way the vendor HAL does */
 static bool hal_baud;
 module_param(hal_baud, bool, 0644);
 static unsigned int dbg_oper_speed;

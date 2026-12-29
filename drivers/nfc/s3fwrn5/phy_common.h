@@ -19,13 +19,13 @@
 #include "s3fwrn5.h"
 
 #define S3FWRN5_EN_WAIT_TIME 20
-/* PVDD up before the chip leaves power-down (the stock NFC driver: 25 ms) */
+/* PVDD up before the chip leaves power-down (stock sec_nfc: 25 ms) */
 #define S3FWRN5_PVDD_WAIT_TIME 25
 /*
  * The S3NRN4V's hold in power-down and its settle time after leaving it.
- * The stock NFC driver holds VEN off for 20 ms (150 ms
- * in its margin build) and waits half that after releasing
- * it, its userspace another 10 ms. Take the margin build's figure, both sides.
+ * Stock sec_nfc holds VEN off for SEC_NFC_VEN_WAIT_TIME (20 ms; 150 ms
+ * with CONFIG_SEC_NFC_MARGINTIME) and waits half that after releasing
+ * it, its HAL another 10 ms. Take the margin build's figure, both sides.
  */
 #define S3NRN4V_EN_WAIT_TIME 150
 

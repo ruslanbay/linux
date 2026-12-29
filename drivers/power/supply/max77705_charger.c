@@ -951,7 +951,7 @@ static int max77705_charger_initialize(struct max77705_charger_data *chg)
 
 	/*
 	 * BAT to SYS OCP off, as the S20 FE's stock device tree sets it
-	 * (an OCP current of 0, a debounce setting of 100). At 4.8 A with
+	 * (battery,chg_ocp_current = <0>, chg_ocp_dtc = <100>). At 4.8 A with
 	 * the 6 ms default, a load spike (every core, the GPU, the speaker)
 	 * trips it: the BATFET opens, the phone loses power at once and stays
 	 * off until a charger is plugged in.
