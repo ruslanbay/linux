@@ -16,11 +16,13 @@
 #include <linux/interrupt.h>
 #include <linux/kmemleak.h>
 #include <linux/list.h>
+#include <linux/mfd/syscon.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/ratelimit.h>
+#include <linux/regmap.h>
 #include <linux/slab.h>
 
 #include "dma-iommu.h"
@@ -729,12 +731,48 @@ static void sysmmu_tlb_invalidate_entry(struct sysmmu_drvdata *data,
 
 static const struct iommu_ops exynos_iommu_ops;
 
+/*
+ * A System MMU in a power domain that no driver manages, which the
+ * bootloader leaves on, would hang the bus at its first register access if
+ * the domain were off. samsung,pmu-status names the domain's status word in
+ * the PMU and the bits that read set while it is on; without them all set
+ * the System MMU is not used.
+ */
+static int exynos_sysmmu_check_power(struct device *dev)
+{
+	struct regmap *pmu;
+	unsigned int args[2], val;
+	int ret;
+
+	if (!of_property_present(dev->of_node, "samsung,pmu-status"))
+		return 0;
+
+	pmu = syscon_regmap_lookup_by_phandle_args(dev->of_node,
+						   "samsung,pmu-status", 2, args);
+	if (IS_ERR(pmu))
+		return dev_err_probe(dev, PTR_ERR(pmu), "no PMU to check its power\n");
+
+	ret = regmap_read(pmu, args[0], &val);
+	if (ret)
+		return ret;
+	if ((val & args[1]) != args[1]) {
+		dev_err(dev, "its power domain is off (PMU %#x = %#x): not used\n",
+			args[0], val);
+		return -ENODEV;
+	}
+	return 0;
+}
+
 static int exynos_sysmmu_probe(struct platform_device *pdev)
 {
 	int irq, ret;
 	struct device *dev = &pdev->dev;
 	struct sysmmu_drvdata *data;
 	struct resource *res;
+
+	ret = exynos_sysmmu_check_power(dev);
+	if (ret)
+		return ret;
 
 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
 	if (!data)

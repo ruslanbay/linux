@@ -167,6 +167,18 @@
 		regulator-boot-on;
 	};
 
+	/*
+	 * The AUD block's bus clock, DIV_CLK_AUD_BUS (PLL_AUD / 2 at CMUCAL's
+	 * boot values), for SysMMU_AUD until there is a CMU_AUD driver. Its
+	 * gates are on HWACG: this is a stand-in only.
+	 */
+	aud_bus_clk: clock-aud-bus {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <589824000>;
+		clock-output-names = "aud_bus";
+	};
+
 	/* the cluster watchdogs count on the 26 MHz crystal (stock rate_watchdog = OSCCLK) */
 	wdt_clk: clock-wdt {
 		compatible = "fixed-clock";
@@ -273,7 +285,8 @@
 			no-map;
 		};
 
-		abox@fb200000 {
+		/* stock abox_rmem: the A-Box firmware's DRAM, IVA and buffers */
+		abox_rmem: abox@fb200000 {
 			reg = <0x0 0xfb200000 0x2800000>;
 			no-map;
 		};
@@ -1192,11 +1205,61 @@
 };
 
 &soc {
+	/*
+	 * SysMMU_AUD, in front of the A-Box's DMAs and of its Cortex-A7
+	 * (stock sysmmu@17E00000, port "Abox", SPI 0x4f). Its stock clock is
+	 * CMU_AUD's gate 0x292 (the stock clock id), and there is no CMU_AUD
+	 * clock driver: CMU_AUD stays as S-Boot and the A-Box driver's
+	 * samsung,cmu-bringup leave it. The mainline driver wants a "sysmmu"
+	 * clock (or "aclk" and "pclk"), so aud_bus_clk stands in, as
+	 * mfc_bus_clk does for the MFC's. No power domain: AUD stays on.
+	 */
+	sysmmu_aud: iommu@17e00000 {
+		compatible = "samsung,exynos-sysmmu";
+		reg = <0x17e00000 0x9000>;
+		interrupts = <GIC_SPI 79 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&aud_bus_clk>;
+		clock-names = "sysmmu";
+		#iommu-cells = <0>;
+		/* the AUD domain, left on by S-Boot: flexpmu aud_status */
+		samsung,pmu-status = <&pmu_system_controller 0x4004 0xf>;
+	};
+
+	/*
+	 * The A-Box. Without iommus/memory-region the driver runs it without
+	 * firmware ("direct" mode), as before. With them it puts the A-Box
+	 * behind its own SysMMU_AUD domain at the stock IOVAs and can boot
+	 * the Calliope firmware from debugfs (bring-up bindings):
+	 *
+	 * reg "sram", "gicd", "gicc": the A-Box SRAM (firmware, and the IPC
+	 *	mailbox at +0x30000) and the A-Box's own GIC (stock abox_gic;
+	 *	GICC_DIR is at +0x1000, hence the size).
+	 * interrupts: the A-Box GIC's line to the AP (stock abox_gic SPI 0x4c).
+	 * iommus: SysMMU_AUD.
+	 * memory-region "firmware": abox_rmem, Calliope's DRAM (18 MiB at
+	 *	+0), its IVA (512 KiB at +0x1200000) and the DMA buffers after
+	 *	it. "cp": the CP carve-out, holding VSS and its parameters.
+	 * samsung,vss-window: <offset size> of the voice firmware (VSS) in
+	 *	"cp": stock shmem,cp_size and the CP memory map's "VSS" entry.
+	 * samsung,vparam-window: <offset size> of the VSS parameters in "cp":
+	 *	stock shm_get_vparam_base() (cp_size + vss_size + ipc_size
+	 *	0x500000 + zmb_size 0xb00000) and the memory map's "VPA" entry.
+	 * The CP loads and owns both windows: the driver only maps them.
+	 */
 	abox: audio-controller@17c50000 {
 		compatible = "samsung,exynos9810-abox";
 		reg = <0x17c50000 0x10000>, <0x17c10000 0x1000>,
-		      <0x17c00000 0x8000>;
-		reg-names = "sfr", "sysreg", "cmu";
+		      <0x17c00000 0x8000>, <0x17d00000 0x31000>,
+		      <0x17cf1000 0x1000>, <0x17cf2000 0x1004>;
+		reg-names = "sfr", "sysreg", "cmu", "sram", "gicd", "gicc";
+		interrupts = <GIC_SPI 76 IRQ_TYPE_LEVEL_HIGH>;
+		/*
+		 * No iommus, memory-region or firmware windows for now: behind the
+		 * translating SysMMU the media DMA comes out as static (4i10,
+		 * 12-25), so the A-Box stays on its direct path and the Calliope
+		 * (voice) firmware mode is off until the paging domain is attached
+		 * only around a Calliope boot.
+		 */
 		#sound-dai-cells = <1>;
 		samsung,pmu-syscon = <&pmu_system_controller>;
 		/* no CMU_AUD clock driver yet: the A-Box driver sets PLL_AUD up */

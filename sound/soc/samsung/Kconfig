@@ -185,6 +185,10 @@ config SND_SOC_SAMSUNG_EXYNOS9810_ABOX
 	  RDMA/WDMA engines directly from Linux, without the Calliope DSP
 	  firmware. Effects, offload and the voice DSP are not supported.
 
+	  With SysMMU_AUD and the firmware memory regions in the device
+	  tree, it can also boot the Calliope DSP with Samsung's firmware
+	  from debugfs, for bring-up of call audio.
+
 config SND_SOC_SAMSUNG_STARLTE_AUDIO
 	tristate "Galaxy S9 audio (MAX98512 amplifiers, CS47L93 codec)"
 	depends on SND_SOC_SAMSUNG_EXYNOS9810_ABOX && I2C

@@ -72,6 +72,19 @@ properties:
       Documentation/devicetree/bindings/power/pd-samsung.yaml
     maxItems: 1
 
+  samsung,pmu-status:
+    description:
+      For a System MMU in a power domain that no driver manages and the
+      bootloader leaves on, the domain's status register in the PMU and the
+      bits that read set while it is on. The System MMU is used only when
+      all of them read set at probe; its registers are not touched before.
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - items:
+          - description: phandle of the PMU (a syscon)
+          - description: offset of the status register in the PMU
+          - description: the bits set while the domain is on
+
 required:
   - compatible
   - reg
