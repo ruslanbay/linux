@@ -771,6 +771,17 @@ config VIDEO_S5C73M3
 	  This is a V4L2 sensor driver for Samsung S5C73M3
 	  8 Mpixel camera.
 
+config VIDEO_S5K2L3
+	tristate "Samsung S5K2L3 and S5K3H1 sensor support"
+	depends on I2C
+	help
+	  The two cameras of the Galaxy S9 (SM-G960F): the 12 MP dual-pixel
+	  Samsung S5K2L3 (rear) and the 8 MP S5K3H1 (front), raw Bayer over
+	  MIPI CSI-2.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called s5k2l3.
+
 config VIDEO_S5K3M5
 	tristate "Samsung S5K3M5 sensor support"
 	select V4L2_CCI_I2C

@@ -125,7 +125,15 @@
 				     <0x10802034>,	/* GATE_CLK_PERIC1_UART_BT (Bluetooth) */
 				     <0x1080201c>,	/* RSTNSYNC_CLK_PERIC1_UART_BT */
 				     <0x108020c4>,	/* UART_BT IPCLK port */
-				     <0x108020c8>;	/* UART_BT PCLK port */
+				     <0x108020c8>,	/* UART_BT PCLK port */
+				     <0x10802020>,	/* GATE_CLK_PERIC1_I2C_CAM0 (rear camera) */
+				     <0x10802060>,	/* I2C_CAM0 IPCLK port */
+				     <0x10802064>,	/* I2C_CAM0 PCLK port */
+				     <0x108020ec>,	/* USI08_I2C IPCLK port (front camera) */
+				     <0x108020f0>,	/* USI08_I2C PCLK port */
+				     <0x14202008>,	/* GATE_CLK_USI_CMGP00 (S2MPB03) */
+				     <0x14202090>,	/* USI_CMGP00 IPCLK port */
+				     <0x14202094>;	/* USI_CMGP00 PCLK port */
 		/*
 		 * Cluster 1's watchdog, armed first thing (the S9+ port's way): the
 		 * shim stops both, and a hang before userspace (a PCIe bring-up
@@ -154,13 +162,21 @@
 				     * (0x00200000), so they can still gate themselves.
 				     */
 				    <0x1081102c 0x4>,	/* PERIC1 USI08 SW_CONF: I2C (NFC, HRM) */
-				    <0x108e00c4 0x0>;	/* USI08 USI_CON: reset off */
+				    <0x108e00c4 0x0>,	/* USI08 USI_CON: reset off */
+				    <0x10811030 0x4>,	/* PERIC1 USI08_I2C SW_CONF: I2C (front camera) */
+				    <0x14212000 0x4>,	/* CMGP USI00 SW_CONF: I2C (S2MPB03) */
+				    <0x108600c4 0x0>,	/* I2C_CAM0 USI_CON: reset off */
+				    <0x108f00c4 0x0>,	/* USI08_I2C USI_CON: reset off */
+				    <0x143000c4 0x0>;	/* USI_CMGP00 USI_CON: reset off */
 		s9p,or-registers = <0x143600c8 0x2>,	/* USI_CMGP03 USI_OPTION: CLKREQ_ON */
 				   <0x104b00c8 0x2>,	/* USI03 USI_OPTION: CLKREQ_ON */
 				   <0x109200c8 0x2>,	/* USI10 USI_OPTION: CLKREQ_ON */
 				   <0x109300c8 0x2>,	/* USI10_I2C USI_OPTION: CLKREQ_ON */
 				   <0x108400c8 0x2>,	/* UART_BT USI_OPTION: CLKREQ_ON */
-				   <0x108e00c8 0x2>;	/* USI08 USI_OPTION: CLKREQ_ON */
+				   <0x108e00c8 0x2>,	/* USI08 USI_OPTION: CLKREQ_ON */
+				   <0x108600c8 0x2>,	/* I2C_CAM0 USI_OPTION: CLKREQ_ON */
+				   <0x108f00c8 0x2>,	/* USI08_I2C USI_OPTION: CLKREQ_ON */
+				   <0x143000c8 0x2>;	/* USI_CMGP00 USI_OPTION: CLKREQ_ON */
 		s9p,pll-enable = <0x1a240220>;		/* PLL_CON0_PLL_SHARED2 */
 		/*
 		 * CHUB USI00, the sensor hub's SPI: its bus runs from PLL_SHARED2,
@@ -324,6 +340,20 @@
 
 	/* spi-s3c64xx takes its port, and so its FIFO masks, from the alias */
 	aliases {
+		/*
+		 * The I2C buses keep the numbers they had on 4i7 (with the camera
+		 * overlay's three), so that adding buses moves none of them;
+		 * USI08's (NFC, heart-rate sensor) is new.
+		 */
+		i2c0 = &i2c_amp;
+		i2c1 = &hsi2c_10;
+		i2c2 = &hsi2c_40;
+		i2c3 = &hsi2c_24;
+		i2c4 = &hsi2c_25;
+		i2c5 = &hsi2c_21;
+		i2c6 = &hsi2c_34;
+		i2c7 = &hsi2c_0;
+		i2c8 = &hsi2c_20;
 		spi0 = &spi_shub;
 	};
 
@@ -1389,6 +1419,202 @@
 };
 
 /*
+ * The cameras: the rear S5K2L3 (12 MP dual pixel, 4 lanes to CSIS0) on
+ * I2C_CAM0 and the front S5K3H1 (8 MP, 2 lanes to CSIS1) on USI08_I2C, with
+ * the S2MPB03 (the rear camera's rails) on CMGP USI00 and the S2MPB02's
+ * rails for the front one; stock's buses, pins, rails, voltages, resets and
+ * link frequencies (exynos9810-starlte_eur_open_26.dts, fimc-is-cis-2l3/3h1,
+ * fimc-is-device-module-2l3/3h1.c). The receivers write raw Bayer to memory
+ * for libcamera's software ISP; the camera bus is the s9p-acpm dvfs_cam
+ * clock. The clock-gates node opens the buses' gates.
+ */
+&soc {
+	sysreg_isppre: syscon@16210000 {
+		compatible = "samsung,exynos9810-isppre-sysreg", "syscon";
+		reg = <0x16210000 0x1000>;
+	};
+
+	hsi2c_21: i2c@108f0000 {
+		compatible = "samsung,exynosautov9-hsi2c";
+		reg = <0x108f0000 0x1000>;
+		interrupts = <GIC_SPI 433 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		clocks = <&hsi2c_clk_stub>, <&hsi2c_clk_stub>;
+		clock-names = "hsi2c", "hsi2c_pclk";
+		clock-frequency = <400000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&hsi2c21_bus>;
+
+		camera@35 {
+			compatible = "samsung,s5k3h1";
+			reg = <0x35>;
+			clocks = <&oscclk>;
+			pinctrl-names = "default", "active";
+			pinctrl-0 = <&cis_clk1_off>;
+			pinctrl-1 = <&cis_clk1_on>;
+			reset-gpios = <&gpg2 5 GPIO_ACTIVE_LOW>;
+			vddext-supply = <&cam_vdd_ext_pb02>;
+			afvdd-supply = <&cam_vddaf_vt>;
+			avdd-supply = <&cam_vdda_vt>;
+			dovdd-supply = <&cam_vddio_vt>;
+			dvdd-supply = <&cam_vddd_vt>;
+			orientation = <0>;	/* front */
+			/* stock HAL: android.sensor.orientation 270 (libcamera counts the other way) */
+			rotation = <90>;
+
+			port {
+				front_camera_out: endpoint {
+					remote-endpoint = <&csis1_in>;
+					data-lanes = <1 2>;
+					link-frequencies = /bits/ 64 <736650000 359650000>;
+				};
+			};
+		};
+	};
+
+	hsi2c_34: i2c@14300000 {
+		compatible = "samsung,exynosautov9-hsi2c";
+		reg = <0x14300000 0x1000>;
+		interrupts = <GIC_SPI 0 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		clocks = <&hsi2c_clk_stub>, <&hsi2c_clk_stub>;
+		clock-names = "hsi2c", "hsi2c_pclk";
+		clock-frequency = <100000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&hsi2c34_bus>;
+
+		pmic@56 {
+			compatible = "samsung,s2mpb03";
+			reg = <0x56>;
+			samsung,ldo2-remote-sense-off;
+			/* dram_dsch2 = 1 (bit 1), l5_slew = 0 (7:6), l6_slew = 0 (5:4) */
+			samsung,ldo-slew2 = <0xf2 0x02>;
+
+			regulators {
+				s9cam_vddd_cam: ldo1 {
+					regulator-name = "VDDD_1.0V_CAM";
+					regulator-min-microvolt = <1025000>;
+					regulator-max-microvolt = <1025000>;
+				};
+
+				s9cam_vddq_cam: ldo2 {
+					regulator-name = "VDDQ_1.1V_CAM";
+					regulator-min-microvolt = <1100000>;
+					regulator-max-microvolt = <1100000>;
+				};
+
+				s9cam_vddio_cam: ldo3 {
+					regulator-name = "VDDIO_1.8V_CAM";
+					regulator-min-microvolt = <1800000>;
+					regulator-max-microvolt = <1800000>;
+				};
+
+				s9cam_vddd_ret_cam: ldo4 {
+					regulator-name = "VDDD_RET_1.0V_CAM";
+					regulator-min-microvolt = <1025000>;
+					regulator-max-microvolt = <1025000>;
+				};
+
+				s9cam_vdda215_cam: ldo5 {
+					regulator-name = "VDDA_2.15V_CAM";
+					regulator-min-microvolt = <2150000>;
+					regulator-max-microvolt = <2150000>;
+				};
+
+				s9cam_vdda295_cam: ldo6 {
+					regulator-name = "VDDA_2.95V_CAM";
+					regulator-min-microvolt = <2950000>;
+					regulator-max-microvolt = <2950000>;
+				};
+			};
+		};
+	};
+
+	hsi2c_0: i2c@10860000 {
+		compatible = "samsung,exynosautov9-hsi2c";
+		reg = <0x10860000 0x1000>;
+		interrupts = <GIC_SPI 424 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		clocks = <&hsi2c_clk_stub>, <&hsi2c_clk_stub>;
+		clock-names = "hsi2c", "hsi2c_pclk";
+		clock-frequency = <400000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&hsi2c0_bus>;
+
+		camera@10 {
+			compatible = "samsung,s5k2l3";
+			reg = <0x10>;
+			clocks = <&oscclk>;
+			pinctrl-names = "default", "active";
+			pinctrl-0 = <&cis_clk0_off>;
+			pinctrl-1 = <&cis_clk0_on>;
+			reset-gpios = <&gpg2 6 GPIO_ACTIVE_LOW>;
+			vddret-supply = <&s9cam_vddd_ret_cam>;
+			avdd-supply = <&s9cam_vdda295_cam>;
+			avdd2-supply = <&s9cam_vdda215_cam>;
+			dvdd-supply = <&s9cam_vddd_cam>;
+			afvdd-supply = <&cam_vddaf_cam>;
+			dovdd-supply = <&s9cam_vddio_cam>;
+			vddq-supply = <&s9cam_vddq_cam>;
+			orientation = <1>;	/* back */
+			/* stock HAL: android.sensor.orientation 90 (libcamera counts the other way) */
+			rotation = <270>;
+
+			port {
+				rear_camera_out: endpoint {
+					remote-endpoint = <&csis0_in>;
+					data-lanes = <1 2 3 4>;
+					link-frequencies = /bits/ 64 <1027000000 676000000>;
+				};
+			};
+		};
+	};
+
+	csis0: csis@16230000 {
+		compatible = "samsung,exynos9810-csis";
+		reg = <0x16230000 0x1000>, <0x16160000 0x10000>,
+		      <0x162b0000 0x100>, <0x162b0400 0x100>,
+		      <0x162f0000 0x100>;
+		reg-names = "csis", "phy", "vcdma", "vcdma-common", "dma-common";
+		interrupts = <GIC_SPI 328 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 334 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "csis", "dma";
+		samsung,sysreg = <&sysreg_isppre 0>;
+		samsung,phy-bias;
+
+		port {
+			csis0_in: endpoint {
+				remote-endpoint = <&rear_camera_out>;
+				data-lanes = <1 2 3 4>;
+			};
+		};
+	};
+
+	csis1: csis@16240000 {
+		compatible = "samsung,exynos9810-csis";
+		reg = <0x16240000 0x1000>, <0x16180000 0x10000>,
+		      <0x162c0000 0x100>, <0x162c0400 0x100>,
+		      <0x162f0000 0x100>;
+		reg-names = "csis", "phy", "vcdma", "vcdma-common", "dma-common";
+		interrupts = <GIC_SPI 329 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 335 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "csis", "dma";
+		samsung,sysreg = <&sysreg_isppre 2>;
+		samsung,pmu-syscon = <&pmu_system_controller 0x730>;
+
+		port {
+			csis1_in: endpoint {
+				remote-endpoint = <&front_camera_out>;
+				data-lanes = <1 2>;
+			};
+		};
+	};
+};
+
+/*
  * The display and the GPU, as in SheroAbi's galaxy-s9plus-mainline-linux
  * (src/mainline-dts/exynos9810-star2lte.dts, bcee601, GPL-2.0): the S9 has the
  * S9+'s DECON0/DSIM0 pipeline (left running by S-Boot, with the panel set up)
@@ -1831,7 +2057,7 @@
  * and nothing turns them off, so fixed regulators stand for them.
  */
 &{/} {
-	i2c-amp {
+	i2c_amp: i2c-amp {
 		compatible = "i2c-gpio";
 		sda-gpios = <&gpp4 5 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
 		scl-gpios = <&gpp4 4 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
@@ -2106,8 +2332,7 @@
  * gpc1-4 for the rear camera, CIS_CLK1 on gpc1-5 for the front one; stock
  * fimc_is_mclk*_fn while a sensor is on, fimc_is_mclk*_out, output pulled
  * down, while it is off). Samsung pinctrl builds its functions from the DT
- * at probe, so an overlay cannot add them later. Nothing uses them until
- * the camera overlay does.
+ * at probe, so an overlay cannot add them later. The cameras use them.
  */
 &pinctrl_peric1 {
 	hsi2c0_bus: hsi2c0-bus-pins {
