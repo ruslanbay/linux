@@ -5,8 +5,8 @@ Mainline Linux for the Samsung Galaxy S9 (SM-G960F, codename starlte, Exynos 981
 **[VibeOS](https://github.com/pulpoff/vibeos)** (Debian with VibeOS's GNOME Shell), booted by U-Boot from the
 phone's own storage, with TWRP kept in the recovery partition. Most of the phone works: the display at FHD+, the
 GPU, all eight cores at stock speed with stock's thermal limits, Wi-Fi, Bluetooth, the sensors, the cameras, sound,
-charging, hardware video, HDMI over USB-C, the always-on display, NFC's chip, the RTC and light sleep. Calls have
-no audio yet, mobile data is not reliable, and there is no deep sleep and no GPS. See "Features" below, and read
+charging, hardware video, HDMI over USB-C, the always-on display, NFC's chip, the RTC and light sleep; deep sleep
+is in progress. Calls have no audio yet, mobile data is not reliable, and there is no GPS. See "Features" below, and read
 "Installing it" before you try it.
 
 The tree is stable **v7.2.15** (the first commit, the same one as in
@@ -26,17 +26,28 @@ Releases
 ========
 
 None yet: VibeOS has no Galaxy S9 release. `main` is the source of the kernel the test phone runs (its boot
-image "stage 4i10e", 2026-12-25).
+image "stage 4i12", 2026-12-26).
 
 New in this version
 ===================
 
-Stage 4i10e (2026-12-25), after 4c (2026-12-23): all eight cores with CPU frequency scaling, stock's thermal
-limits, sound, Bluetooth, the sensors (with the gyroscope and the barometer), the cameras, NFC, the RTC, charging
-with USB PD, the modem, hardware video decoding and encoding, HDMI over USB-C, the always-on display, light sleep,
-and kernel modules. The panel's commands, brightness, FHD+ and low power mode are written again from Samsung's own
-Galaxy S9 kernel (GPL-2.0), and a flip's event is now sent once the flip has latched by the DRM core's own helpers;
-the flip change of the first version is replaced.
+Stage 4i12 (2026-12-26), after 4i10e (2026-12-25):
+
+* **Deep sleep, in progress.** Suspend to RAM through Samsung's own system power mode, SYS_SLEEP (the firmware
+  has no PSCI SYSTEM_SUSPEND): the steps of Samsung's flexpmu tables, the RTC as a wake-up source, MIF kept up,
+  and what the sleep takes with it put back after it (the TOP domain's pins, the watchdog, the boot's clock
+  gates). UFS goes link-off for it, and a cluster's last core hints its cluster down as Samsung's kernel does.
+  Verified from a minimal system (the rescue shell): 6 of 6 hands-off cycles, woken by the RTC. The full
+  system's resume is still work in progress.
+* **Cameras:** autofocus (the AK7374 and AK7372 lenses) and the rear camera's colours (it is GRBG, as stock says).
+* **Call audio, in progress:** the A-Box starts in the identity domain so that media bypasses its SysMMU, the
+  Calliope DSP's clock (dvfs_aud) and gears through the APM, its registers put back after it, a handset call's
+  routing, and the earpiece's own level in a call.
+* The codec's LDO33 and LDO34 through ACPM, so that it comes back after a hard restart.
+
+The earlier version (stage 4i10e) brought all eight cores, stock's thermal limits, sound, Bluetooth, the sensors,
+the cameras, NFC, the RTC, charging with USB PD, the modem, hardware video, HDMI over USB-C, the always-on
+display, light sleep, kernel modules, and the panel code written from Samsung's own Galaxy S9 kernel.
 
 Features
 ========
@@ -53,8 +64,7 @@ Features
 | Wi-Fi | works | BCM4361 on PCIe (brcmfmac), the firmware from the phone's own `/vendor` |
 | Bluetooth | works | the BCM4361's Bluetooth on UART_BT; the phone's own address is set from its EFS by userspace, and a scan sees devices. Pairing not tried yet |
 | Sensors | works | the BCM4775 hub on its own SPI controller: accelerometer, ambient light, proximity and compass (iio-sensor-proxy), the gyroscope and the barometer as IIO devices |
-| Cameras | works | the rear S5K2L3 (12 MP) and the front S5K3H1 (8 MP) in VibeOS's Camera app through libcamera's software ISP, about 30 fps, previews upright. On this kernel the rear's red and blue are swapped (fixed in the next one); the front's colours are not calibrated yet |
-| Autofocus | partial | the lenses' driver comes with the next kernel; here the cameras have fixed focus |
+| Cameras | works | the rear S5K2L3 (12 MP) and the front S5K3H1 (8 MP) in VibeOS's Camera app through libcamera's software ISP, about 30 fps, previews upright, with autofocus (the AK7374 and AK7372 lenses). The rear uses Samsung's own colour matrices; the front's colours are not calibrated yet |
 | Torch | works | the rear flash LED (white:flash), on and off from the shade |
 | Vibrator | works | the MAX77705's haptic driver |
 | Keys | works | power, volume, and Bixby as VibeOS's side key |
@@ -64,13 +74,13 @@ Features
 | HDMI audio | partial | the DisplayPort's own test tone plays on the TV; its sound card is not in this tree yet |
 | Always-on display | works | the panel's low power mode at 2, 10, 30 or 60 nits through an `lpm` file, as VibeOS's shell uses it on the Galaxy S10e (it needs a udev rule giving `lpm` to the video group) |
 | Media audio | partial | the loudspeaker and the earpiece (both MAX98512 amplifiers) at Samsung's media levels and both microphones work, through the A-Box's direct path; headphone playback is not checked yet (the jack's detection works) |
-| Calls | partial | the modem registers, and calls ring, answer and hang up; no call audio yet: that needs the A-Box's voice firmware (Calliope), which is off in this kernel |
+| Calls | partial | the modem registers, and calls ring, answer and hang up. Call audio is in progress: the A-Box's voice firmware (Calliope) boots for a call from debugfs, with its clock set through the APM, and a call stayed up with it; the earpiece and microphone routing is written but not finished |
 | Mobile data | partial | the LTE session comes up and DNS works, but traffic stalls after the first exchange (under investigation) |
 | Modem | works | the Shannon CP boots by itself at boot and registers on LTE (the `exynos9810-cp` module, booted by VibeOS's modem service, which is not in this repository) |
 | NFC | works (the chip) | the S3NRN82 powers up and down as `nfc0`; no tag read yet |
 | RTC | works | keeps UTC across reboots; its alarm wakes the phone from sleep |
-| Light sleep (s2idle) | works | with RTC wakes, Wi-Fi taken down around it by userspace. Its battery drain is not measured yet |
-| Deep sleep (suspend to RAM) | not yet | |
+| Light sleep (s2idle) | works | woken by the RTC; Wi-Fi is taken down around it by userspace. Battery drain not measured yet |
+| Deep sleep (suspend to RAM) | partial | through Samsung's SYS_SLEEP (the AP only, MIF kept up): verified from a minimal system (the rescue shell), 6 of 6 hands-off cycles woken by the RTC; the full system's resume is work in progress. Battery drain not measured yet |
 | GNSS | not yet | the engine runs, but hears no satellites (suspected hardware) |
 | Fingerprint | not yet | runs in TrustZone only on stock |
 | USB | works | device mode (DWC3): USB networking and a serial port from the initramfs on. USB host mode not yet |
@@ -90,11 +100,10 @@ Known issues
 
 * **A white bar at the bottom of the screen during boot,** 2 to 3 s after S-Boot's logo, until the shell's first
   frame.
-* **VibeOS does not suspend the S9 by itself yet.** Light sleep works when asked for (`rtcwake -m freeze`), but
-  `mobian/rootfs/` still masks the sleep targets and has logind ignore the keys that would suspend, as the first
-  boots came back from suspend with UFS dead. The screen still blanks; with the screen off the awake phone draws
-  about 400 mA.
-* **The rear camera's red and blue are swapped** on this kernel.
+* **When the phone sleeps is VibeOS's choice, not systemd's:** `mobian/rootfs/` masks systemd's sleep targets and
+  has logind ignore the keys that would suspend (the first boots came back from suspend with UFS dead), so the
+  phone sleeps only when VibeOS's sleep daemon or `rtcwake` asks. With the screen off and awake it draws about
+  400 mA.
 * **The initramfs is a bring-up one.** While it runs (a few seconds at every boot, and for good when it cannot
   start the root), it serves root shells over USB without a password: telnet and SSH on 10.66.9.1 and a shell on
   the USB serial port. U-Boot passes `starlte.debug`, which makes the initramfs reset into TWRP if the root has
@@ -229,7 +238,7 @@ mobian/
 
 | Path | What it is |
 | --- | --- |
-| `kernel.config` | the configuration of the test phone's kernel (stage 4i10e), with the initramfs path made relative |
+| `kernel.config` | the configuration of the test phone's kernel (stage 4i12), with the initramfs path made relative |
 | `uboot/u-boot-starlte.patch`, `uboot/build.sh` | U-Boot: [chiffathefox/u-boot](https://github.com/chiffathefox/u-boot) (branch exynos9820) at `dec4927b4ad5`, the Galaxy S10e's base too, with the S20 FE's board and then the S9's on top; `build.sh` fetches, patches and builds it (`exynos9810_defconfig`) |
 | `uboot/starlte-ubshim.S`, `uboot/build-ubshim.sh` | the shim in front of U-Boot (see Booting it) |
 | `uboot/starlte-fit.its`, `uboot/make-boot.sh`, `uboot/mkboot-starlte.py` | the FIT and the BOOT image |
@@ -257,8 +266,9 @@ Credits
   the pin controller tables, which U-Boot's 9810 pinctrl follows too).
 * **Samsung's open-source kernel** for the Galaxy S9 (GPL-2.0, the Exynos9810-LTS universal9810 tree): the UFS
   calibration (`ufs-cal-9810`, unchanged), the panel's command, brightness, DSU and low power mode sequences and
-  the DSIM and DECON programming the panel code follows, and facts: the reboot reasons, the clock gates, the PMU's
-  CPU, cluster and power domain sequences, the modem's IPC, the cameras' and the heart-rate sensor's settings, the
+  the DSIM and DECON programming the panel code follows, the SYS_SLEEP steps of its flexpmu tables
+  (`drivers/soc/samsung/exynos9810-pm-tables.h`, made by `scripts/exynos9810-pm-tables.py`), and facts: the reboot
+  reasons, the clock gates, the PMU's CPU, cluster and power domain sequences, the modem's IPC, the cameras' and the heart-rate sensor's settings, the
   amplifiers' init, the charger's, the gauge's and the thermal limits, S-Boot's memory carve-outs.
 * **Cirrus Logic**'s extcon-madera (GPL-2.0): the headset detection's reference.
 * The **Scion project**'s [starlte documentation](https://github.com/Scion-Project/scion-starlte) (MIT-0): facts only.
