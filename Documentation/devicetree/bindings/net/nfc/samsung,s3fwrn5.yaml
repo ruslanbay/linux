@@ -15,6 +15,7 @@ properties:
       - samsung,s3fwrn5-i2c
       - samsung,s3fwrn82
       - samsung,s3nrn4v
+      - samsung,s3nrn82
 
   en-gpios:
     maxItems: 1
@@ -76,6 +77,7 @@ allOf:
             enum:
               - samsung,s3fwrn5-i2c
               - samsung,s3nrn4v
+              - samsung,s3nrn82
     then:
       required:
         - interrupts
@@ -87,7 +89,9 @@ allOf:
         properties:
           compatible:
             contains:
-              const: samsung,s3nrn4v
+              enum:
+                - samsung,s3nrn4v
+                - samsung,s3nrn82
     then:
       properties:
         clk-req-gpios: false

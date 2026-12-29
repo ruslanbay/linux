@@ -98,7 +98,10 @@
 				     <0x10403038>,	/* QCH_CON_USI03_USI */
 				     <0x1041101c>,	/* PERIC0 USI03 SW_CONF */
 				     <0x104b00c4>,	/* USI03 USI_CON */
-				     <0x10430020>;	/* gpp1 CON (touch SCL/SDA = gpp1-4/5) */
+				     <0x10430020>,	/* gpp1 CON (touch SCL/SDA = gpp1-4/5) */
+				     <0x10801820>,	/* DIV_CLK_PERIC1_USI08_USI */
+				     <0x10802040>,	/* GATE_CLK_PERIC1_USI08_USI */
+				     <0x1081102c>;	/* PERIC1 USI08 SW_CONF */
 		s9p,gate-registers = <0x14202014>,	/* GATE_CLK_USI_CMGP03 */
 				     <0x1a242028>,	/* GATE_CLKCMU_CMGP_BUS (CMU top) */
 				     <0x142020a8>,	/* USI_CMGP03 IPCLK port */
@@ -144,12 +147,20 @@
 				    <0x1081103c 0x4>,	/* PERIC1 USI10 SW_CONF: I2C (S2MPB02) */
 				    <0x109200c4 0x0>,	/* USI10 USI_CON: reset off */
 				    <0x109300c4 0x0>,	/* USI10_I2C USI_CON: reset off (the expander) */
-				    <0x108400c4 0x0>;	/* UART_BT USI_CON: reset off (Bluetooth) */
+				    <0x108400c4 0x0>,	/* UART_BT USI_CON: reset off (Bluetooth) */
+				    /*
+				     * USI08 (NFC, HRM): its gate, RSTNSYNC and ports are left
+				     * as S-Boot leaves them, open without manual control
+				     * (0x00200000), so they can still gate themselves.
+				     */
+				    <0x1081102c 0x4>,	/* PERIC1 USI08 SW_CONF: I2C (NFC, HRM) */
+				    <0x108e00c4 0x0>;	/* USI08 USI_CON: reset off */
 		s9p,or-registers = <0x143600c8 0x2>,	/* USI_CMGP03 USI_OPTION: CLKREQ_ON */
 				   <0x104b00c8 0x2>,	/* USI03 USI_OPTION: CLKREQ_ON */
 				   <0x109200c8 0x2>,	/* USI10 USI_OPTION: CLKREQ_ON */
 				   <0x109300c8 0x2>,	/* USI10_I2C USI_OPTION: CLKREQ_ON */
-				   <0x108400c8 0x2>;	/* UART_BT USI_OPTION: CLKREQ_ON */
+				   <0x108400c8 0x2>,	/* UART_BT USI_OPTION: CLKREQ_ON */
+				   <0x108e00c8 0x2>;	/* USI08 USI_OPTION: CLKREQ_ON */
 		s9p,pll-enable = <0x1a240220>;		/* PLL_CON0_PLL_SHARED2 */
 		/*
 		 * CHUB USI00, the sensor hub's SPI: its bus runs from PLL_SHARED2,
@@ -192,6 +203,25 @@
 		enable-active-high;
 		pinctrl-0 = <&motor_boost_en>;
 		pinctrl-names = "default";
+	};
+
+	/*
+	 * VDD_NFC_1P8, the S2MPS18's LDO38 (stock ldo38_reg: 1.8 V,
+	 * regulator-initial-mode 2, on while PWREN_MIF is up), control register
+	 * 0x6f through the APM: the NFC controller's PVDD and the pull-ups of
+	 * USI08's bus, which the heart-rate sensor shares (stock
+	 * hrmsensor,i2c_1p8). Stock turns it on at the NFC driver's probe
+	 * (sec-nfc,ldo_control) and never off; S-Boot leaves it on (0xac), so
+	 * always on here, in stock's mode, and never written while it is.
+	 */
+	vdd_nfc_1p8: regulator-vdd-nfc-1p8 {
+		compatible = "samsung,s9p-acpm-ldo";
+		samsung,ctrl-reg = <0x6f>;
+		samsung,on-mode = <2>;
+		regulator-name = "VDD_NFC_1P8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
 	};
 
 	/*
@@ -667,6 +697,25 @@
 		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
 		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
 	};
+
+	/* the heart-rate sensor's INT (stock hrm-irq): an EINT, no pull */
+	hrm_irq: hrm-irq-pins {
+		samsung,pins = "gpp3-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
+
+	/* its enable (stock hrm-en): pulled down, and an input in sleep */
+	hrm_en: hrm-en-pins {
+		samsung,pins = "gpg1-6";
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV3>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
+	};
 };
 
 &pinctrl_alive {
@@ -731,6 +780,15 @@
 };
 
 &pmu_system_controller {
+	/*
+	 * CLKOUT1 (stock OSC_NFC; exynos-clkout, the 990's layout): its select
+	 * 0, the only parent listed, is the TCXO. S-Boot leaves it selected and
+	 * the output off (0x14060a0c = 0x1). CLKOUT0 (OSC_AUD) is not touched.
+	 */
+	#clock-cells = <1>;
+	clocks = <&oscclk>;
+	clock-names = "clkout0";
+
 	/*
 	 * S-Boot's reboot reason, PMU INFORM3 (downstream sec_reboot.c):
 	 * 0x12345670 | 0 normal, 1 download, 4 recovery. INFORM2 = 0x12345678
@@ -941,10 +999,11 @@
 	 * PERIC1 USI10 as HSI2C (stock hsi2c@10920000, SPI 436, 100 kHz): the
 	 * S2MPB02 camera PMIC. Its regulators are stock's nodes for the rails
 	 * the cameras use (stock's names and voltages); BUCK1 (the S2MPB03's
-	 * input) and the buck-boost are on from boot as stock keeps them. The
-	 * others (stock's LDO9 and VDD_GRIP LDO17, on from the bootloader, the
-	 * OIS, HRM and proximity LED rails) have no node, so nothing changes
-	 * them. Its flash LED cell is the torch (white:flash).
+	 * input) and the buck-boost are on from boot as stock keeps them, and
+	 * LDO8 is the heart-rate sensor's HRM_1.8V_AP. The others (stock's LDO9
+	 * and VDD_GRIP LDO17, on from the bootloader, the OIS and proximity LED
+	 * rails) have no node, so nothing changes them. Its flash LED cell is
+	 * the torch (white:flash).
 	 */
 	hsi2c_24: i2c@10920000 {
 		compatible = "samsung,exynosautov9-hsi2c";
@@ -998,6 +1057,12 @@
 					regulator-max-microvolt = <1800000>;
 				};
 
+				hrm_vdd: ldo8 {
+					regulator-name = "HRM_1.8V_AP";
+					regulator-min-microvolt = <1800000>;
+					regulator-max-microvolt = <1800000>;
+				};
+
 				cam_vdda_vt: ldo13 {
 					regulator-name = "VDDA_2.8V_VT";
 					regulator-min-microvolt = <2800000>;
@@ -1016,6 +1081,64 @@
 					regulator-max-microvolt = <2800000>;
 				};
 			};
+		};
+	};
+
+	/*
+	 * PERIC1 USI08 in I2C mode (stock hsi2c@108E0000, SPI 432, 400 kHz from
+	 * stock's 200 MHz default-clk: DIV_CLK_PERIC1_USI08_USI is /4 as USI10's,
+	 * gpp5-0/1): the NFC controller and the heart-rate sensor. S-Boot leaves
+	 * the USI unconfigured (SW_CONF 0) and its gates open without manual
+	 * control; the clock-gates node selects I2C and lets it out of reset.
+	 */
+	hsi2c_20: i2c@108e0000 {
+		compatible = "samsung,exynosautov9-hsi2c";
+		reg = <0x108e0000 0x1000>;
+		interrupts = <GIC_SPI 432 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		clocks = <&hsi2c_clk_stub>, <&hsi2c_clk_stub>;
+		clock-names = "hsi2c", "hsi2c_pclk";
+		clock-frequency = <400000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&hsi2c20_bus>;
+
+		/*
+		 * The S3NRN82 (stock sec-nfc@27). Its power-down (VEN, high =
+		 * off) and FIRM lines are the expander's 11 and 9, its IRQ
+		 * gpa1-2 (rising, as stock requests it), its CLK_REQ gpa2-6. Its
+		 * 26 MHz reference is the PMU's CLKOUT1 (stock OSC_NFC, TCXO),
+		 * switched on CLK_REQ as stock's sec-nfc,nfc_ap_clk does. The
+		 * firmware and the RF registers stay as they are in its flash.
+		 */
+		nfc@27 {
+			compatible = "samsung,s3nrn82";
+			reg = <0x27>;
+			interrupts-extended = <&gpa1 2 IRQ_TYPE_EDGE_RISING>;
+			en-gpios = <&expander 11 GPIO_ACTIVE_HIGH>;
+			wake-gpios = <&expander 9 GPIO_ACTIVE_HIGH>;
+			clk-req-gpios = <&gpa2 6 GPIO_ACTIVE_HIGH>;
+			clocks = <&pmu_system_controller 0>;
+			pvdd-supply = <&vdd_nfc_1p8>;
+		};
+
+		/*
+		 * The heart-rate sensor (stock hrmsensor@57, Samsung's
+		 * max86915.c): HRM_1.8V_AP (S2MPB02 LDO8) and its enable
+		 * (stock's hrm_boost_en, gpg1-6), both off unless it is read,
+		 * as stock; the bus's pull-ups (VDD_NFC_1P8) as vio. Its INT is
+		 * gpp3-0, falling, as stock requests it.
+		 */
+		heart-rate@57 {
+			compatible = "maxim,max86915";
+			reg = <0x57>;
+			interrupt-parent = <&gpp3>;
+			interrupts = <0 IRQ_TYPE_EDGE_FALLING>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&hrm_irq>, <&hrm_en>;
+			vdd-supply = <&hrm_vdd>;
+			vio-supply = <&vdd_nfc_1p8>;
+			enable-gpios = <&gpg1 6 GPIO_ACTIVE_HIGH>;
 		};
 	};
 
@@ -1998,6 +2121,14 @@
 		samsung,pins = "gpc0-2", "gpc0-3";
 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
 		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	/* USI08 (the NFC controller's and the heart-rate sensor's bus), stock's */
+	hsi2c20_bus: hsi2c20-bus-pins {
+		samsung,pins = "gpp5-0", "gpp5-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
 	};
 

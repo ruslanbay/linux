@@ -31,6 +31,15 @@ enum s3fwrn5_variant {
 	 * cmd.
 	 */
 	S3FWRN5_VARIANT_S3NRN4V,
+	/*
+	 * S3NRN82 on I2C (the Galaxy S9's and S10's): it runs the firmware in
+	 * its own flash, which the phone's stock stack keeps current, with
+	 * the RF registers stored next to it. Its bootloader takes images
+	 * signed with SHA-256 at 0x2000, not the S3FWRN5 protocol this driver
+	 * speaks, so it never enters firmware mode here; nothing is uploaded.
+	 * The FW_CFG clock selector is sent only when asked (s3nrn82_fw_cfg).
+	 */
+	S3FWRN5_VARIANT_S3NRN82,
 };
 
 struct s3fwrn5_phy_ops {

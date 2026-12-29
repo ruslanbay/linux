@@ -91,7 +91,7 @@ static void s3fwrn5_i2c_pvdd_off_action(void *data)
 
 	mutex_lock(&phy->common.mutex);
 	if (phy->common.pvdd_on) {
-		gpiod_set_value(phy->common.gpio_en, 1);
+		gpiod_set_value_cansleep(phy->common.gpio_en, 1);
 		regulator_disable(phy->common.pvdd);
 		phy->common.pvdd_on = false;
 	}
@@ -353,6 +353,7 @@ static void s3fwrn5_i2c_remove(struct i2c_client *client)
 static const struct i2c_device_id s3fwrn5_i2c_id_table[] = {
 	{ .name = "s3fwrn5_i2c", .driver_data = S3FWRN5_VARIANT_FWDL },
 	{ .name = "s3nrn4v", .driver_data = S3FWRN5_VARIANT_S3NRN4V },
+	{ .name = "s3nrn82", .driver_data = S3FWRN5_VARIANT_S3NRN82 },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, s3fwrn5_i2c_id_table);
@@ -362,6 +363,8 @@ static const struct of_device_id of_s3fwrn5_i2c_match[] = {
 	  .data = (void *)S3FWRN5_VARIANT_FWDL },
 	{ .compatible = "samsung,s3nrn4v",
 	  .data = (void *)S3FWRN5_VARIANT_S3NRN4V },
+	{ .compatible = "samsung,s3nrn82",
+	  .data = (void *)S3FWRN5_VARIANT_S3NRN82 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, of_s3fwrn5_i2c_match);

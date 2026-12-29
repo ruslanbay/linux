@@ -23,6 +23,17 @@ module_param(rf_calib, uint, 0644);
 MODULE_PARM_DESC(rf_calib,
 		 "S3NRN4V RF calibration: 0 = leave the chip's alone (default), 1 = log the chip's versions, 2 = upload hwreg/swreg");
 
+/*
+ * The S3NRN82's FW_CFG clock selector (0x12 for the Exynos boards' 26 MHz
+ * TCXO, 0x11 for 19.2 MHz: stock's libnfc-sec-vendor.conf FW_CFG_CLK_SPEED)
+ * after CORE_RESET, as the S3NRN4V always gets it. Off by default: the chip
+ * keeps its own setting, and this is the switch to try if it does not poll.
+ */
+static bool s3nrn82_fw_cfg;
+module_param(s3nrn82_fw_cfg, bool, 0644);
+MODULE_PARM_DESC(s3nrn82_fw_cfg,
+		 "S3NRN82: send the FW_CFG clock selector after CORE_RESET (default off)");
+
 #define S3FWRN5_NFC_PROTOCOLS  (NFC_PROTO_JEWEL_MASK | \
 				NFC_PROTO_MIFARE_MASK | \
 				NFC_PROTO_FELICA_MASK | \
@@ -145,6 +156,9 @@ static int s3fwrn5_nci_setup(struct nci_dev *ndev)
 	if (info->variant == S3FWRN5_VARIANT_S3NRN4V)
 		return s3fwrn5_nci_clk_cfg(info);
 
+	if (info->variant == S3FWRN5_VARIANT_S3NRN82 && s3nrn82_fw_cfg)
+		return s3fwrn5_nci_clk_cfg(info);
+
 	return 0;
 }
 
@@ -177,6 +191,19 @@ static int s3fwrn5_nci_post_setup(struct nci_dev *ndev)
 		if (ret < 0)
 			dev_warn(&ndev->nfc_dev->dev,
 				 "RF calibration data update failed (%d)\n", ret);
+		return 0;
+	}
+
+	/*
+	 * The S3NRN82 keeps the firmware and RF registers in its flash; this
+	 * driver's download protocol is not its bootloader's. CORE_RESET and
+	 * CORE_INIT are done: nothing else to set up.
+	 */
+	if (info->variant == S3FWRN5_VARIANT_S3NRN82) {
+		dev_info(&ndev->nfc_dev->dev,
+			 "S3NRN82: NCI %u.%u, manufacturer %#04x, firmware info %#010x\n",
+			 ndev->nci_ver >> 4, ndev->nci_ver & 0xf,
+			 ndev->manufact_id, ndev->manufact_specific_info);
 		return 0;
 	}
 

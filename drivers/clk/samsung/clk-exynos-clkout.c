@@ -31,6 +31,9 @@
  * The Exynos 990 has two outputs: CLKOUT0 in PMU_DEBUG and CLKOUT1 in its own
  * register after it, each with a 6-bit select at bit 8 and the disable bit at
  * bit 0. CLKOUT1 is the one boards use (the S20 FE's NFC reference clock).
+ * The Exynos 9810's are laid out the same (stock clkout_exynos9810.c: CLKOUT1
+ * at 0xa0c, select 0 the TCXO; ra_enable_clkout() writes 0 to bit 0 to
+ * enable): its CLKOUT1 is OSC_NFC, the Galaxy S9's NFC reference clock.
  */
 #define EXYNOS990_CLKOUT1_REG		0xa0c
 #define EXYNOS990_CLKOUT_MUX_MASK	0x3f
@@ -93,6 +96,9 @@ static const struct of_device_id exynos_clkout_ids[] = {
 		.data = &exynos_clkout_exynos5,
 	}, {
 		.compatible = "samsung,exynos990-pmu",
+		.data = &exynos_clkout_exynos990,
+	}, {
+		.compatible = "samsung,exynos9810-pmu",
 		.data = &exynos_clkout_exynos990,
 	}, { }
 };
