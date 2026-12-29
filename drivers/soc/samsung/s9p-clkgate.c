@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * From SheroAbi's galaxy-s9plus-mainline-linux (src/soc/s9p-clkgate.c,
- * commit 7bf3313, GPL-2.0), unchanged. The Galaxy S9 (starlte) uses it for
+ * commit 7bf3313, GPL-2.0), changed for the Galaxy S9 in VibeOS: the late
+ * gates after the PLLs (2026-12-24) and the boot's writes replayed after a
+ * system sleep (2026-12-26). The
+ * Galaxy S9 (starlte) uses it for
  * the MAX77705's bus, USI_CMGP03 (hsi2c@14360000), until there is a 9810 CMU
  * driver; the device tree lists the registers.
  *

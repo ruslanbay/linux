@@ -34,6 +34,12 @@
  * the blocks. Bound, it makes "deep" available in /sys/power/mem_sleep (the
  * firmware's PSCI 0.1 has no SYSTEM_SUSPEND, so it is otherwise missing).
  *
+ * Some of what is done here was found by comparing notes with ztOS's own
+ * SYS_SLEEP backend for this phone (its credit is at the pin table below):
+ * that the SoC RTC alarm's wake bit must be open, that the MIF hold is
+ * written again after the firmware call, EINT_WAKEUP_MASK2 all ones, and that
+ * the TOP pins and WDT0 lose their registers. Facts only: none of its code.
+ *
  * The cores and the M3 cluster are taken down by exynos9810-cpupm.c, through
  * CPU hotplug, before the syscore step; CPU0 is the only core left here.
  */
@@ -132,23 +138,32 @@ struct exynos9810_pm_seq {
 #define EXYNOS9810_APM_MIF_ALWAYS_ON	0x0204f95c
 
 /*
- * The TOP domain's pin controllers lose their registers in SYS_SLEEP, and
- * exit_sleep releases the pads' retention at once, while pinctrl-samsung
- * restores the banks only in its noirq resume: in between, every output pin
- * would drop to its reset state. As stock does it (its pinctrl restore in
- * syscore resume, before PMUCAL releases the pads), their CON, DAT, PUD and
- * DRV are saved here and put back before exit_sleep. The banks are
+ * The TOP domain's pin controllers (the four below; their banks are
  * pinctrl-exynos-arm64.c's exynos9810_pin_banks4-7, all EXYNOS850 "off"
- * banks, 0x20 apart.
+ * banks, 0x20 apart) come out of SYS_SLEEP with every register at its reset
+ * value. exit_sleep lets go of the pads' retention straight away, and
+ * pinctrl-samsung writes the banks back only in its noirq resume, so for that
+ * stretch each output would sit at its reset state. Stock avoids it by
+ * restoring pinctrl in syscore resume, before PMUCAL releases the pads; here
+ * CON, DAT, PUD and DRV are saved at suspend and written back before
+ * exit_sleep.
+ *
+ * Credit: ztOS found this on the Galaxy S9 (the PCAL6524 expander's reset,
+ * gpg3-6, dropped in the sleep, and Bluetooth's BT_EN with it), and its table
+ * of these controllers and their bank counts is the one used here: Zerone
+ * Laboratories' ztos-device-samsung-starlte, power/suspend/platform.c
+ * (gpio_banks[], as of commit c5387d1),
+ * https://github.com/Zerone-Laboratories/ztos-device-samsung-starlte.
+ * Taken as facts about the hardware; the code here is this driver's own.
  */
 static const struct {
 	u32 base;
 	u8 banks;
 } exynos9810_pm_pin_ctrl[] = {
-	{ 0x10430000, 7 },	/* PERIC0: gpp0-3, gpg0-2 */
-	{ 0x10830000, 7 },	/* PERIC1: gpp4-6, gpc0-1, gpd0, gpg3 */
-	{ 0x11050000, 1 },	/* FSYS0: gpf0 */
-	{ 0x11430000, 2 },	/* FSYS1: gpf1-2 */
+	{ 0x10430000, 7 },	/* PERIC0, 7 banks: gpp0..gpp3, gpg0..gpg2 */
+	{ 0x10830000, 7 },	/* PERIC1, 7 banks: gpp4..gpp6, gpc0, gpc1, gpd0, gpg3 */
+	{ 0x11050000, 1 },	/* FSYS0, 1 bank: gpf0 */
+	{ 0x11430000, 2 },	/* FSYS1, 2 banks: gpf1, gpf2 */
 };
 
 #define EXYNOS9810_PM_PIN_CTRLS		ARRAY_SIZE(exynos9810_pm_pin_ctrl)
