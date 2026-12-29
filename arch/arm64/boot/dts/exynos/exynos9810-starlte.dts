@@ -466,7 +466,8 @@
 			no-map;
 		};
 
-		modem@f0000000 {
+		/* the CP's (exynos9810-cp) */
+		modem_if: modem@f0000000 {
 			reg = <0x0 0xf0000000 0x9200000>;
 			no-map;
 		};
@@ -2056,5 +2057,32 @@
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
 		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
 		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
+};
+
+&soc {
+	/*
+	 * The CP (Shannon modem): stock mcu_ipc@14170000 (its mailbox, SPI 69),
+	 * ss310ap's AP2CP_CFG at 0x14820000, and mif_pdata's board revision
+	 * straps. Probing touches no CP state: exynos9810-cp masks the CP's
+	 * doorbells, reads the straps and makes its character devices. The CP
+	 * starts only when the boot tool (cpboot) asks.
+	 */
+	modem@14170000 {
+		compatible = "samsung,exynos9810-cp";
+		reg = <0x14170000 0x180>, <0x14820000 0x4>;
+		reg-names = "mailbox", "ap2cp-cfg";
+		interrupts = <GIC_SPI 69 IRQ_TYPE_LEVEL_HIGH>;
+		memory-region = <&modem_if>;
+		samsung,pmu-syscon = <&pmu_system_controller>;
+		/* the board revision, LSB first */
+		samsung,sys-rev-gpios = <&gpg3 3 GPIO_ACTIVE_HIGH>,
+					<&gpg3 2 GPIO_ACTIVE_HIGH>,
+					<&gpg3 1 GPIO_ACTIVE_HIGH>,
+					<&gpg3 0 GPIO_ACTIVE_HIGH>,
+					<&gpg1 5 GPIO_ACTIVE_HIGH>,
+					<&gpg1 4 GPIO_ACTIVE_HIGH>,
+					<&gpg1 3 GPIO_ACTIVE_HIGH>,
+					<&gpg1 2 GPIO_ACTIVE_HIGH>;
 	};
 };
