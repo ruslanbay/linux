@@ -28,6 +28,11 @@ struct brcmf_commonring {
 	bool inited;
 	bool was_full;
 
+	/* H2D item stamping: next unstamped item, phase bit, sequence */
+	u16 stamp_ptr;
+	u8 phase;
+	u32 seqnum;
+
 	atomic_t outstanding_tx;
 };
 

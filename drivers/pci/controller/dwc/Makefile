@@ -9,6 +9,7 @@ obj-$(CONFIG_PCIE_ANDES_QILAI) += pcie-andes-qilai.o
 obj-$(CONFIG_PCIE_ESWIN) += pcie-eswin.o
 obj-$(CONFIG_PCI_DRA7XX) += pci-dra7xx.o
 obj-$(CONFIG_PCI_EXYNOS) += pci-exynos.o
+obj-$(CONFIG_PCIE_EXYNOS9810) += pcie-exynos9810.o
 obj-$(CONFIG_PCIE_EXYNOS990) += pcie-exynos990.o
 obj-$(CONFIG_PCIE_EXYNOS990_GEN4) += pcie-exynos990-gen4.o
 obj-$(CONFIG_PCIE_FU740) += pcie-fu740.o

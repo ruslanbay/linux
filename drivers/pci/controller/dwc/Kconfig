@@ -22,6 +22,16 @@ config PCIE_DW_HOST
 	select IRQ_MSI_LIB
 	select PCI_HOST_COMMON
 
+config PCIE_EXYNOS9810
+	tristate "Samsung Exynos 9810 PCIe host controller (WiFi)"
+	depends on PCI && OF && ARM64 && PCI_MSI
+	select PCIE_DW_HOST
+	select PCIE_DW
+	help
+	  PCIe channel 0 of the Exynos 9810, wired to the WiFi module on the
+	  Galaxy S9/S9+. The PHY is programmed with Samsung's own CAL sequence
+	  from the driver; the single endpoint is served with MSI only.
+
 config PCIE_DW_EP
 	bool
 	select PCIE_DW
