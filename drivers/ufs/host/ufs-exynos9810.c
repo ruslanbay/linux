@@ -1008,8 +1008,18 @@ static int exynos_ufs_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	if (status == PRE_CHANGE)
 		return 0;
 
-	hci_writel(ufs, 0, HCI_GPIO_OUT);
-	exynos_ufs_ctrl_phy_pwr(ufs, false);
+	/*
+	 * The PHY goes down, and the device is held in reset, only when the
+	 * link is off. With the link active, or in Hibern8 (which clock gating
+	 * enters while idle), the core expects it back on resume; powering the
+	 * PHY down under it left the link dead ("link recovery failed", the
+	 * root file system's journal aborted), and on this SoC a Hibern8 exit
+	 * fails with the PHY powered down in between.
+	 */
+	if (ufshcd_is_link_off(hba)) {
+		hci_writel(ufs, 0, HCI_GPIO_OUT);
+		exynos_ufs_ctrl_phy_pwr(ufs, false);
+	}
 
 	return 0;
 }
@@ -1018,7 +1028,8 @@ static int exynos_ufs_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct exynos9810_ufs *ufs = to_exynos_ufs(hba);
 
-	exynos_ufs_ctrl_phy_pwr(ufs, true);
+	if (ufshcd_is_link_off(hba))
+		exynos_ufs_ctrl_phy_pwr(ufs, true);
 	exynos_ufs_config_sysreg(ufs);
 	exynos_ufs_config_smu(ufs);
 	exynos_ufs_ctrl_auto_hci_clk(ufs, false);
@@ -1194,8 +1205,41 @@ static const struct of_device_id exynos9810_ufs_match[] = {
 };
 MODULE_DEVICE_TABLE(of, exynos9810_ufs_match);
 
+/*
+ * At system PM level 0 the device and the link are to stay active across
+ * system suspend, yet ufshcd_system_suspend() still stops the host's clocks
+ * and puts its supplies in low power mode under the "active" link. On the
+ * Galaxy S9 that leaves the M-PHY link dead at resume: link recovery fails
+ * and the root file system's journal aborts (12-24 and 12-25). At level 0
+ * the host is therefore left alone in system suspend, powered and clocked,
+ * as it is while awake; the levels that take the link down still go through
+ * the core. Whether suspend was skipped is kept for the resume, so that a
+ * level changed in between cannot pair a skipped suspend with a resume.
+ */
+static bool exynos9810_ufs_suspend_skipped;
+
+static int exynos9810_ufs_system_suspend(struct device *dev)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+
+	exynos9810_ufs_suspend_skipped = hba->spm_lvl == UFS_PM_LVL_0;
+	if (exynos9810_ufs_suspend_skipped)
+		return 0;
+	return ufshcd_system_suspend(dev);
+}
+
+static int exynos9810_ufs_system_resume(struct device *dev)
+{
+	if (exynos9810_ufs_suspend_skipped) {
+		exynos9810_ufs_suspend_skipped = false;
+		return 0;
+	}
+	return ufshcd_system_resume(dev);
+}
+
 static const struct dev_pm_ops exynos9810_ufs_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(ufshcd_system_suspend, ufshcd_system_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(exynos9810_ufs_system_suspend,
+				exynos9810_ufs_system_resume)
 	SET_RUNTIME_PM_OPS(ufshcd_runtime_suspend, ufshcd_runtime_resume, NULL)
 	.prepare	= ufshcd_suspend_prepare,
 	.complete	= ufshcd_resume_complete,

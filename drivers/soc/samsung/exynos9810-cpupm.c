@@ -55,12 +55,24 @@
 #define GRP2_INTR_BID_PEND		0x0208
 #define GRP2_INTR_BID_CLEAR		0x020c
 
+/*
+ * The APM mailbox (also used by s9p-acpm, which touches only INTGR0, INTCR1
+ * and INTSR1): flexpmu_cal_cpu_exynos9810.h's clusterN_off sets bit 24 of
+ * MAILBOX_APM2AP (INTMR0) once a cluster's last core goes, so that the APM
+ * powers the cluster down with it, and clusterN_on clears it again.
+ */
+#define EXYNOS9810_APM_MBOX_BASE	0x14100000
+#define EXYNOS9810_APM_MBOX_SIZE	0x1000
+#define MAILBOX_APM2AP			0x0010
+#define MAILBOX_CLUSTER_DOWN		BIT(24)
+
 /* flexpmu_cal_define_exynos9810.h */
 #define CPU_INFORM_CLEAR		0
 #define CPU_INFORM_C2			1
 
 static void __iomem *pmu;
 static void __iomem *intr_gen;
+static void __iomem *apm_mbox;
 static DEFINE_RAW_SPINLOCK(exynos9810_cpupm_lock);
 static int exynos9810_cpupm_online_state;
 
@@ -110,29 +122,58 @@ static void exynos9810_cpu_pmu(unsigned int cpu, bool down)
 	raw_spin_unlock(&exynos9810_cpupm_lock);
 }
 
-/* on the core, before it first idles */
+/* no other online core in this core's cluster, as the PMU counts them */
+static bool exynos9810_cluster_empty(unsigned int cpu)
+{
+	unsigned int other, cluster = exynos9810_phycpu(cpu) / 4;
+
+	for_each_online_cpu(other)
+		if (other != cpu && exynos9810_phycpu(other) / 4 == cluster)
+			return false;
+	return true;
+}
+
+/* stock's cal_cluster_enable/disable (flexpmu: the mailbox bit only) */
+static void exynos9810_cluster_pmu(bool down)
+{
+	raw_spin_lock(&exynos9810_cpupm_lock);
+	exynos9810_rmw(apm_mbox + MAILBOX_APM2AP, MAILBOX_CLUSTER_DOWN,
+		       down ? MAILBOX_CLUSTER_DOWN : 0);
+	dsb(sy);
+	raw_spin_unlock(&exynos9810_cpupm_lock);
+}
+
+/* on the core, before it first idles: the cluster first, as stock's hotplug_in */
 static int exynos9810_cpu_power_up(unsigned int cpu)
 {
+	if (exynos9810_cluster_empty(cpu))
+		exynos9810_cluster_pmu(false);
 	exynos9810_cpu_pmu(cpu, false);
 	return 0;
 }
 
-/* on the core, interrupts off, right before PSCI CPU_OFF */
+/*
+ * On the core, interrupts off, right before PSCI CPU_OFF: the core, then
+ * its cluster if it is the last (only in system suspend, see may_go).
+ */
 static int exynos9810_cpu_power_down(unsigned int cpu)
 {
 	exynos9810_cpu_pmu(cpu, true);
+	if (exynos9810_cluster_empty(cpu))
+		exynos9810_cluster_pmu(true);
 	return 0;
 }
 
 /* early on the way down, while it can still be refused (clusters as the PMU counts them) */
 static int exynos9810_cpu_may_go(unsigned int cpu)
 {
-	unsigned int other;
-
-	for_each_online_cpu(other)
-		if (other != cpu &&
-		    exynos9810_phycpu(other) / 4 == exynos9810_phycpu(cpu) / 4)
-			return 0;
+	/*
+	 * System suspend takes every secondary core down, and a cluster's
+	 * last one powers its cluster down with it (stock's cluster sequence
+	 * in power_down); from userspace the last one stays.
+	 */
+	if (cpuhp_tasks_frozen || !exynos9810_cluster_empty(cpu))
+		return 0;
 	pr_info("exynos9810-cpupm: CPU%u is the last of its cluster and stays\n",
 		cpu);
 	return -EBUSY;
@@ -169,7 +210,8 @@ static int __init exynos9810_cpupm_init(void)
 
 	pmu = ioremap(EXYNOS9810_PMU_BASE, EXYNOS9810_PMU_SIZE);
 	intr_gen = ioremap(EXYNOS9810_INTR_GEN_BASE, EXYNOS9810_INTR_GEN_SIZE);
-	if (!pmu || !intr_gen) {
+	apm_mbox = ioremap(EXYNOS9810_APM_MBOX_BASE, EXYNOS9810_APM_MBOX_SIZE);
+	if (!pmu || !intr_gen || !apm_mbox) {
 		ret = -ENOMEM;
 		goto unmap;
 	}
@@ -190,12 +232,15 @@ static int __init exynos9810_cpupm_init(void)
 	return 0;
 
 unmap:
+	if (apm_mbox)
+		iounmap(apm_mbox);
 	if (intr_gen)
 		iounmap(intr_gen);
 	if (pmu)
 		iounmap(pmu);
 	pmu = NULL;
 	intr_gen = NULL;
+	apm_mbox = NULL;
 	pr_err("exynos9810-cpupm: %d, CPUs can not come back once off\n", ret);
 	return ret;
 }

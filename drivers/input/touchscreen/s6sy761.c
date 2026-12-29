@@ -101,6 +101,8 @@ enum s6sy761_regulators {
 struct s6sy761_data {
 	struct i2c_client *client;
 	struct regulator_bulk_data regulators[2];
+	/* the supplies stayed on through suspend: the controller kept running */
+	bool kept_power;
 	struct input_dev *input;
 	struct touchscreen_properties prop;
 
@@ -494,6 +496,17 @@ static int s6sy761_suspend(struct device *dev)
 
 	s6sy761_power_off(sdata);
 
+	/*
+	 * Supplies that are shared or always on stay up: the controller does
+	 * not reboot, so there will be no boot event to wait for on resume.
+	 * Stop its sensing instead, as the input close path does.
+	 */
+	sdata->kept_power =
+		regulator_is_enabled(sdata->regulators[S6SY761_REGULATOR_VDD].consumer) > 0 &&
+		regulator_is_enabled(sdata->regulators[S6SY761_REGULATOR_AVDD].consumer) > 0;
+	if (sdata->kept_power)
+		i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_OFF);
+
 	return 0;
 }
 
@@ -502,9 +515,16 @@ static int s6sy761_resume(struct device *dev)
 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
 	int err;
 
-	err = s6sy761_power_on(sdata);
-	if (err)
-		return err;
+	if (sdata->kept_power) {
+		err = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
+					    sdata->regulators);
+		if (err)
+			return err;
+	} else {
+		err = s6sy761_power_on(sdata);
+		if (err)
+			return err;
+	}
 
 	enable_irq(sdata->client->irq);
 
