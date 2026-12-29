@@ -2137,8 +2137,11 @@
  * three microphones). Both control buses are bit-banged for now, on the
  * stock buses' pins: the amps' hsi2c@108C0000 (gpp4-4 SCL, gpp4-5 SDA) and
  * the codec's USI01 SPI (gpp0-4 SCK, gpp0-5 MOSI, gpp0-6 MISO, gpp0-7 CS).
- * The codec's LDO33 (1.8 V) and LDO34 (1.2 V) are on from the bootloader
- * and nothing turns them off, so fixed regulators stand for them.
+ * The codec's rails are the S2MPS18's LDO33 (1.8 V: AVDD, DBVDD1, CPVDD1)
+ * and LDO34 (1.2 V: CPVDD2, DCVDD), switched through ACPM as in stock's DT:
+ * LDO33 always on, LDO34 by the codec as its DCVDD. A PMIC reset (the
+ * Power + Volume Down hard restart) leaves both off, and S-Boot does not
+ * turn them on, so the kernel must.
  */
 &{/} {
 	i2c_amp: i2c-amp {
@@ -2166,8 +2169,11 @@
 		};
 	};
 
+	/* stock: LDO33 "vdd_pmic_codec_1p8", L33CTRL 0x6a, initial mode 3 */
 	vdd_codec_1v8: regulator-codec-1v8 {
-		compatible = "regulator-fixed";
+		compatible = "samsung,s9p-acpm-ldo";
+		samsung,ctrl-reg = <0x6a>;
+		samsung,on-mode = <3>;
 		regulator-name = "codec_1v8_ldo33";
 		regulator-min-microvolt = <1800000>;
 		regulator-max-microvolt = <1800000>;
@@ -2175,13 +2181,15 @@
 		regulator-boot-on;
 	};
 
+	/* stock: LDO34 "vdd_codec_1p2", L34CTRL 0x6b, enable ramp 5 ms */
 	vdd_codec_1v2: regulator-codec-1v2 {
-		compatible = "regulator-fixed";
+		compatible = "samsung,s9p-acpm-ldo";
+		samsung,ctrl-reg = <0x6b>;
+		samsung,on-mode = <3>;
 		regulator-name = "codec_1v2_ldo34";
 		regulator-min-microvolt = <1200000>;
 		regulator-max-microvolt = <1200000>;
-		regulator-always-on;
-		regulator-boot-on;
+		regulator-enable-ramp-delay = <5000>;
 	};
 
 	spi-codec {
