@@ -183,6 +183,21 @@ struct thermal_zone_params {
 	s32 integral_cutoff;
 
 	/*
+	 * Divisor of the PID controller's error, in millicelsius: 1000 makes
+	 * it whole degrees, in which the constants and integral_cutoff are
+	 * then given (as in Samsung's Exynos tables) and kept: the governor
+	 * does not estimate its own. 0 or 1: millicelsius
+	 */
+	u32 pid_err_div;
+
+	/*
+	 * Ceiling of the PID controller's integral term in mW, with
+	 * -sustainable_power as its floor; the term also restarts there.
+	 * 0: the term is only kept below the maximum power.
+	 */
+	s32 integral_max;
+
+	/*
 	 * @slope:	slope of a linear temperature adjustment curve.
 	 * 		Used by thermal zone drivers.
 	 */

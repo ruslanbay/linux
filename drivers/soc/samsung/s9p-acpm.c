@@ -17,7 +17,18 @@
  * userspace s9p-acpm tool and this driver can share the channel.
  *
  * Users of this module: s9p-cpufreq (BUCK2/BUCK3) and s9p-g3d (BUCK6).
+ *
+ * Channel 0 is the APM's DVFS plugin, reached the same way: stock's
+ * exynos_acpm_set_rate() (cal-if/acpm_dvfs.c) sends { domain | seq << 16,
+ * rate in kHz, FREQ_REQ, 0 } and waits for the reply. The CPU clusters and
+ * the GPU are switched by the AP itself in this port, so the channel only
+ * serves the domains that only the APM can switch: so far "cam", the
+ * camera receivers' ISPPRE bus, as a clock the two CSIS receivers look up
+ * by name. Both channels share s9p_acpm_lock, so the AP never has more
+ * than one ACPM transaction in flight.
  */
+#include <linux/clk-provider.h>
+#include <linux/clkdev.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/i2c.h>
@@ -25,6 +36,8 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/timekeeping.h>
 #include <linux/workqueue.h>
 
@@ -43,6 +56,9 @@
 
 #define MFD_CHANNEL		2
 #define ACPM_TYPE_PMIC		1
+
+#define DVFS_CHANNEL		0
+#define DVFS_FREQ_REQ		0	/* stock's acpm_dvfs.h */
 
 #define FUNC_READ		0
 #define FUNC_WRITE		1
@@ -96,6 +112,7 @@ struct s9p_ch {
 };
 
 static struct s9p_ch mfd_ch;
+static struct s9p_ch dvfs_ch;		/* q_len 0: not found */
 static DEFINE_MUTEX(s9p_acpm_lock);
 static u32 seq = 1;
 static bool acpm_ready;
@@ -146,68 +163,70 @@ static int s9p_find_channel(u8 id, struct s9p_ch *ch)
  * up wedges the APM for the rest of the boot (see the channel comment), so
  * it is never left non-empty.
  */
-static void s9p_consume_rx(u32 want_seq, u32 *out, bool *found)
+static void s9p_consume_rx(const struct s9p_ch *ch, u32 want_seq, u32 *out,
+			   bool *found)
 {
-	u32 front = sram_read(mfd_ch.rx_front);
-	u32 rear = sram_read(mfd_ch.rx_rear);
+	u32 front = sram_read(ch->rx_front);
+	u32 rear = sram_read(ch->rx_rear);
 	u32 i, k;
 
-	for (i = rear; i != front; i = (i + 1) % mfd_ch.q_len) {
-		u32 w0 = sram_read(mfd_ch.rx_base + mfd_ch.q_elem_size * i);
+	for (i = rear; i != front; i = (i + 1) % ch->q_len) {
+		u32 w0 = sram_read(ch->rx_base + ch->q_elem_size * i);
 
 		if (out && ((w0 >> SEQ_SHIFT) & 0x3f) == want_seq) {
 			for (k = 0; k < 4; k++)
-				out[k] = sram_read(mfd_ch.rx_base +
-						   mfd_ch.q_elem_size * i + 4 * k);
+				out[k] = sram_read(ch->rx_base +
+						   ch->q_elem_size * i + 4 * k);
 			*found = true;
 		}
 	}
 	if (rear != front)
-		sram_write(mfd_ch.rx_rear, front);
-	writel_relaxed(1 << mfd_ch.id, mbox + INTCR1);
+		sram_write(ch->rx_rear, front);
+	writel_relaxed(1 << ch->id, mbox + INTCR1);
 }
 
-static int s9p_send(const u32 *cmd)
+static int s9p_send(const struct s9p_ch *ch, const u32 *cmd)
 {
 	u32 rear, front, nxt, i;
 	ktime_t t0 = ktime_get();
 
-	front = sram_read(mfd_ch.tx_front);
-	nxt = (front + 1) % mfd_ch.q_len;
-	while (nxt == (rear = sram_read(mfd_ch.tx_rear))) {
+	front = sram_read(ch->tx_front);
+	nxt = (front + 1) % ch->q_len;
+	while (nxt == (rear = sram_read(ch->tx_rear))) {
 		if (ktime_ms_delta(ktime_get(), t0) > 20)
 			return -EBUSY;	/* the APM is not draining commands */
 		usleep_range(50, 100);
 	}
 	for (i = 0; i < 4; i++)
-		sram_write(mfd_ch.tx_base + mfd_ch.q_elem_size * front + 4 * i,
+		sram_write(ch->tx_base + ch->q_elem_size * front + 4 * i,
 			   cmd[i]);
 	/* the ring words must be visible before the front index moves and
 	 * the APM is told about it */
 	wmb();
-	sram_write(mfd_ch.tx_front, nxt);
+	sram_write(ch->tx_front, nxt);
 	wmb();
-	writel_relaxed((1 << mfd_ch.id) << 16, mbox + INTGR0);
+	writel_relaxed((1 << ch->id) << 16, mbox + INTGR0);
 	return 0;
 }
 
-static int s9p_receive(u32 want_seq, u32 *out, unsigned int timeout_ms)
+static int s9p_receive(const struct s9p_ch *ch, u32 want_seq, u32 *out,
+		       unsigned int timeout_ms)
 {
 	ktime_t t0 = ktime_get();
 	bool found = false;
 
 	while (ktime_ms_delta(ktime_get(), t0) < timeout_ms) {
-		bool pending = readl_relaxed(mbox + INTSR1) & (1 << mfd_ch.id);
+		bool pending = readl_relaxed(mbox + INTSR1) & (1 << ch->id);
 
 		/* a reply that landed between a previous ring read and the
 		 * interrupt acknowledge has no interrupt left: look at the
 		 * ring itself as well */
 		if (!pending &&
-		    sram_read(mfd_ch.rx_rear) == sram_read(mfd_ch.rx_front)) {
+		    sram_read(ch->rx_rear) == sram_read(ch->rx_front)) {
 			usleep_range(50, 100);
 			continue;
 		}
-		s9p_consume_rx(want_seq, out, &found);
+		s9p_consume_rx(ch, want_seq, out, &found);
 		if (found)
 			return 0;
 	}
@@ -232,17 +251,17 @@ static int s9p_acpm_mfd_xfer(u8 func, u8 reg, u8 val, u8 mask, u8 *retval)
 		bool stale = false;
 
 		/* never send into a ring with stale replies queued */
-		s9p_consume_rx(0, NULL, &stale);
+		s9p_consume_rx(&mfd_ch, 0, NULL, &stale);
 
 		seq = seq % 63 + 1;
 		cmd[0] &= ~(0x3f << SEQ_SHIFT);
 		cmd[0] |= (seq & 0x3f) << SEQ_SHIFT;
-		ret = s9p_send(cmd);
+		ret = s9p_send(&mfd_ch, cmd);
 		if (ret) {
 			usleep_range(1000, 2000);
 			continue;
 		}
-		ret = s9p_receive(seq, reply, REPLY_TIMEOUT_MS);
+		ret = s9p_receive(&mfd_ch, seq, reply, REPLY_TIMEOUT_MS);
 		if (ret == 0)
 			break;
 	}
@@ -279,6 +298,267 @@ bool s9p_acpm_is_ready(void)
 	return acpm_ready;
 }
 EXPORT_SYMBOL_GPL(s9p_acpm_is_ready);
+
+/*
+ * One FREQ_REQ on the DVFS channel, tried once: a request that timed out
+ * may still have been carried out, and the caller keeps its old rate.
+ * Done, for stock's acpm_ipc_send_data(), is the reply with the request's
+ * sequence number; stock reads nothing else from it. On this APM the
+ * reply's second word repeats the kHz asked for: the first reply, and any
+ * that does not, is logged in full.
+ */
+static int s9p_acpm_dvfs_req(u32 domain, u32 khz)
+{
+	static bool logged;
+	u32 cmd[4], reply[4] = { 0 };
+	bool stale = false;
+	int ret;
+
+	if (!mbox || !dvfs_ch.q_len)
+		return -ENODEV;
+
+	mutex_lock(&s9p_acpm_lock);
+	s9p_consume_rx(&dvfs_ch, 0, NULL, &stale);
+	seq = seq % 63 + 1;
+	cmd[0] = (domain & 0xffff) | ((seq & 0x3f) << SEQ_SHIFT);
+	cmd[1] = khz;
+	cmd[2] = DVFS_FREQ_REQ;
+	cmd[3] = 0;
+	ret = s9p_send(&dvfs_ch, cmd);
+	if (!ret)
+		ret = s9p_receive(&dvfs_ch, seq, reply, REPLY_TIMEOUT_MS);
+	mutex_unlock(&s9p_acpm_lock);
+
+	if (!ret && (!logged || reply[1] != khz)) {
+		pr_info("s9p-acpm: DVFS domain %u %u kHz: done, reply %08x %08x %08x %08x\n",
+			domain, khz, reply[0], reply[1], reply[2], reply[3]);
+		logged = true;
+	} else {
+		pr_debug("s9p-acpm: DVFS domain %u %u kHz: %d, reply %08x %08x\n",
+			 domain, khz, ret, reply[0], reply[1]);
+	}
+	return ret;
+}
+
+/*
+ * The DVFS domains as clocks. A domain's rate is the "rate" of one of its
+ * levels in the APM's fvmap, in kHz times 1000: a level's name rather than
+ * a frequency, as in stock's cal_dfs_set_rate(). The levels are read from
+ * the phone's own fvmap at boot, and a request is rounded up to one of
+ * them, so nothing outside that table is ever sent.
+ *
+ * The fvmap (stock's cal-if/fvmap.h): 24-byte headers, one per domain in
+ * acpm_dvfs_id order; header byte 0 the domain, byte 1 the number of
+ * levels, byte 2 the number of members, the u16 at 18 the offset of the
+ * members' CMU_TOP register offsets, the u16 at 20 the offset of the
+ * levels' { kHz, uV } pairs, highest first.
+ */
+#define APM_PLUGIN_SIZE		48
+#define APM_FVMAP_OFFSET	0x6700
+#define FV_HEADER_SIZE		24
+#define FV_MAX_LEVELS		16
+#define FV_MAX_MEMBERS		16
+
+struct s9p_dvfs_clk {
+	struct clk_hw hw;
+	u32 domain;
+	unsigned int n_levels;
+	u32 khz[FV_MAX_LEVELS];		/* lowest first */
+	unsigned long rate;		/* 0 until the first request */
+};
+
+#define to_dvfs_clk(_hw) container_of(_hw, struct s9p_dvfs_clk, hw)
+
+static unsigned long s9p_dvfs_recalc_rate(struct clk_hw *hw,
+					  unsigned long parent_rate)
+{
+	return to_dvfs_clk(hw)->rate;
+}
+
+static int s9p_dvfs_determine_rate(struct clk_hw *hw,
+				   struct clk_rate_request *req)
+{
+	struct s9p_dvfs_clk *d = to_dvfs_clk(hw);
+	unsigned int i;
+
+	for (i = 0; i < d->n_levels - 1; i++)
+		if ((unsigned long)d->khz[i] * 1000 >= req->rate)
+			break;
+	req->rate = (unsigned long)d->khz[i] * 1000;
+	return 0;
+}
+
+static int s9p_dvfs_set_rate(struct clk_hw *hw, unsigned long rate,
+			     unsigned long parent_rate)
+{
+	struct s9p_dvfs_clk *d = to_dvfs_clk(hw);
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < d->n_levels; i++)
+		if ((unsigned long)d->khz[i] * 1000 == rate)
+			break;
+	if (i == d->n_levels)
+		return -EINVAL;
+	ret = s9p_acpm_dvfs_req(d->domain, d->khz[i]);
+	if (ret) {
+		pr_err("s9p-acpm: %s to %u kHz: %d\n", clk_hw_get_name(hw),
+		       d->khz[i], ret);
+		return ret;
+	}
+	d->rate = rate;
+	return 0;
+}
+
+static const struct clk_ops s9p_dvfs_clk_ops = {
+	.recalc_rate = s9p_dvfs_recalc_rate,
+	.determine_rate = s9p_dvfs_determine_rate,
+	.set_rate = s9p_dvfs_set_rate,
+};
+
+/* the fvmap's base, from the DVFS plugin's entry in the APM plugin list */
+static int s9p_find_fvmap(u32 *fvmap)
+{
+	/* acpm_framework: plugins, num_plugins */
+	u32 plugins = sram_read(INITDATA);
+	u32 n = sram_read(INITDATA + 4);
+	u32 i, k;
+
+	if (n > 16)
+		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		u32 p = plugins + i * APM_PLUGIN_SIZE, base, name;
+		char fw[24];
+
+		if (p < SRAM_MAP_OFF || p + APM_PLUGIN_SIZE > SRAM_SIZE)
+			return -ERANGE;
+		base = sram_read(p + 4) & ~1u;
+		name = sram_read(p + 44);
+		if (name < SRAM_MAP_OFF || name + sizeof(fw) > SRAM_SIZE)
+			continue;
+		for (k = 0; k < sizeof(fw) - 1; k++) {
+			u32 off = name + k;
+
+			fw[k] = sram_read(off & ~3u) >> ((off & 3) * 8);
+			if (!fw[k])
+				break;
+		}
+		fw[k] = 0;
+		if (strstr(fw, "DVFS")) {
+			if (base < SRAM_MAP_OFF ||
+			    base + APM_FVMAP_OFFSET >= SRAM_SIZE)
+				return -ERANGE;
+			*fvmap = base + APM_FVMAP_OFFSET;
+			return 0;
+		}
+	}
+	return -ENOENT;
+}
+
+/*
+ * The "cam" domain (dvfs_cam, 7) switches the ISPPRE bus, which the CSIS
+ * receivers' DMA runs on: its members must include CMU_TOP's ISPPRE bus
+ * mux (0x1094) before it is offered.
+ */
+#define DVFS_DOM_CAM		7
+#define CMU_TOP_MUX_ISPPRE_BUS	0x1094
+
+static const char * const s9p_dvfs_cam_users[] = {
+	"16230000.csis", "16240000.csis", "16250000.csis", "16260000.csis",
+};
+
+static int s9p_dvfs_register_cam(u32 fvmap)
+{
+	u32 h = fvmap + DVFS_DOM_CAM * FV_HEADER_SIZE, w0, w4, w5;
+	unsigned int nlv, nmem, omem, orv, i;
+	struct clk_init_data init = {
+		.name = "dvfs_cam",
+		.ops = &s9p_dvfs_clk_ops,
+	};
+	struct s9p_dvfs_clk *d;
+	bool isppre = false;
+	int ret;
+
+	if (h + FV_HEADER_SIZE > SRAM_SIZE)
+		return -ERANGE;
+	w0 = sram_read(h);
+	w4 = sram_read(h + 16);
+	w5 = sram_read(h + 20);
+	nlv = (w0 >> 8) & 0xff;
+	nmem = (w0 >> 16) & 0xff;
+	omem = w4 >> 16;
+	orv = w5 & 0xffff;
+	if ((w0 & 0xff) != DVFS_DOM_CAM || nlv < 2 || nlv > FV_MAX_LEVELS ||
+	    !nmem || nmem > FV_MAX_MEMBERS ||
+	    fvmap + orv + 8 * nlv > SRAM_SIZE ||
+	    fvmap + omem + 2 * nmem + 4 > SRAM_SIZE)
+		return -EINVAL;
+	for (i = 0; i < nmem; i++) {
+		u32 off = fvmap + omem + 2 * i;
+		u16 m = sram_read(off & ~3u) >> ((off & 2) * 8);
+
+		if (m == CMU_TOP_MUX_ISPPRE_BUS)
+			isppre = true;
+	}
+	if (!isppre)
+		return -ENODEV;
+
+	d = kzalloc(sizeof(*d), GFP_KERNEL);
+	if (!d)
+		return -ENOMEM;
+	d->domain = DVFS_DOM_CAM;
+	d->n_levels = nlv;
+	/* the fvmap lists the levels highest first */
+	for (i = 0; i < nlv; i++) {
+		u32 khz = sram_read(fvmap + orv + 8 * i);
+		u32 uv = sram_read(fvmap + orv + 8 * i + 4);
+
+		if (!khz || khz > 2000000 || (i && khz >= d->khz[nlv - i])) {
+			kfree(d);
+			return -EINVAL;
+		}
+		d->khz[nlv - 1 - i] = khz;
+		pr_info("s9p-acpm: dvfs_cam level %u: %u kHz at %u uV\n",
+			i, khz, uv);
+	}
+
+	d->hw.init = &init;
+	ret = clk_hw_register(NULL, &d->hw);
+	if (ret) {
+		kfree(d);
+		return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(s9p_dvfs_cam_users); i++) {
+		ret = clk_hw_register_clkdev(&d->hw, "cam",
+					     s9p_dvfs_cam_users[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static void s9p_dvfs_init(void)
+{
+	u32 fvmap;
+	int ret;
+
+	ret = s9p_find_channel(DVFS_CHANNEL, &dvfs_ch);
+	if (ret || dvfs_ch.q_len < 2 || dvfs_ch.q_len > 64 ||
+	    dvfs_ch.q_elem_size < 16) {
+		pr_info("s9p-acpm: no usable DVFS channel %d\n", DVFS_CHANNEL);
+		dvfs_ch.q_len = 0;
+		return;
+	}
+	ret = s9p_find_fvmap(&fvmap);
+	if (!ret)
+		ret = s9p_dvfs_register_cam(fvmap);
+	if (ret) {
+		pr_info("s9p-acpm: no dvfs_cam clock: %d\n", ret);
+		return;
+	}
+	pr_info("s9p-acpm: DVFS channel %d: q_len=%u elem=%u, fvmap@%08x\n",
+		DVFS_CHANNEL, dvfs_ch.q_len, dvfs_ch.q_elem_size, fvmap);
+}
 
 /*
  * Touch LDOs (LDO35 tsp_io, LDO43 tsp_avdd) of the S2MPS18. The previous
@@ -412,6 +692,8 @@ static int __init s9p_acpm_init(void)
 	pr_info("s9p-acpm: MFD channel %d: q_len=%u elem=%u commands@%08x replies@%08x\n",
 		MFD_CHANNEL, mfd_ch.q_len, mfd_ch.q_elem_size,
 		mfd_ch.tx_base, mfd_ch.rx_base);
+
+	s9p_dvfs_init();
 
 	schedule_delayed_work(&s9p_touch_dwork, 2 * HZ);
 	return 0;

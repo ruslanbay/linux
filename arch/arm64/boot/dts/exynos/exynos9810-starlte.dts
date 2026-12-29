@@ -10,6 +10,7 @@
 #include "exynos9810.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	model = "Samsung Galaxy S9 (SM-G960F)";
@@ -676,6 +677,37 @@
 		label = "G3D";
 	};
 
+	/*
+	 * The two TMU blocks, running and calibrated since the bootloader:
+	 * exynos9810-tmu only reads them. A zone's sensor cell is a mask of
+	 * the block's sensors, as the stock DT's "sensors": 0x5e the M3
+	 * cluster and 0x20 the A55 cluster here, 0x02 the GPU in G3D.
+	 */
+	/*
+	 * The CPU clusters' PLLs (CMU_CPUCL0, CMU_CPUCL1): exynos9810-cpufreq
+	 * relocks them, and sets the clusters' rails through the APM firmware.
+	 * The third range is the APM SRAM past its first three pages (which
+	 * fault) up to the end of what reads: the DVFS plugin's
+	 * frequency-voltage map for this chip is there.
+	 */
+	cpufreq@1d000000 {
+		compatible = "samsung,exynos9810-cpufreq";
+		reg = <0x1d000000 0x2000>, <0x1d100000 0x2000>,
+		      <0x0203c000 0x1d000>;
+	};
+
+	tmu_cpu: tmu@10070000 {
+		compatible = "samsung,exynos9810-tmu";
+		reg = <0x10070000 0x100>;
+		#thermal-sensor-cells = <1>;
+	};
+
+	tmu_g3d: tmu@10074000 {
+		compatible = "samsung,exynos9810-tmu";
+		reg = <0x10074000 0x100>;
+		#thermal-sensor-cells = <1>;
+	};
+
 	gpu: gpu@17500000 {
 		compatible = "samsung,exynos9810-mali", "arm,mali-bifrost";
 		reg = <0x17500000 0x5000>;
@@ -687,6 +719,7 @@
 		clock-names = "core";
 		operating-points-v2 = <&gpu_opp_table>;
 		power-domains = <&pd_g3d>;
+		#cooling-cells = <2>;		/* panfrost's devfreq cooling */
 
 		/*
 		 * The port's validated stock points, all at 950 mV (s9p-g3d
@@ -724,4 +757,275 @@
 		#clock-cells = <0>;
 		clock-output-names = "g3d";
 	};
+
+	/*
+	 * Stock's trip points. The M3 cluster: as stock (big-thermal below).
+	 * The A55 cluster: stock's six steps, 76 to 101 °C; stock takes each
+	 * step's frequency from the ECT, here they are spread over the
+	 * cluster's levels. The GPU: controlled from 88 °C. The A55 and GPU
+	 * zones: stock's 115 °C, here an orderly power-off; the M3 zone has
+	 * stock's "hot" there, the TMU's own hardware trip.
+	 */
+	thermal-zones {
+		big-thermal {
+			/*
+			 * Stock's M3 zone: the TMU read in stock's balance mode,
+			 * the trips and power_allocator constants from this
+			 * phone's ECT (PIDTM block "BIG", in S-Boot), the cores'
+			 * own limit and the cluster's hotplug from the vendor
+			 * kernel's hotplug_enable (exynos9810-tmu.c's header).
+			 * Polling: stock's 50 ms passive; 250 ms below it, as the
+			 * TMU's threshold interrupts are not used yet.
+			 */
+			polling-delay-passive = <50>;
+			polling-delay = <250>;
+			/* the ECT's p_control_t, mW */
+			sustainable-power = <2000>;
+			thermal-sensors = <&tmu_cpu 0x5e>;
+			/* the cores' sensors 1-4 less 20 C, sensor 6 as read */
+			samsung,balance-sensors = <0x1e>;
+			samsung,balance-offset = <20000>;
+			samsung,cpus = <&cpu4 &cpu5 &cpu6 &cpu7>;
+			/*
+			 * a core above 89 C (from 90000 mC) holds the M3s at the
+			 * ECT's limited_frequency, until all are at 85 C or below
+			 */
+			samsung,core-limit = <90000 86000 2496000>;
+			/*
+			 * the ECT's hotplug_out/in_threshold, on the zone: stock
+			 * takes the M3s offline; held at 858 MHz here
+			 */
+			samsung,hotplug = <96000 91000 858000>;
+			/* the ECT's k_po, k_pu, k_i, integral_cutoff (degrees), i_max (mW) */
+			samsung,ipa = <100 300 20 23 1000>;
+
+			trips {
+				big-cold {
+					temperature = <20000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+				/*
+				 * stock's is "active" and the TMU's interrupt
+				 * at it moves the zone along; passive here, for
+				 * the 50 ms polling and power_allocator's
+				 * switch-on (below it, no limit)
+				 */
+				big-switch-on {
+					temperature = <60000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+				big_control: big-control {
+					temperature = <83000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+				big-alert0 {
+					temperature = <90000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+				big-alert1 {
+					temperature = <100000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+				big-alert2 {
+					temperature = <105000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+				big-alert3 {
+					temperature = <110000>;
+					hysteresis = <5000>;
+					type = "active";
+				};
+				/* the hardware's own trip is 115 C on each sensor */
+				big-hot {
+					temperature = <115000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&big_control>;
+					cooling-device =
+						<&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		little-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&tmu_cpu 0x20>;
+
+			trips {
+				little_alert0: little-alert0 {
+					temperature = <76000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+				little_alert1: little-alert1 {
+					temperature = <81000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+				little_alert2: little-alert2 {
+					temperature = <86000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+				little_alert3: little-alert3 {
+					temperature = <91000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+				little_alert4: little-alert4 {
+					temperature = <96000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+				little_alert5: little-alert5 {
+					temperature = <101000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+				little-critical {
+					temperature = <115000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			/* states: 0 1794, 1 1690, 2 1456, 3 1248, 4 1053, 5 949, 6 832, 7 715, 8 598, 9 455 MHz */
+			cooling-maps {
+				map0 {
+					trip = <&little_alert0>;
+					cooling-device =
+						<&cpu0 1 2>,
+						<&cpu1 1 2>,
+						<&cpu2 1 2>,
+						<&cpu3 1 2>;
+				};
+				map1 {
+					trip = <&little_alert1>;
+					cooling-device =
+						<&cpu0 3 3>,
+						<&cpu1 3 3>,
+						<&cpu2 3 3>,
+						<&cpu3 3 3>;
+				};
+				map2 {
+					trip = <&little_alert2>;
+					cooling-device =
+						<&cpu0 4 4>,
+						<&cpu1 4 4>,
+						<&cpu2 4 4>,
+						<&cpu3 4 4>;
+				};
+				map3 {
+					trip = <&little_alert3>;
+					cooling-device =
+						<&cpu0 5 5>,
+						<&cpu1 5 5>,
+						<&cpu2 5 5>,
+						<&cpu3 5 5>;
+				};
+				map4 {
+					trip = <&little_alert4>;
+					cooling-device =
+						<&cpu0 7 7>,
+						<&cpu1 7 7>,
+						<&cpu2 7 7>,
+						<&cpu3 7 7>;
+				};
+				map5 {
+					trip = <&little_alert5>;
+					cooling-device =
+						<&cpu0 9 9>,
+						<&cpu1 9 9>,
+						<&cpu2 9 9>,
+						<&cpu3 9 9>;
+				};
+			};
+		};
+
+		gpu-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <1000>;
+			thermal-sensors = <&tmu_g3d 0x02>;
+
+			trips {
+				gpu_alert: gpu-control {
+					temperature = <88000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+				gpu-critical {
+					temperature = <115000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&gpu_alert>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
 };
+/*
+ * Each cluster's cpufreq policy is a cooling device. The capacities are
+ * Samsung's own, from the stock DT's energy costs: an A55 at 1794 MHz 198,
+ * an M3 at 2704 MHz 1024, per MHz 298 to 1024.
+ */
+&cpu0 {
+	#cooling-cells = <2>;
+	capacity-dmips-mhz = <298>;
+};
+
+&cpu1 {
+	#cooling-cells = <2>;
+	capacity-dmips-mhz = <298>;
+};
+
+&cpu2 {
+	#cooling-cells = <2>;
+	capacity-dmips-mhz = <298>;
+};
+
+&cpu3 {
+	#cooling-cells = <2>;
+	capacity-dmips-mhz = <298>;
+};
+
+&cpu4 {
+	#cooling-cells = <2>;
+	capacity-dmips-mhz = <1024>;
+};
+
+&cpu5 {
+	#cooling-cells = <2>;
+	capacity-dmips-mhz = <1024>;
+};
+
+&cpu6 {
+	#cooling-cells = <2>;
+	capacity-dmips-mhz = <1024>;
+};
+
+&cpu7 {
+	#cooling-cells = <2>;
+	capacity-dmips-mhz = <1024>;
+};
+
