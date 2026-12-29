@@ -118,7 +118,11 @@
 				     <0x10802050>,	/* GATE_CLK_PERIC1_USI_I2C (the expander) */
 				     <0x108020a8>,	/* RSTNSYNC_CLK_PERIC1_USI10_I2C */
 				     <0x1080210c>,	/* USI10_I2C IPCLK port */
-				     <0x10802110>;	/* USI10_I2C PCLK port */
+				     <0x10802110>,	/* USI10_I2C PCLK port */
+				     <0x10802034>,	/* GATE_CLK_PERIC1_UART_BT (Bluetooth) */
+				     <0x1080201c>,	/* RSTNSYNC_CLK_PERIC1_UART_BT */
+				     <0x108020c4>,	/* UART_BT IPCLK port */
+				     <0x108020c8>;	/* UART_BT PCLK port */
 		/*
 		 * Cluster 1's watchdog, armed first thing (the S9+ port's way): the
 		 * shim stops both, and a hang before userspace (a PCIe bring-up
@@ -139,11 +143,13 @@
 				    <0x104b00c4 0x0>,	/* USI03 USI_CON: reset off */
 				    <0x1081103c 0x4>,	/* PERIC1 USI10 SW_CONF: I2C (S2MPB02) */
 				    <0x109200c4 0x0>,	/* USI10 USI_CON: reset off */
-				    <0x109300c4 0x0>;	/* USI10_I2C USI_CON: reset off (the expander) */
+				    <0x109300c4 0x0>,	/* USI10_I2C USI_CON: reset off (the expander) */
+				    <0x108400c4 0x0>;	/* UART_BT USI_CON: reset off (Bluetooth) */
 		s9p,or-registers = <0x143600c8 0x2>,	/* USI_CMGP03 USI_OPTION: CLKREQ_ON */
 				   <0x104b00c8 0x2>,	/* USI03 USI_OPTION: CLKREQ_ON */
 				   <0x109200c8 0x2>,	/* USI10 USI_OPTION: CLKREQ_ON */
-				   <0x109300c8 0x2>;	/* USI10_I2C USI_OPTION: CLKREQ_ON */
+				   <0x109300c8 0x2>,	/* USI10_I2C USI_OPTION: CLKREQ_ON */
+				   <0x108400c8 0x2>;	/* UART_BT USI_OPTION: CLKREQ_ON */
 		s9p,pll-enable = <0x1a240220>;		/* PLL_CON0_PLL_SHARED2 */
 		/*
 		 * CHUB USI00, the sensor hub's SPI: its bus runs from PLL_SHARED2,
@@ -371,6 +377,17 @@
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
 		clock-frequency = <200000000>;
+	};
+
+	/*
+	 * UART_BT's rate as S-Boot leaves it, the S9+ port's 200 MHz (PERIC1_IP
+	 * through DIV_CLK_PERIC1_UART_BT), until there is a 9810 CMU driver.
+	 */
+	uart_bt_clk: clock-uart-bt {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <200000000>;
+		clock-output-names = "uart_bt";
 	};
 
 	/* PERIC1 USI10's rate: PERIC1_IP 200 MHz through DIV_CLK_PERIC1_USI10 = 3 */
@@ -622,9 +639,33 @@
 		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT0>;
 		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
 	};
+
+	/* BT_WAKE (stock bt-btwake): an output, kept as it was in sleep */
+	bt_btwake: bt-btwake-pins {
+		samsung,pins = "gpg2-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
 };
 
 &pinctrl_alive {
+	/* UART_BT (stock uart1-bus): RXD, TXD, RTS, CTS */
+	uart_bt_bus: uart-bt-bus-pins {
+		samsung,pins = "gpq0-0", "gpq0-1", "gpq0-2", "gpq0-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	/* BT_HOST_WAKE (stock bt-hostwake) */
+	bt_hostwake: bt-hostwake-pins {
+		samsung,pins = "gpa2-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+	};
+
 	/* the touch controller's interrupt (stock attn-irq) */
 	tsp_irq: tsp-irq-pins {
 		samsung,pins = "gpa1-0";
@@ -986,6 +1027,41 @@
 			gpio-controller;
 			#gpio-cells = <2>;
 			reset-gpios = <&gpg3 6 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	/*
+	 * UART_BT (stock uart@10840000, SPI 422, a 256-byte FIFO): the
+	 * BCM4361's Bluetooth half, H4 with RTS/CTS. Its USI wrapper holds it
+	 * in reset until the clock-gates node lets it go.
+	 */
+	serial_bt: serial@10840000 {
+		compatible = "samsung,exynos8895-uart";
+		reg = <0x10840000 0x100>;
+		interrupts = <GIC_SPI 422 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&uart_bt_clk>, <&uart_bt_clk>;
+		clock-names = "uart", "clk_uart_baud0";
+		samsung,uart-fifosize = <256>;
+		pinctrl-0 = <&uart_bt_bus>;
+		pinctrl-names = "default";
+
+		/*
+		 * The BCM4361 module (Murata or SEMCO) answers as a BCM4347B2,
+		 * LMP subversion 0x4309: btbcm loads
+		 * brcm/BCM.samsung,starlte.hcd, the phone's own patch from
+		 * VENDOR. It refuses the 48 MHz UART clock (0xfc45), so 3 Mbaud
+		 * at most. It announces LE Read Transmit Power but does not
+		 * answer it, which hci_bcm knows by the compatible. BT_EN is
+		 * the expander's pin 7.
+		 */
+		bluetooth {
+			compatible = "brcm,bcm4361-bt";
+			max-speed = <3000000>;
+			shutdown-gpios = <&expander 7 GPIO_ACTIVE_HIGH>;
+			device-wakeup-gpios = <&gpg2 0 GPIO_ACTIVE_HIGH>;
+			host-wakeup-gpios = <&gpa2 3 GPIO_ACTIVE_HIGH>;
+			pinctrl-0 = <&bt_btwake &bt_hostwake>;
+			pinctrl-names = "default";
 		};
 	};
 
