@@ -39,6 +39,7 @@
 #include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/printk.h>
+#include <asm/arch_timer.h>
 #include <linux/spinlock.h>
 #include <asm/cputype.h>
 #include <asm/smp_plat.h>
@@ -165,9 +166,14 @@ static void exynos9810_cluster_pmu(unsigned int cpu, bool down)
 	raw_spin_unlock(&exynos9810_cpupm_lock);
 }
 
+/* 4i12i-dbg: the arch counter when each core last asked to go down, and came up (exynos9810-pm's entry log) */
+u64 exynos9810_cpupm_down_cnt[NR_CPUS];
+u64 exynos9810_cpupm_up_cnt[NR_CPUS];
+
 /* on the core, before it first idles: the cluster first, as stock's hotplug_in */
 static int exynos9810_cpu_power_up(unsigned int cpu)
 {
+	exynos9810_cpupm_up_cnt[cpu] = __arch_counter_get_cntvct();
 	if (exynos9810_cluster_empty(cpu))
 		exynos9810_cluster_pmu(cpu, false);
 	exynos9810_cpu_pmu(cpu, false);
@@ -183,6 +189,7 @@ static int exynos9810_cpu_power_down(unsigned int cpu)
 	exynos9810_cpu_pmu(cpu, true);
 	if (exynos9810_cluster_empty(cpu))
 		exynos9810_cluster_pmu(cpu, true);
+	exynos9810_cpupm_down_cnt[cpu] = __arch_counter_get_cntvct();
 	return 0;
 }
 

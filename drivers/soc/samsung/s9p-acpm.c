@@ -234,7 +234,71 @@ static int s9p_receive(const struct s9p_ch *ch, u32 want_seq, u32 *out,
 	return -ETIMEDOUT;
 }
 
-static int s9p_acpm_mfd_xfer(u8 func, u8 reg, u8 val, u8 mask, u8 *retval)
+/*
+ * Every transaction counted, by kind and by caller (the MFD calls) or by
+ * domain (the DVFS requests), for the bring-up: read-only, in the "xfers"
+ * parameter. Updated under s9p_acpm_lock.
+ */
+#define XFER_CALLERS	16
+#define XFER_DOMAINS	16
+static struct {
+	const void *caller;
+	char kind;
+	u32 n, failed;
+} xfer_by_caller[XFER_CALLERS];
+static u32 xfer_dvfs[XFER_DOMAINS], xfer_dvfs_failed[XFER_DOMAINS];
+static u32 xfer_other;
+
+static void s9p_acpm_count(char kind, const void *caller, int ret)
+{
+	unsigned int i;
+
+	for (i = 0; i < XFER_CALLERS; i++) {
+		if (!xfer_by_caller[i].caller) {
+			xfer_by_caller[i].caller = caller;
+			xfer_by_caller[i].kind = kind;
+		}
+		if (xfer_by_caller[i].caller == caller &&
+		    xfer_by_caller[i].kind == kind) {
+			xfer_by_caller[i].n++;
+			if (ret)
+				xfer_by_caller[i].failed++;
+			return;
+		}
+	}
+	xfer_other++;
+}
+
+static int xfers_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned int i;
+	int len = 0;
+
+	mutex_lock(&s9p_acpm_lock);
+	for (i = 0; i < XFER_CALLERS && xfer_by_caller[i].caller; i++)
+		len += sysfs_emit_at(buf, len, "%c %pS %u (%u failed)\n",
+				     xfer_by_caller[i].kind,
+				     xfer_by_caller[i].caller,
+				     xfer_by_caller[i].n,
+				     xfer_by_caller[i].failed);
+	for (i = 0; i < XFER_DOMAINS; i++)
+		if (xfer_dvfs[i])
+			len += sysfs_emit_at(buf, len, "D domain %u %u (%u failed)\n",
+					     i, xfer_dvfs[i], xfer_dvfs_failed[i]);
+	if (xfer_other)
+		len += sysfs_emit_at(buf, len, "other callers %u\n", xfer_other);
+	mutex_unlock(&s9p_acpm_lock);
+	return len;
+}
+
+static const struct kernel_param_ops xfers_ops = {
+	.get = xfers_get,
+};
+module_param_cb(xfers, &xfers_ops, NULL, 0444);
+MODULE_PARM_DESC(xfers, "the APM transactions so far: R/W/U (PMIC read/write/update) by caller, D (DVFS) by domain");
+
+static int s9p_acpm_mfd_xfer(u8 func, u8 reg, u8 val, u8 mask, u8 *retval,
+			     char kind, const void *caller)
 {
 	u32 cmd[4], reply[4];
 	int ret = -ENODEV, retry;
@@ -266,6 +330,7 @@ static int s9p_acpm_mfd_xfer(u8 func, u8 reg, u8 val, u8 mask, u8 *retval)
 		if (ret == 0)
 			break;
 	}
+	s9p_acpm_count(kind, caller, ret);
 	mutex_unlock(&s9p_acpm_lock);
 	if (ret)
 		return ret;
@@ -278,19 +343,22 @@ static int s9p_acpm_mfd_xfer(u8 func, u8 reg, u8 val, u8 mask, u8 *retval)
 
 int s9p_acpm_pmic_write(u8 reg, u8 val)
 {
-	return s9p_acpm_mfd_xfer(FUNC_WRITE, reg, val, 0, NULL);
+	return s9p_acpm_mfd_xfer(FUNC_WRITE, reg, val, 0, NULL, 'W',
+				 __builtin_return_address(0));
 }
 EXPORT_SYMBOL_GPL(s9p_acpm_pmic_write);
 
 int s9p_acpm_pmic_update(u8 reg, u8 val, u8 mask)
 {
-	return s9p_acpm_mfd_xfer(FUNC_UPDATE, reg, val, mask, NULL);
+	return s9p_acpm_mfd_xfer(FUNC_UPDATE, reg, val, mask, NULL, 'U',
+				 __builtin_return_address(0));
 }
 EXPORT_SYMBOL_GPL(s9p_acpm_pmic_update);
 
 int s9p_acpm_pmic_read(u8 reg, u8 *val)
 {
-	return s9p_acpm_mfd_xfer(FUNC_READ, reg, 0, 0, val);
+	return s9p_acpm_mfd_xfer(FUNC_READ, reg, 0, 0, val, 'R',
+				 __builtin_return_address(0));
 }
 EXPORT_SYMBOL_GPL(s9p_acpm_pmic_read);
 
@@ -328,6 +396,13 @@ static int s9p_acpm_dvfs_req(u32 domain, u32 khz)
 	ret = s9p_send(&dvfs_ch, cmd);
 	if (!ret)
 		ret = s9p_receive(&dvfs_ch, seq, reply, REPLY_TIMEOUT_MS);
+	if (domain < XFER_DOMAINS) {
+		xfer_dvfs[domain]++;
+		if (ret)
+			xfer_dvfs_failed[domain]++;
+	} else {
+		xfer_other++;
+	}
 	mutex_unlock(&s9p_acpm_lock);
 
 	if (!ret && (!logged || reply[1] != khz)) {

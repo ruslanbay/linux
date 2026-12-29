@@ -29,6 +29,8 @@
 #include <linux/regmap.h>
 #include <linux/delay.h>
 #include <linux/math64.h>
+#include <linux/suspend.h>
+#include <linux/workqueue.h>
 
 #define S3C2410_WTCON		0x00
 #define S3C2410_WTDAT		0x04
@@ -167,6 +169,17 @@ MODULE_PARM_DESC(soft_noboot, "Watchdog action, set to 1 to ignore reboots, 0 to
 MODULE_PARM_DESC(keep_in_suspend,
 		 "Keep a running watchdog counting through system suspend, so a hang in a late suspend phase resets (default 0)");
 
+/*
+ * Exynos 9810: the cluster-0 watchdog as a sleep guard. Read at its probe
+ * only: with it off (the default) the probe ends before anything is
+ * touched. Set on the command line, or written here and the device bound
+ * through sysfs afterwards.
+ */
+static bool sleep_guard;
+module_param(sleep_guard, bool, 0644);
+MODULE_PARM_DESC(sleep_guard,
+		 "Exynos 9810: run the cluster-0 watchdog, fed by the kernel and counting through system sleep, so a hang there resets (default 0: left alone)");
+
 /**
  * struct s3c2410_wdt_variant - Per-variant config data
  *
@@ -207,6 +220,8 @@ struct s3c2410_wdt {
 	unsigned long		wtcon_save;
 	unsigned long		wtdat_save;
 	bool			kept_in_suspend;
+	bool			sleep_guard;	/* Exynos 9810 cluster 0, sleep_guard set */
+	struct delayed_work	guard_work;
 	struct watchdog_device	wdt_device;
 	struct notifier_block	freq_transition;
 	const struct s3c2410_wdt_variant *drv_data;
@@ -376,6 +391,22 @@ static const struct s3c2410_wdt_variant drv_data_exynosautov920_cl1 = {
 		  QUIRK_HAS_DBGACK_BIT | QUIRK_HAS_32BIT_CNT,
 };
 
+/*
+ * Exynos 9810, cluster 0 (stock watchdog_cl0, "samsung,exynos8-wdt"): the
+ * Exynos 5 family's PMU registers (AUTOMATIC_WDT_RESET_DISABLE 0x408,
+ * MASK_WDT_RESET_REQUEST 0x40c, RST_STAT 0x404), bit 24 for cluster 0.
+ * Cluster 1's (bit 23) is the exynos7 flavour.
+ */
+static const struct s3c2410_wdt_variant drv_data_exynos9810_cl0 = {
+	.disable_reg = EXYNOS5_WDT_DISABLE_REG_OFFSET,
+	.mask_reset_reg = EXYNOS5_WDT_MASK_RESET_REG_OFFSET,
+	.mask_bit = 24,
+	.rst_stat_reg = EXYNOS5_RST_STAT_REG_OFFSET,
+	.rst_stat_bit = 24,
+	.quirks = QUIRK_HAS_WTCLRINT_REG | QUIRK_HAS_PMU_MASK_RESET |
+		  QUIRK_HAS_PMU_RST_STAT | QUIRK_HAS_PMU_AUTO_DISABLE,
+};
+
 static const struct of_device_id s3c2410_wdt_match[] = {
 	{ .compatible = "google,gs101-wdt",
 	  .data = &drv_data_gs101_cl0 },
@@ -389,6 +420,8 @@ static const struct of_device_id s3c2410_wdt_match[] = {
 	  .data = &drv_data_exynos7 },
 	{ .compatible = "samsung,exynos850-wdt",
 	  .data = &drv_data_exynos850_cl0 },
+	{ .compatible = "samsung,exynos9810-wdt",
+	  .data = &drv_data_exynos9810_cl0 },
 	{ .compatible = "samsung,exynos990-wdt",
 	  .data = &drv_data_exynos990_cl0 },
 	{ .compatible = "samsung,exynosautov9-wdt",
@@ -714,7 +747,8 @@ s3c2410_get_wdt_drv_data(struct platform_device *pdev, struct s3c2410_wdt *wdt)
 	    variant == &drv_data_exynosautov9_cl0 ||
 	    variant == &drv_data_gs101_cl0 ||
 	    variant == &drv_data_exynosautov920_cl0 ||
-	    variant == &drv_data_exynos990_cl0) {
+	    variant == &drv_data_exynos990_cl0 ||
+	    variant == &drv_data_exynos9810_cl0) {
 		u32 index;
 		int err;
 
@@ -735,6 +769,8 @@ s3c2410_get_wdt_drv_data(struct platform_device *pdev, struct s3c2410_wdt *wdt)
 				variant = &drv_data_gs101_cl1;
 			else if (variant == &drv_data_exynosautov920_cl0)
 				variant = &drv_data_exynosautov920_cl1;
+			else if (variant == &drv_data_exynos9810_cl0)
+				variant = &drv_data_exynos7;
 			break;
 		case 2:
 			if (variant == &drv_data_exynos990_cl0)
@@ -752,6 +788,30 @@ s3c2410_get_wdt_drv_data(struct platform_device *pdev, struct s3c2410_wdt *wdt)
 static void s3c2410wdt_wdt_disable_action(void *data)
 {
 	s3c2410wdt_enable(data, false);
+}
+
+/*
+ * The sleep guard is fed by the kernel, four times per timeout, whether or
+ * not anyone opens its device (the watchdog core stops feeding an unopened
+ * one after open_timeout). The work is not frozen: it stops only when the
+ * timers do, late in a suspend, and it is that window the guard covers.
+ */
+static void s3c2410wdt_guard_feed(struct work_struct *work)
+{
+	struct s3c2410_wdt *wdt = container_of(to_delayed_work(work),
+					       struct s3c2410_wdt, guard_work);
+
+	s3c2410wdt_keepalive(&wdt->wdt_device);
+	queue_delayed_work(system_highpri_wq, &wdt->guard_work,
+			   msecs_to_jiffies(wdt->wdt_device.timeout * 1000 / 4));
+}
+
+static void s3c2410wdt_guard_off(void *data)
+{
+	struct s3c2410_wdt *wdt = data;
+
+	cancel_delayed_work_sync(&wdt->guard_work);
+	s3c2410wdt_stop(&wdt->wdt_device);
 }
 
 static int s3c2410wdt_probe(struct platform_device *pdev)
@@ -773,6 +833,13 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
 	ret = s3c2410_get_wdt_drv_data(pdev, wdt);
 	if (ret)
 		return ret;
+
+	/* the 9810's cluster-0 watchdog: nothing is touched unless asked for */
+	if (wdt->drv_data == &drv_data_exynos9810_cl0) {
+		if (!READ_ONCE(sleep_guard))
+			return -ENODEV;
+		wdt->sleep_guard = true;
+	}
 
 	if (wdt->drv_data->quirks & QUIRKS_HAVE_PMUREG) {
 		wdt->pmureg = syscon_regmap_lookup_by_phandle(dev->of_node,
@@ -835,7 +902,9 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to install irq (%d)\n", ret);
 
 	watchdog_set_nowayout(&wdt->wdt_device, nowayout);
-	watchdog_set_restart_priority(&wdt->wdt_device, 128);
+	/* the guard leaves the restarts to the other watchdog */
+	if (!wdt->sleep_guard)
+		watchdog_set_restart_priority(&wdt->wdt_device, 128);
 
 	wdt->wdt_device.bootstatus = s3c2410wdt_get_bootstatus(wdt);
 	wdt->wdt_device.parent = dev;
@@ -849,7 +918,7 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
 	 * If we're not enabling the watchdog, then ensure it is disabled if it
 	 * has been left running from the bootloader or other source.
 	 */
-	if (tmr_atboot) {
+	if (tmr_atboot && !wdt->sleep_guard) {
 		dev_info(dev, "starting watchdog timer\n");
 		s3c2410wdt_start(&wdt->wdt_device);
 		set_bit(WDOG_HW_RUNNING, &wdt->wdt_device.status);
@@ -871,6 +940,19 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, wdt);
 
+	if (wdt->sleep_guard) {
+		INIT_DELAYED_WORK(&wdt->guard_work, s3c2410wdt_guard_feed);
+		ret = devm_add_action_or_reset(dev, s3c2410wdt_guard_off, wdt);
+		if (ret)
+			return ret;
+		/* started last, with everything that stops it in place */
+		s3c2410wdt_start(&wdt->wdt_device);
+		set_bit(WDOG_HW_RUNNING, &wdt->wdt_device.status);
+		queue_delayed_work(system_highpri_wq, &wdt->guard_work, 0);
+		dev_info(dev, "sleep guard: %us, fed by the kernel, counting through system sleep\n",
+			 wdt->wdt_device.timeout);
+	}
+
 	/* print out a statement of readiness */
 
 	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
@@ -887,13 +969,16 @@ static void s3c2410wdt_shutdown(struct platform_device *dev)
 {
 	struct s3c2410_wdt *wdt = platform_get_drvdata(dev);
 
-	/*
-	 * Into a kexec, a running watchdog keeps running, at its longest
-	 * timeout: a kernel that hangs before its own watchdog driver takes
-	 * over still resets the board.
-	 */
-	if (kexec_in_progress &&
-	    (readl(wdt->reg_base + S3C2410_WTCON) & S3C2410_WTCON_ENABLE)) {
+	if (wdt->sleep_guard) {
+		/* always stopped: the next kernel may leave it unfed */
+		cancel_delayed_work_sync(&wdt->guard_work);
+	} else if (kexec_in_progress &&
+		   (readl(wdt->reg_base + S3C2410_WTCON) & S3C2410_WTCON_ENABLE)) {
+		/*
+		 * Into a kexec, a running watchdog keeps running, at its
+		 * longest timeout: a kernel that hangs before its own watchdog
+		 * driver takes over still resets the board.
+		 */
 		s3c2410wdt_set_heartbeat(&wdt->wdt_device,
 					 wdt->wdt_device.max_timeout);
 		s3c2410wdt_keepalive(&wdt->wdt_device);
@@ -911,7 +996,14 @@ static int s3c2410wdt_suspend(struct device *dev)
 	int ret;
 	struct s3c2410_wdt *wdt = dev_get_drvdata(dev);
 
-	wdt->kept_in_suspend = READ_ONCE(keep_in_suspend);
+	/*
+	 * The guard keeps counting into "deep" only: after the SYS_SLEEP,
+	 * which resets it, exynos9810-pm puts its registers back. In s2idle
+	 * the crystal runs on and nothing would feed it, so there it is
+	 * stopped and started again like any other.
+	 */
+	wdt->kept_in_suspend = READ_ONCE(keep_in_suspend) ||
+		(wdt->sleep_guard && pm_suspend_target_state == PM_SUSPEND_MEM);
 	if (wdt->kept_in_suspend)
 		return 0;
 
@@ -933,6 +1025,19 @@ static int s3c2410wdt_resume(struct device *dev)
 {
 	int ret;
 	struct s3c2410_wdt *wdt = dev_get_drvdata(dev);
+
+	if (wdt->kept_in_suspend && wdt->sleep_guard) {
+		u32 dis = 0, msk = 0;
+
+		/* its reset path again, should the sleep have changed it */
+		ret = s3c2410wdt_enable(wdt, true);
+		regmap_read(wdt->pmureg, wdt->drv_data->disable_reg, &dis);
+		regmap_read(wdt->pmureg, wdt->drv_data->mask_reset_reg, &msk);
+		dev_info(dev, "sleep guard after resume: WTCON %#x WTCNT %#x, PMU %#x %#x\n",
+			 readl(wdt->reg_base + S3C2410_WTCON),
+			 readl(wdt->reg_base + S3C2410_WTCNT), dis, msk);
+		return ret < 0 ? ret : 0;
+	}
 
 	if (wdt->kept_in_suspend)
 		return 0;

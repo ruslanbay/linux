@@ -4,7 +4,8 @@
  *
  * The bootloader leaves both TMU blocks running and calibrated, as the
  * vendor kernel finds them, and this driver only reads them: it never writes
- * a register, so the firmware's own hardware trip (115 C) stays as it set it.
+ * a register, so the firmware's own hardware trip (115 C) stays as it set it
+ * (but for the sleep_off parameter: stock's switch-off around system sleep).
  * Register facts from the Galaxy S9+ mainline port (SheroAbi,
  * galaxy-s9plus-mainline-linux, s9p-cpufreq.c, GPL-2.0), which reads the
  * same blocks directly:
@@ -41,6 +42,7 @@
 #include <linux/kernel.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_qos.h>
@@ -53,6 +55,36 @@
 #define TMU_CURRENT_TEMP(s)	((s) < 2 ? 0x40 : (s) < 5 ? 0x44 : 0x48)
 #define TMU_CURRENT_SHIFT(s)	(9 * ((s) < 2 ? (s) : (s) < 5 ? (s) - 2 : (s) - 5))
 #define TMU_CODE_MASK		0x1ff
+
+/*
+ * Stock's suspend (exynos_tmu.c, exynos_tmu_suspend -> exynos_tmu_control
+ * off -> tmu_core_disable + tmu_irqs_disable): each TMU block's CONTROL
+ * loses THERM_TRIP_EN and CORE_EN, and each of the block's sensors gets
+ * INTEN 0, before the system sleeps; stock's resume programs the block anew.
+ * This driver keeps the bootloader's set-up instead, so it saves those words
+ * and puts them back at resume. Off unless sleep_off is set.
+ */
+#define TMU_CONTROL		0x20
+#define TMU_CORE_EN		BIT(0)
+#define TMU_THERM_TRIP_EN	BIT(12)
+#define TMU_INTEN(s)		((s) < 5 ? 0x110 + 0x10 * (s) : 0x310 + 0x10 * ((s) - 5))
+
+static bool sleep_off;
+module_param(sleep_off, bool, 0644);
+MODULE_PARM_DESC(sleep_off,
+		 "at system suspend, switch each TMU block off as stock does (CORE_EN, THERM_TRIP_EN, INTEN), and back at resume (default: no)");
+
+static unsigned int sleep_offs;
+module_param(sleep_offs, uint, 0444);
+MODULE_PARM_DESC(sleep_offs, "TMU blocks switched off for a system suspend so far");
+
+struct exynos9810_tmu_block {
+	void __iomem *base;
+	u32 sleep_sensors;	/* stock's sensors of this block (all its DT nodes) */
+	bool saved;
+	u32 control;
+	u32 inten[TMU_SENSORS];
+};
 
 /* a sensor that is off or uncalibrated reads nonsense */
 #define TMU_MIN_MC		(-20000)
@@ -190,7 +222,8 @@ static const struct thermal_zone_device_ops exynos9810_tmu_ops = {
 static ssize_t all_temp_show(struct device *dev, struct device_attribute *attr,
 			     char *buf)
 {
-	void __iomem *base = dev_get_drvdata(dev);
+	struct exynos9810_tmu_block *blk = dev_get_drvdata(dev);
+	void __iomem *base = blk->base;
 	unsigned int s;
 	int len = 0, t;
 
@@ -306,13 +339,23 @@ static int exynos9810_tmu_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct device_node *zones, *child;
+	struct exynos9810_tmu_block *blk;
 	void __iomem *base;
 	int n = 0, ret;
 
 	base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(base))
 		return PTR_ERR(base);
-	platform_set_drvdata(pdev, base);
+	blk = devm_kzalloc(dev, sizeof(*blk), GFP_KERNEL);
+	if (!blk)
+		return -ENOMEM;
+	blk->base = base;
+	/* stock's DT: the sensors of every TMU node on this block */
+	if (of_property_read_u32(dev->of_node, "samsung,sleep-sensors",
+				 &blk->sleep_sensors) ||
+	    blk->sleep_sensors >= BIT(TMU_SENSORS))
+		blk->sleep_sensors = 0;
+	platform_set_drvdata(pdev, blk);
 	ret = devm_device_add_group(dev, &(const struct attribute_group) {
 		.attrs = (struct attribute *[]) {
 			&dev_attr_all_temp.attr, &dev_attr_m3_state.attr, NULL
@@ -376,6 +419,54 @@ static int exynos9810_tmu_probe(struct platform_device *pdev)
 	return n ? 0 : -ENODEV;
 }
 
+static int exynos9810_tmu_suspend(struct device *dev)
+{
+	struct exynos9810_tmu_block *blk = dev_get_drvdata(dev);
+	unsigned long sensors = blk->sleep_sensors;
+	unsigned int s;
+
+	blk->saved = false;
+	if (!sleep_off || !sensors)
+		return 0;
+
+	/* tmu_core_disable, then tmu_irqs_disable, as stock */
+	blk->control = readl(blk->base + TMU_CONTROL);
+	for_each_set_bit(s, &sensors, TMU_SENSORS)
+		blk->inten[s] = readl(blk->base + TMU_INTEN(s));
+	writel(blk->control & ~(TMU_THERM_TRIP_EN | TMU_CORE_EN),
+	       blk->base + TMU_CONTROL);
+	for_each_set_bit(s, &sensors, TMU_SENSORS)
+		writel(0, blk->base + TMU_INTEN(s));
+	blk->saved = true;
+	sleep_offs++;
+	dev_info(dev, "sleep: TMU off as stock (control %08x -> %08x, inten of %#lx: %08x %08x %08x %08x %08x %08x %08x %08x)\n",
+		 blk->control, readl(blk->base + TMU_CONTROL), sensors,
+		 blk->inten[0], blk->inten[1], blk->inten[2], blk->inten[3],
+		 blk->inten[4], blk->inten[5], blk->inten[6], blk->inten[7]);
+	return 0;
+}
+
+static int exynos9810_tmu_resume(struct device *dev)
+{
+	struct exynos9810_tmu_block *blk = dev_get_drvdata(dev);
+	unsigned long sensors = blk->sleep_sensors;
+	unsigned int s;
+
+	if (!blk->saved)
+		return 0;
+	/* the bootloader's set-up back: the core first, then its interrupts */
+	writel(blk->control, blk->base + TMU_CONTROL);
+	for_each_set_bit(s, &sensors, TMU_SENSORS)
+		writel(blk->inten[s], blk->base + TMU_INTEN(s));
+	blk->saved = false;
+	dev_info(dev, "sleep: TMU back (control %08x)\n",
+		 readl(blk->base + TMU_CONTROL));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(exynos9810_tmu_pm_ops, exynos9810_tmu_suspend,
+				exynos9810_tmu_resume);
+
 static const struct of_device_id exynos9810_tmu_of_match[] = {
 	{ .compatible = "samsung,exynos9810-tmu" },
 	{ }
@@ -387,6 +478,7 @@ static struct platform_driver exynos9810_tmu_driver = {
 	.driver = {
 		.name = "exynos9810-tmu",
 		.of_match_table = exynos9810_tmu_of_match,
+		.pm = pm_sleep_ptr(&exynos9810_tmu_pm_ops),
 	},
 };
 module_platform_driver(exynos9810_tmu_driver);

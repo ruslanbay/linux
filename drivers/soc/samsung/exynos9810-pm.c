@@ -26,9 +26,11 @@
  * conditional row's register is never read or written unless its condition
  * holds. Stock's pmucal_lpm_init, which it runs once at boot, is in the tables
  * too, but is only run, once at the first suspend, if the lpm_init parameter
- * asks for it; even then the rows that touch the G3D, audio, shortstop,
- * PS_HOLD and DCF registers are left out unless lpm_init_all is set, and
- * rows in a block of a power domain are left out while that domain is off.
+ * asks for it, or at once when lpm_init_now is written; even then the rows
+ * that touch the G3D, audio, shortstop, PS_HOLD and DCF registers are left
+ * out unless lpm_init_stock (all of them but PS_HOLD's, as the phone's power
+ * hold is not this driver's) or lpm_init_all is set, and rows in a block of
+ * a power domain are left out while that domain is off.
  *
  * Nothing is read or written before the first suspend: the probe only maps
  * the blocks. Bound, it makes "deep" available in /sys/power/mem_sleep (the
@@ -56,11 +58,17 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/printk.h>
+#include <linux/arm-smccc.h>
+#include <linux/cpumask.h>
 #include <linux/psci.h>
+#include <uapi/linux/psci.h>
 #include <linux/suspend.h>
 #include <linux/syscore_ops.h>
 #include <linux/soc/samsung/s9p-clkgate.h>
+#include <asm/arch_timer.h>
+#include <clocksource/arm_arch_timer.h>
 #include <asm/barrier.h>
+#include <asm/smp_plat.h>
 #include <asm/cputype.h>
 #include <asm/suspend.h>
 
@@ -146,7 +154,8 @@ struct exynos9810_pm_seq {
  * stretch each output would sit at its reset state. Stock avoids it by
  * restoring pinctrl in syscore resume, before PMUCAL releases the pads; here
  * CON, DAT, PUD and DRV are saved at suspend and written back before
- * exit_sleep.
+ * exit_sleep, and the power-down CON_PDN and PUD_PDN with them (the pads'
+ * state in the next sleep; pinctrl's noirq resume writes them again later).
  *
  * Credit: ztOS found this on the Galaxy S9 (the PCAL6524 expander's reset,
  * gpg3-6, dropped in the sleep, and Bluetooth's BT_EN with it), and its table
@@ -168,15 +177,18 @@ static const struct {
 
 #define EXYNOS9810_PM_PIN_CTRLS		ARRAY_SIZE(exynos9810_pm_pin_ctrl)
 #define EXYNOS9810_PM_PIN_BANKS		7	/* the most in one controller */
-#define EXYNOS9810_PM_PIN_REGS		4	/* CON, DAT, PUD, DRV */
+#define EXYNOS9810_PM_PIN_REGS		6	/* CON, DAT, PUD, DRV, CON_PDN, PUD_PDN */
 #define EXYNOS9810_PM_PIN_STRIDE	0x20
 
 /*
- * The cluster-0 watchdog, which no driver binds: SYS_SLEEP resets it, so its
- * control, data and count go back after exit_sleep, the control off first.
+ * The cluster-0 watchdog, which no driver binds but with s3c2410_wdt's
+ * sleep_guard: SYS_SLEEP resets it, so its control, data and count go back
+ * after exit_sleep, the control off first. A guard that counts through the
+ * sleep counts on, from where it was at the syscore step.
  */
 #define EXYNOS9810_WDT0			0x10050000
 #define WDT_WTCON			0x0
+#define WDT_WTCON_ENABLE		BIT(5)
 #define WDT_WTDAT			0x4
 #define WDT_WTCNT			0x8
 
@@ -187,6 +199,16 @@ static const struct {
 #define EXYNOS9810_EINT_PEND		0x14050a00
 /* GICD_ISPENDRn (stock exynos-pm reg 1, num-gic) */
 #define EXYNOS9810_GICD_ISPENDR		0x10101200
+#define EXYNOS9810_GICD			0x10101000
+#define EXYNOS9810_GICC			0x10102000
+#define EXYNOS9810_APM_DBG		0x0204f800
+#define EXYNOS9810_APM_MBOX_APM2AP	0x14100010
+/* entry_dbg: DECON0 and the fetch channel s9p-decon drives (IDMA G0, DPP0),
+ * the registers s9p-decon reads itself; the DPU domain is up (the bootloader
+ * left the pipeline running and nothing powers it off) */
+#define EXYNOS9810_DECON0		0x16030000
+#define EXYNOS9810_IDMA0		0x16071000
+#define EXYNOS9810_DPP0			0x16021000
 #define EXYNOS9810_GICD_NUM_ISPENDR	16
 
 /* EINT_WAKEUP_MASK is 32 bits, 8 per bank (stock: bit 2 * eint_offset + pin) */
@@ -233,10 +255,184 @@ module_param(lpm_init_all, bool, 0644);
 MODULE_PARM_DESC(lpm_init_all,
 		 "with lpm_init, also its G3D, AUD, shortstop, PS_HOLD and DCF rows (default: no)");
 
+static bool lpm_init_stock;
+module_param(lpm_init_stock, bool, 0644);
+MODULE_PARM_DESC(lpm_init_stock,
+		 "with lpm_init or lpm_init_now, also its G3D, AUD, shortstop and DCF rows, as stock: all but PS_HOLD (default: no)");
+
+static char *lpm_init_match;
+module_param(lpm_init_match, charp, 0644);
+MODULE_PARM_DESC(lpm_init_match,
+		 "with lpm_init or lpm_init_now, only the rows whose name holds this (default: every row)");
+
 static bool mif_hold = true;
 module_param(mif_hold, bool, 0644);
 MODULE_PARM_DESC(mif_hold,
 		 "keep MIF and the DRAM up in the sleep (the APM's MIF sequencing off; default: yes)");
+
+/*
+ * The PERIC0 and PERIC1 dividers. Stock's save_sleep leaves them to its
+ * clock driver, which sets every rate again after a sleep; this kernel has
+ * none, and its fixed clocks are the rates S-Boot set. SYS_SLEEP puts them
+ * back to /1 (measured 12-26 with peric1_dbg: DIV_CLK_PERIC1_SPI_CAM0, USI06,
+ * USI07, USI08 and USI10 went from /4 to /1, so USI08's and USI10's HSI2C ran
+ * from 200 MHz where the device tree says 50), so they are saved after
+ * save_sleep and put back after its restore, before the clock-gates replay.
+ * The registers are stock's cal-if (exynos9810/cmucal-sfr.c):
+ * CLK_CON_DIV_DIV_CLK_PERIC0_UART_DBG to _USI_I2C, PERIC1_I2C_CAM0 to _USI_I2C.
+ */
+static const struct {
+	u32 base;
+	u16 first, last;
+} exynos9810_pm_divs[] = {
+	{ 0x10400000, 0x1800, 0x1828 },	/* PERIC0 */
+	{ 0x10800000, 0x1800, 0x1830 },	/* PERIC1 */
+};
+
+#define EXYNOS9810_PM_NUM_DIVS	(11 + 13)
+#define EXYNOS9810_PM_DIV_BUSY	BIT(16)
+
+/*
+ * peric1_dbg: what a sleep leaves of PERIC1's UART_BT and USI10_I2C, the
+ * Bluetooth UART and the GPIO expander's bus, neither of which works after
+ * one (the expander's first transfer times out, and opening BT's port again
+ * hangs CPU0 in request_irq). Read at the syscore suspend, after the replay
+ * at the syscore resume and at .end, after the devices' resume, and logged
+ * at .end: CMU_TOP's rows of PERIC1's clocks and their PLLs, every PERIC1
+ * CMU register of stock's cal-if (exynos9810/cmucal-sfr.c), and of the two
+ * blocks only the registers their drivers read themselves (and the USI
+ * wrapper's, which the replay and mainline's exynos-usi read), none a FIFO.
+ * A block is read only while the gate of its bus clock is not shut by hand.
+ * Not the PERIC1 SYSREG: a read of its USI06 SW_CONF (0x1081101c) is a
+ * synchronous external abort (measured 12-26), so its modes stay unread.
+ * Off unless set.
+ */
+static bool peric1_dbg;
+module_param(peric1_dbg, bool, 0644);
+
+/*
+ * 4i12i-dbg (12-26, main's go): what is pending, enabled or held at the
+ * moment of the SYS_SLEEP call, logged from .enter right before it. Reads
+ * only: the GIC distributor's CTLR, IGROUPR, ISENABLER, ISPENDR, ISACTIVER
+ * (all 16 banks), the CPU interface's CTLR, PMR, RPR and HPPIR (never IAR or
+ * AIAR: reading them acknowledges an interrupt), the PMU words the rescue
+ * script peeks, MAILBOX_APM2AP and the APM SRAM's flexpmu-dbg lines (10 SW_FLAG,
+ * 16/17 SOC/MIF counts, 21 MIF_ALWAYS_ON, 22/23 AP/MIF sleep counts), and when
+ * each secondary core made its power-down request (exynos9810-cpupm.c).
+ */
+static bool entry_dbg = true;
+module_param(entry_dbg, bool, 0644);
+MODULE_PARM_DESC(entry_dbg, "log the GIC, PMU and APM state right before the SYS_SLEEP call (debug)");
+
+/*
+ * PSCI AFFINITY_INFO for every core: the firmware is bound as PSCI 0.1 (its
+ * DT names only CPU_SUSPEND, CPU_OFF and CPU_ON), so it is first asked once
+ * awake (affinity_probe); at the entry only once that answered sanely.
+ */
+static bool entry_affinity;
+module_param(entry_affinity, bool, 0644);
+MODULE_PARM_DESC(entry_affinity, "also ask PSCI AFFINITY_INFO for each core at the SYS_SLEEP entry (debug)");
+MODULE_PARM_DESC(peric1_dbg,
+		 "log PERIC1's UART_BT and USI10_I2C registers around a sleep (default: no)");
+
+#define DBG_CMU_TOP		0x1a240000
+#define DBG_PERIC1		0x10800000
+#define DBG_GATE_MANUAL		BIT(20)
+#define DBG_GATE_CG_VAL		BIT(21)
+
+/* PLL_SHARED0/2 CON0, MUX/DIV_CLKCMU_PERIC1_BUS/IP, the PLLs' DIVs, the gates */
+static const u16 exynos9810_pm_dbg_cmu_top[] = {
+	0x0120, 0x0220, 0x10b4, 0x10b8, 0x18b8, 0x18bc, 0x18dc, 0x18ec,
+	0x20c0, 0x20c4,
+};
+
+/*
+ * PERIC1's user muxes, UART_BT's and USI_I2C's DIVs, gates, RSTNSYNCs and
+ * ports, USI10's, SYSREG's PCLK and the UART_BT, USI10_I2C and SYSREG QCHs
+ */
+static const u16 exynos9810_pm_dbg_peric1_key[] = {
+	0x0100, 0x0108, 0x0120, 0x0128, 0x1814, 0x1828, 0x1830, 0x201c,
+	0x2034, 0x2050, 0x20a8, 0x20c0, 0x20c4, 0x20c8, 0x210c, 0x2110,
+	0x2114, 0x2118, 0x3024, 0x3028, 0x304c,
+};
+
+/* the rest of stock's PERIC1 CMU registers, logged only when changed */
+static const u16 exynos9810_pm_dbg_peric1_rest[] = {
+	0x0800, 0x0810, 0x0814, 0x1800, 0x1804, 0x1808, 0x180c, 0x1810,
+	0x1818, 0x181c, 0x1820, 0x1824, 0x182c, 0x2000, 0x2004, 0x2008,
+	0x200c, 0x2010, 0x2018, 0x2020, 0x2024, 0x2028, 0x202c, 0x2030,
+	0x2038, 0x203c, 0x2040, 0x2044, 0x2048, 0x204c, 0x2054, 0x2058,
+	0x205c, 0x2060, 0x2064, 0x2068, 0x206c, 0x2070, 0x2074, 0x2078,
+	0x207c, 0x2080, 0x2084, 0x2088, 0x208c, 0x2090, 0x2094, 0x2098,
+	0x209c, 0x20a0, 0x20a4, 0x20ac, 0x20b0, 0x20b4, 0x20b8, 0x20bc,
+	0x20cc, 0x20d0, 0x20d4, 0x20d8, 0x20dc, 0x20e0, 0x20e4, 0x20e8,
+	0x20ec, 0x20f0, 0x20f4, 0x20f8, 0x20fc, 0x2100, 0x2104, 0x2108,
+	0x211c, 0x2120, 0x2124, 0x2128, 0x212c, 0x3004, 0x3008, 0x300c,
+	0x3010, 0x3014, 0x3018, 0x301c, 0x3020, 0x302c, 0x3030, 0x3034,
+	0x3038, 0x303c, 0x3040, 0x3044, 0x3048, 0x3050, 0x3054, 0x3058,
+};
+
+/* ULCON UCON UFCON UMCON UTRSTAT UFSTAT UBRDIV UINTP UINTM, USI_CON USI_OPTION */
+static const u16 exynos9810_pm_dbg_uart_bt[] = {
+	0x00, 0x04, 0x08, 0x0c, 0x10, 0x18, 0x28, 0x30,
+	0x38, 0xc4, 0xc8,
+};
+
+/* HSI2C CTL INT_ENABLE INT_STATUS FIFO_STATUS CONF TIMEOUT TRANS_STATUS, USI */
+static const u16 exynos9810_pm_dbg_usi10_i2c[] = {
+	0x00, 0x20, 0x24, 0x30, 0x40, 0x48, 0x50, 0xc4,
+	0xc8,
+};
+
+/* USI10 (the S2MPB02's bus), for comparison: USI_CON, USI_OPTION */
+static const u16 exynos9810_pm_dbg_usi10[] = { 0xc4, 0xc8 };
+
+struct exynos9810_pm_dbg_blk {
+	const char *name;
+	u32 base;
+	u32 size;		/* mapped */
+	u32 gate;		/* its bus clock's gate, in a block before; 0: none */
+	const u16 *off;
+	unsigned int n;
+	bool all;		/* every register logged, not only changed ones */
+};
+
+#define DBG_BLK(_name, _base, _size, _gate, _list, _all) \
+	{ _name, _base, _size, _gate, _list, ARRAY_SIZE(_list), _all }
+
+static const struct exynos9810_pm_dbg_blk exynos9810_pm_dbg_blks[] = {
+	DBG_BLK("cmu_top", DBG_CMU_TOP, 0x3000, 0,
+		exynos9810_pm_dbg_cmu_top, true),
+	DBG_BLK("peric1", DBG_PERIC1, 0x4000, DBG_CMU_TOP + 0x20c0,
+		exynos9810_pm_dbg_peric1_key, true),
+	DBG_BLK("peric1", DBG_PERIC1, 0x4000, DBG_CMU_TOP + 0x20c0,
+		exynos9810_pm_dbg_peric1_rest, false),
+	DBG_BLK("uart_bt", 0x10840000, 0x100, DBG_PERIC1 + 0x20c8,
+		exynos9810_pm_dbg_uart_bt, true),
+	DBG_BLK("usi10_i2c", 0x10930000, 0x1000, DBG_PERIC1 + 0x2110,
+		exynos9810_pm_dbg_usi10_i2c, true),
+	DBG_BLK("usi10", 0x10920000, 0x1000, DBG_PERIC1 + 0x2118,
+		exynos9810_pm_dbg_usi10, true),
+};
+
+#define DBG_NUM_BLKS	ARRAY_SIZE(exynos9810_pm_dbg_blks)
+#define DBG_NUM_REGS	(ARRAY_SIZE(exynos9810_pm_dbg_cmu_top) + \
+			 ARRAY_SIZE(exynos9810_pm_dbg_peric1_key) + \
+			 ARRAY_SIZE(exynos9810_pm_dbg_peric1_rest) + \
+			 ARRAY_SIZE(exynos9810_pm_dbg_uart_bt) + \
+			 ARRAY_SIZE(exynos9810_pm_dbg_usi10_i2c) + \
+			 ARRAY_SIZE(exynos9810_pm_dbg_usi10))
+
+/* before the sleep, after the replay, at .end */
+enum { DBG_PRE, DBG_POST, DBG_END, DBG_POINTS };
+
+struct exynos9810_pm_dbg {
+	void __iomem *va[DBG_NUM_BLKS];
+	u32 val[DBG_POINTS][DBG_NUM_REGS];
+	bool read[DBG_POINTS][DBG_NUM_BLKS];
+	bool taken[DBG_POINTS];
+	unsigned int replayed;
+};
 
 struct exynos9810_pm_saved {
 	u32 value;
@@ -249,6 +445,11 @@ struct exynos9810_pm {
 	void __iomem *pmu;
 	void __iomem *eint_pend;
 	void __iomem *gicd_ispendr;
+	void __iomem *gicd;		/* entry_dbg: 0x000-0x33f */
+	void __iomem *gicc;		/* entry_dbg: CTLR, PMR, RPR, HPPIR */
+	void __iomem *apm_dbg;		/* entry_dbg: flexpmu-dbg lines */
+	void __iomem *apm2ap;
+	void __iomem *decon0, *idma0, *dpp0;	/* entry_dbg */
 	struct device_node *eint_bank[EXYNOS9810_PM_EINT_BANKS];
 	struct irq_domain *eint_domain[EXYNOS9810_PM_EINT_BANKS];
 	unsigned int num_eint_banks;
@@ -269,6 +470,8 @@ struct exynos9810_pm {
 	bool entered;		/* the SYS_SLEEP entry is done, to be undone */
 	bool early_wakeup;	/* the PSCI call returned, or was not made */
 	bool lpm_init_done;
+	u32 div_saved[EXYNOS9810_PM_NUM_DIVS];
+	struct exynos9810_pm_dbg dbg;
 };
 
 static struct exynos9810_pm *exynos9810_pm;
@@ -349,10 +552,38 @@ static bool exynos9810_pm_pd_on(struct exynos9810_pm *pm, u16 status)
 	return (readl_relaxed(pm->pmu + status) & PMU_PD_ON) == PMU_PD_ON;
 }
 
+/*
+ * The flagged rows' blocks that sit in a power domain but carry no STATUS of
+ * their own in the tables (stock's boot finds them on): AUD's CMU and SYSREG
+ * (AUD_STATUS, as save_sleep's own AUD rows), G3D's SYSREG
+ * (EMBEDDED_G3D_STATUS) and DCF's SYSREG (DCF_STATUS). CMU_G3D is not here:
+ * stock's save_sleep reads and writes it with the G3D domain off.
+ */
+static u16 exynos9810_pm_flagged_pd(u32 base)
+{
+	switch (base) {
+	case 0x17c00000:
+	case 0x17c10000:
+		return 0x4004;
+	case 0x17410000:
+		return 0x4044;
+	case 0x16a10000:
+		return 0x400c;
+	}
+	return 0;
+}
+
+enum {
+	EXYNOS9810_PM_ROWS_DEFAULT,	/* the flagged rows left out */
+	EXYNOS9810_PM_ROWS_STOCK,	/* all but PS_HOLD */
+	EXYNOS9810_PM_ROWS_ALL,
+};
+
 /* pmucal_rae_handle_seq() */
 static int exynos9810_pm_handle(struct exynos9810_pm *pm, const char *list,
 				const struct exynos9810_pm_seq *seq,
-				unsigned int n, bool all)
+				unsigned int n, int rows, const char *match,
+				unsigned int *done)
 {
 	unsigned int i;
 	int ret = 0;
@@ -360,11 +591,27 @@ static int exynos9810_pm_handle(struct exynos9810_pm *pm, const char *list,
 	for (i = 0; i < n; i++) {
 		const struct exynos9810_pm_seq *s = &seq[i];
 		void __iomem *reg;
+		u16 pd;
 
-		if ((s->flags & EXYNOS9810_PM_SKIP) && !all)
+		if (s->flags & EXYNOS9810_PM_SKIP) {
+			if (rows == EXYNOS9810_PM_ROWS_DEFAULT)
+				continue;
+			if (rows == EXYNOS9810_PM_ROWS_STOCK &&
+			    !strncmp(s->name, "PS_HOLD", 7))
+				continue;
+			pd = exynos9810_pm_flagged_pd(s->base);
+			if (pd && !exynos9810_pm_pd_on(pm, pd)) {
+				pr_info("%s[%u] %s: its domain is off, left out\n",
+					list, i, s->name);
+				continue;
+			}
+		}
+		if (match && *match && !strstr(s->name, match))
 			continue;
 		if (s->pd_status && !exynos9810_pm_pd_on(pm, s->pd_status))
 			continue;
+		if (done)
+			(*done)++;
 
 		reg = exynos9810_pm_reg(pm, s->base, s->offset);
 		switch (s->type) {
@@ -561,10 +808,126 @@ static void exynos9810_pm_wdt0_save(struct exynos9810_pm *pm)
 
 static void exynos9810_pm_wdt0_restore(struct exynos9810_pm *pm)
 {
+	/* running (s3c2410_wdt's sleep guard): what the sleep left of it */
+	if (pm->wdt0_saved[0] & WDT_WTCON_ENABLE)
+		pr_info("WDT0 after the sleep: WTCON %#x WTCNT %#x; put back: %#x %#x\n",
+			readl_relaxed(pm->wdt0 + WDT_WTCON),
+			readl_relaxed(pm->wdt0 + WDT_WTCNT),
+			pm->wdt0_saved[0], pm->wdt0_saved[2]);
 	writel_relaxed(0, pm->wdt0 + WDT_WTCON);
 	writel_relaxed(pm->wdt0_saved[1], pm->wdt0 + WDT_WTDAT);
 	writel_relaxed(pm->wdt0_saved[2], pm->wdt0 + WDT_WTCNT);
 	writel_relaxed(pm->wdt0_saved[0], pm->wdt0 + WDT_WTCON);
+}
+
+static void exynos9810_pm_divs_save(struct exynos9810_pm *pm, bool save)
+{
+	unsigned int b, n = 0;
+
+	for (b = 0; b < ARRAY_SIZE(exynos9810_pm_divs); b++) {
+		u32 off;
+
+		for (off = exynos9810_pm_divs[b].first;
+		     off <= exynos9810_pm_divs[b].last; off += 4, n++) {
+			void __iomem *reg = exynos9810_pm_reg(pm,
+					exynos9810_pm_divs[b].base, off);
+			int t;
+
+			if (save) {
+				pm->div_saved[n] = readl_relaxed(reg);
+				continue;
+			}
+			if (readl_relaxed(reg) == pm->div_saved[n])
+				continue;
+			writel_relaxed(pm->div_saved[n] & ~EXYNOS9810_PM_DIV_BUSY, reg);
+			for (t = 0; t < 100 &&
+			     (readl_relaxed(reg) & EXYNOS9810_PM_DIV_BUSY); t++)
+				udelay(1);
+		}
+	}
+}
+
+/* the mapped register at phys, in a debug block before index before */
+static void __iomem *exynos9810_pm_dbg_reg(struct exynos9810_pm *pm, u32 phys,
+					   unsigned int before, unsigned int *blk)
+{
+	unsigned int b;
+
+	for (b = 0; b < before; b++) {
+		const struct exynos9810_pm_dbg_blk *d = &exynos9810_pm_dbg_blks[b];
+
+		if (phys >= d->base && phys + 4 <= d->base + d->size) {
+			*blk = b;
+			return pm->dbg.va[b] + (phys - d->base);
+		}
+	}
+	return NULL;
+}
+
+static void exynos9810_pm_dbg_snap(struct exynos9810_pm *pm, unsigned int p)
+{
+	struct exynos9810_pm_dbg *dbg = &pm->dbg;
+	unsigned int b, i, r = 0;
+
+	for (b = 0; b < DBG_NUM_BLKS; b++) {
+		const struct exynos9810_pm_dbg_blk *d = &exynos9810_pm_dbg_blks[b];
+		bool ok = true;
+
+		if (d->gate) {
+			unsigned int gb;
+			void __iomem *g = exynos9810_pm_dbg_reg(pm, d->gate, b, &gb);
+			u32 v;
+
+			ok = g && dbg->read[p][gb];
+			if (ok) {
+				v = readl_relaxed(g);
+				ok = !(v & DBG_GATE_MANUAL) || (v & DBG_GATE_CG_VAL);
+			}
+		}
+		dbg->read[p][b] = ok;
+		for (i = 0; i < d->n; i++, r++)
+			dbg->val[p][r] = ok ? readl_relaxed(dbg->va[b] + d->off[i]) : 0;
+	}
+	dbg->taken[p] = true;
+}
+
+static void exynos9810_pm_dbg_log(struct exynos9810_pm *pm)
+{
+	struct exynos9810_pm_dbg *dbg = &pm->dbg;
+	unsigned int b, i, r = 0, lost = 0, back = 0;
+
+	if (!dbg->taken[DBG_PRE] || !dbg->taken[DBG_POST])
+		return;
+	exynos9810_pm_dbg_snap(pm, DBG_END);
+	pr_info("peric1_dbg: the replay wrote %u registers\n", dbg->replayed);
+	for (b = 0; b < DBG_NUM_BLKS; b++) {
+		const struct exynos9810_pm_dbg_blk *d = &exynos9810_pm_dbg_blks[b];
+
+		if (!dbg->read[DBG_PRE][b] || !dbg->read[DBG_POST][b] ||
+		    !dbg->read[DBG_END][b])
+			pr_info("peric1_dbg: %s not read (gate shut): before %d, after the replay %d, at .end %d\n",
+				d->name, dbg->read[DBG_PRE][b],
+				dbg->read[DBG_POST][b], dbg->read[DBG_END][b]);
+		for (i = 0; i < d->n; i++, r++) {
+			u32 pre = dbg->val[DBG_PRE][r];
+			u32 post = dbg->val[DBG_POST][r];
+			u32 end = dbg->val[DBG_END][r];
+
+			if (pre != post)
+				lost++;
+			if (pre != end)
+				back++;
+			if (!d->all && pre == post && pre == end)
+				continue;
+			pr_info("peric1_dbg: %s %08x: %08x, after the replay %08x%s, at .end %08x%s\n",
+				d->name, d->base + d->off[i], pre, post,
+				pre != post ? " (changed)" : "", end,
+				pre != end ? " (changed)" : "");
+		}
+	}
+	pr_info("peric1_dbg: %u of %zu registers changed after the replay, %u at .end\n",
+		lost, DBG_NUM_REGS, back);
+	memset(dbg->taken, 0, sizeof(dbg->taken));
 }
 
 /* stock's pmucal_system_earlywakeup(), or pmucal_system_exit() */
@@ -576,27 +939,79 @@ static void exynos9810_pm_undo(struct exynos9810_pm *pm)
 		ret = exynos9810_pm_handle(pm, "earlywkup_sleep",
 					   exynos9810_pm_earlywkup_sleep,
 					   ARRAY_SIZE(exynos9810_pm_earlywkup_sleep),
-					   false);
+					   EXYNOS9810_PM_ROWS_DEFAULT, NULL, NULL);
 	} else {
 		/* the pins first: exit_sleep releases their pads */
 		exynos9810_pm_pins(pm, false);
 		ret = exynos9810_pm_handle(pm, "exit_sleep",
 					   exynos9810_pm_exit_sleep,
 					   ARRAY_SIZE(exynos9810_pm_exit_sleep),
-					   false);
+					   EXYNOS9810_PM_ROWS_DEFAULT, NULL, NULL);
 	}
 	if (!ret)
 		exynos9810_pm_restore(pm);
 	if (!pm->early_wakeup) {
-		/* after the CMU's own restore: the watchdog, then the boot's writes */
+		/* after the CMU's own restore: the dividers, the watchdog, then the boot's writes */
+		exynos9810_pm_divs_save(pm, false);
 		exynos9810_pm_wdt0_restore(pm);
-		s9p_clkgate_replay();
+		pm->dbg.replayed = s9p_clkgate_replay();
+		if (pm->dbg.taken[DBG_PRE])
+			exynos9810_pm_dbg_snap(pm, DBG_POST);
 	}
 	/* stock clears the hint after an early wake-up only */
 	writel_relaxed(CPU_INFORM_CLEAR, pm->pmu + PMU_CPU_INFORM(pm->phycpu));
 	writel_relaxed(pm->eint_mask2, pm->pmu + PMU_EINT_WAKEUP_MASK2);
 	pm->entered = false;
 }
+
+static int exynos9810_pm_lpm_init(struct exynos9810_pm *pm, const char *when)
+{
+	int rows = lpm_init_all ? EXYNOS9810_PM_ROWS_ALL :
+		   lpm_init_stock ? EXYNOS9810_PM_ROWS_STOCK :
+		   EXYNOS9810_PM_ROWS_DEFAULT;
+	unsigned int done = 0;
+	int ret;
+
+	ret = exynos9810_pm_handle(pm, "pmucal_lpm_init",
+				   exynos9810_pm_pmucal_lpm_init,
+				   ARRAY_SIZE(exynos9810_pm_pmucal_lpm_init),
+				   rows, lpm_init_match, &done);
+	pm->lpm_init_done = true;
+	pr_info("pmucal_lpm_init %s: %u rows%s%s%s%s (%d)\n", when, done,
+		rows == EXYNOS9810_PM_ROWS_ALL ? ", all rows" :
+		rows == EXYNOS9810_PM_ROWS_STOCK ? ", stock's (all but PS_HOLD)" :
+		", the flagged left out",
+		lpm_init_match && *lpm_init_match ? ", only \"" : "",
+		lpm_init_match && *lpm_init_match ? lpm_init_match : "",
+		lpm_init_match && *lpm_init_match ? "\"" : "", ret);
+	return ret;
+}
+
+/*
+ * Stock runs pmucal_lpm_init at boot, long before any load; this runs it at
+ * once, from the writer's context, as the parameters choose. Once only.
+ */
+static int lpm_init_now_set(const char *val, const struct kernel_param *kp)
+{
+	struct exynos9810_pm *pm = READ_ONCE(exynos9810_pm);
+	unsigned int flags;
+	int ret;
+
+	if (!pm)
+		return -ENODEV;
+	if (pm->lpm_init_done)
+		return -EALREADY;
+	flags = lock_system_sleep();
+	ret = exynos9810_pm_lpm_init(pm, "now");
+	unlock_system_sleep(flags);
+	return ret;
+}
+
+static const struct kernel_param_ops lpm_init_now_ops = {
+	.set = lpm_init_now_set,
+};
+module_param_cb(lpm_init_now, &lpm_init_now_ops, NULL, 0200);
+MODULE_PARM_DESC(lpm_init_now, "write anything: run stock's pmucal_lpm_init now, once, as lpm_init_stock/lpm_init_all/lpm_init_match choose");
 
 static int exynos9810_pm_syscore_suspend(void *data)
 {
@@ -613,15 +1028,9 @@ static int exynos9810_pm_syscore_suspend(void *data)
 		return -EINVAL;
 
 	if (lpm_init && !pm->lpm_init_done) {
-		ret = exynos9810_pm_handle(pm, "pmucal_lpm_init",
-					   exynos9810_pm_pmucal_lpm_init,
-					   ARRAY_SIZE(exynos9810_pm_pmucal_lpm_init),
-					   lpm_init_all);
+		ret = exynos9810_pm_lpm_init(pm, "at the suspend");
 		if (ret)
 			return ret;
-		pm->lpm_init_done = true;
-		pr_info("pmucal_lpm_init done%s\n",
-			lpm_init_all ? ", all rows" : "");
 	}
 
 	/* exynos_set_idle_ip_mask(SYS_SLEEP): no idle_ip_mask node for it */
@@ -640,12 +1049,17 @@ static int exynos9810_pm_syscore_suspend(void *data)
 
 	/* pmucal_system_enter(SYS_SLEEP) */
 	writel_relaxed(CPU_INFORM_SLEEP, pm->pmu + PMU_CPU_INFORM(pm->phycpu));
+	memset(pm->dbg.taken, 0, sizeof(pm->dbg.taken));
+	if (peric1_dbg)
+		exynos9810_pm_dbg_snap(pm, DBG_PRE);
 	exynos9810_pm_save(pm);
+	exynos9810_pm_divs_save(pm, true);
 	exynos9810_pm_pins(pm, true);
 	exynos9810_pm_wdt0_save(pm);
 	pm->entered = true;
 	ret = exynos9810_pm_handle(pm, "enter_sleep", exynos9810_pm_enter_sleep,
-				   ARRAY_SIZE(exynos9810_pm_enter_sleep), false);
+				   ARRAY_SIZE(exynos9810_pm_enter_sleep),
+				   EXYNOS9810_PM_ROWS_DEFAULT, NULL, NULL);
 	if (ret) {
 		exynos9810_pm_undo(pm);
 		return ret;
@@ -723,6 +1137,14 @@ static void exynos9810_pm_syscore_resume(void *data)
 		return;
 	exynos9810_pm_undo(pm);
 	exynos9810_pm_show_wakeup(pm);
+	if (pm->dbg.taken[DBG_POST]) {
+		unsigned int r, n = 0;
+
+		for (r = 0; r < DBG_NUM_REGS; r++)
+			n += pm->dbg.val[DBG_PRE][r] != pm->dbg.val[DBG_POST][r];
+		pr_info("peric1_dbg: the replay wrote %u registers, %u of %zu read differ from before the sleep\n",
+			pm->dbg.replayed, n, DBG_NUM_REGS);
+	}
 }
 
 static const struct syscore_ops exynos9810_pm_syscore_ops = {
@@ -775,6 +1197,108 @@ static int exynos9810_pm_begin(suspend_state_t state)
 	return 0;
 }
 
+extern u64 exynos9810_cpupm_down_cnt[NR_CPUS];
+extern u64 exynos9810_cpupm_up_cnt[NR_CPUS];
+
+static long exynos9810_pm_affinity(u64 mpidr)
+{
+	struct arm_smccc_res res;
+
+	arm_smccc_smc(PSCI_0_2_FN64_AFFINITY_INFO, mpidr, 0, 0, 0, 0, 0, 0, &res);
+	return (long)res.a0;
+}
+
+static void exynos9810_pm_affinity_log(const char *when)
+{
+	char buf[160];
+	int n = 0;
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu)
+		n += scnprintf(buf + n, sizeof(buf) - n, " %llx:%ld",
+			       cpu_logical_map(cpu),
+			       exynos9810_pm_affinity(cpu_logical_map(cpu)));
+	pr_emerg("%s AFFINITY_INFO (0 on, 1 off, 2 on pending):%s\n", when, buf);
+}
+
+static int affinity_probe_set(const char *val, const struct kernel_param *kp)
+{
+	exynos9810_pm_affinity_log("probe:");
+	return 0;
+}
+
+static const struct kernel_param_ops affinity_probe_ops = {
+	.set = affinity_probe_set,
+};
+module_param_cb(affinity_probe, &affinity_probe_ops, NULL, 0200);
+MODULE_PARM_DESC(affinity_probe, "write anything: ask PSCI AFFINITY_INFO for each core now, awake (debug)");
+
+static void exynos9810_pm_entry_log(struct exynos9810_pm *pm)
+{
+	u64 now = __arch_counter_get_cntvct();
+	u32 khz = max(arch_timer_get_rate() / 1000, 1U);
+	char buf[200];
+	unsigned int i, cpu;
+	int n;
+
+	if (!entry_dbg || !pm->gicd || !pm->gicc || !pm->apm_dbg || !pm->apm2ap)
+		return;
+	pr_emerg("entry: online %*pbl, GICD_CTLR %08x, GICC CTLR %08x PMR %08x RPR %08x HPPIR %08x\n",
+		 cpumask_pr_args(cpu_online_mask), readl_relaxed(pm->gicd),
+		 readl_relaxed(pm->gicc + 0x00), readl_relaxed(pm->gicc + 0x04),
+		 readl_relaxed(pm->gicc + 0x14), readl_relaxed(pm->gicc + 0x18));
+	for (i = 0; i < 16; i++) {
+		u32 grp = readl_relaxed(pm->gicd + 0x080 + 4 * i);
+		u32 en = readl_relaxed(pm->gicd + 0x100 + 4 * i);
+		u32 pend = readl_relaxed(pm->gicd + 0x200 + 4 * i);
+		u32 act = readl_relaxed(pm->gicd + 0x300 + 4 * i);
+
+		if (en || pend || act)
+			pr_emerg("entry: GICD bank %u (irq %u-%u) en %08x pend %08x act %08x grp %08x\n",
+				 i, 32 * i, 32 * i + 31, en, pend, act, grp);
+	}
+	n = 0;
+	for (i = 0; i < 7; i++) {
+		static const u16 off[] = { 0x500, 0x600, 0x60c, 0x610, 0x614, 0x618, 0x644 };
+
+		n += scnprintf(buf + n, sizeof(buf) - n, " %03x=%08x", off[i],
+			       readl_relaxed(pm->pmu + off[i]));
+	}
+	pr_emerg("entry: PMU%s apm2ap=%08x\n", buf, readl_relaxed(pm->apm2ap));
+	n = 0;
+	for (i = 0; i < 6; i++) {
+		static const u8 line[] = { 10, 16, 17, 21, 22, 23 };
+		void __iomem *a = pm->apm_dbg + line[i] * 16 + 8;
+
+		n += scnprintf(buf + n, sizeof(buf) - n, " L%u=%08x/%08x", line[i],
+			       readl_relaxed(a), readl_relaxed(a + 4));
+	}
+	pr_emerg("entry: APM%s\n", buf);
+	if (pm->decon0 && pm->idma0 && pm->dpp0)
+		pr_emerg("entry: DECON GLOBAL_CONTROL %08x INT_EN %08x PEND %08x EXTRA_PEND %08x TRIG %08x SHADOW_REQ %08x; IDMA0 ENABLE %08x IRQ %08x IN_CON %08x BASE %08x/%08x; DPP0 ENABLE %08x IRQ %08x\n",
+			 readl_relaxed(pm->decon0 + 0x00), readl_relaxed(pm->decon0 + 0x40),
+			 readl_relaxed(pm->decon0 + 0x4c), readl_relaxed(pm->decon0 + 0x50),
+			 readl_relaxed(pm->decon0 + 0x70), readl_relaxed(pm->decon0 + 0x60),
+			 readl_relaxed(pm->idma0 + 0x00), readl_relaxed(pm->idma0 + 0x04),
+			 readl_relaxed(pm->idma0 + 0x08), readl_relaxed(pm->idma0 + 0x40),
+			 readl_relaxed(pm->idma0 + 0x840),
+			 readl_relaxed(pm->dpp0 + 0x00), readl_relaxed(pm->dpp0 + 0x04));
+	n = 0;
+	for_each_possible_cpu(cpu) {
+		if (!cpu)
+			continue;
+		n += scnprintf(buf + n, sizeof(buf) - n, " cpu%u -%lluus/+%lluus", cpu,
+			       exynos9810_cpupm_down_cnt[cpu] ?
+			       div_u64((now - exynos9810_cpupm_down_cnt[cpu]) * 1000, khz) : 0ULL,
+			       exynos9810_cpupm_up_cnt[cpu] ?
+			       div_u64((now - exynos9810_cpupm_up_cnt[cpu]) * 1000, khz) : 0ULL);
+	}
+	pr_emerg("entry: power-down request (ago) / last up (ago):%s\n", buf);
+	if (entry_affinity)
+		exynos9810_pm_affinity_log("entry:");
+	pr_emerg("entry: the SYS_SLEEP call now\n");
+}
+
 static int exynos9810_pm_enter(suspend_state_t state)
 {
 	struct exynos9810_pm *pm = exynos9810_pm;
@@ -784,6 +1308,7 @@ static int exynos9810_pm_enter(suspend_state_t state)
 		return -EINVAL;
 
 	pm_set_resume_via_firmware();
+	exynos9810_pm_entry_log(pm);
 	ret = cpu_suspend(__pa_symbol(cpu_resume), exynos9810_pm_finisher);
 	if (pm->mif_held)
 		exynos9810_pm_mif_hold(pm);
@@ -802,6 +1327,7 @@ static int exynos9810_pm_enter(suspend_state_t state)
 /* also after a failed .begin, and after any abort between: the core calls it */
 static void exynos9810_pm_end(void)
 {
+	exynos9810_pm_dbg_log(exynos9810_pm);
 	exynos9810_pm_mif_release(exynos9810_pm);
 	exynos9810_pm->active = false;
 }
@@ -877,6 +1403,16 @@ static int exynos9810_pm_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	for (i = 0, n = 0; i < ARRAY_SIZE(exynos9810_pm_divs); i++) {
+		int b = exynos9810_pm_base_index(exynos9810_pm_divs[i].base);
+
+		if (b < 0 || exynos9810_pm_divs[i].last + 4 > exynos9810_pm_bases[b].size)
+			return -EINVAL;
+		n += (exynos9810_pm_divs[i].last - exynos9810_pm_divs[i].first) / 4 + 1;
+	}
+	if (n != EXYNOS9810_PM_NUM_DIVS)
+		return -EINVAL;
+
 	pm = devm_kzalloc(dev, sizeof(*pm), GFP_KERNEL);
 	if (!pm)
 		return -ENOMEM;
@@ -912,9 +1448,24 @@ static int exynos9810_pm_probe(struct platform_device *pdev)
 	pm->gicd_ispendr = devm_ioremap(dev, EXYNOS9810_GICD_ISPENDR,
 					4 * EXYNOS9810_GICD_NUM_ISPENDR);
 	pm->mif_word = devm_ioremap(dev, EXYNOS9810_APM_MIF_ALWAYS_ON, 4);
+	/* entry_dbg's, mapped only; GICC up to HPPIR (0x18), not IAR's neighbours past it */
+	pm->gicd = devm_ioremap(dev, EXYNOS9810_GICD, 0x340);
+	pm->gicc = devm_ioremap(dev, EXYNOS9810_GICC, 0x1c);
+	pm->apm_dbg = devm_ioremap(dev, EXYNOS9810_APM_DBG, 0x180);
+	pm->apm2ap = devm_ioremap(dev, EXYNOS9810_APM_MBOX_APM2AP, 4);
+	pm->decon0 = devm_ioremap(dev, EXYNOS9810_DECON0, 0x80);
+	pm->idma0 = devm_ioremap(dev, EXYNOS9810_IDMA0, 0x844);
+	pm->dpp0 = devm_ioremap(dev, EXYNOS9810_DPP0, 0x8);
 	pm->wdt0 = devm_ioremap(dev, EXYNOS9810_WDT0, 0xc);
 	if (!pm->eint_pend || !pm->gicd_ispendr || !pm->mif_word || !pm->wdt0)
 		goto put;
+	/* mapped only: nothing is read unless peric1_dbg is set */
+	for (i = 0; i < DBG_NUM_BLKS; i++) {
+		pm->dbg.va[i] = devm_ioremap(dev, exynos9810_pm_dbg_blks[i].base,
+					     exynos9810_pm_dbg_blks[i].size);
+		if (!pm->dbg.va[i])
+			goto put;
+	}
 	for (i = 0; i < EXYNOS9810_PM_PIN_CTRLS; i++) {
 		pm->pins[i] = devm_ioremap(dev, exynos9810_pm_pin_ctrl[i].base,
 					   exynos9810_pm_pin_ctrl[i].banks *

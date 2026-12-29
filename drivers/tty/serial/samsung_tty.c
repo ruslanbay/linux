@@ -947,6 +947,14 @@ static irqreturn_t s3c64xx_serial_handle_irq(int irq, void *id)
 		ret = s3c24xx_serial_tx_irq(ourport);
 		wr_regl(port, S3C64XX_UINTP, S3C64XX_UINTM_TXD_MSK);
 	}
+	/*
+	 * The error and modem interrupts are never unmasked here, but one
+	 * can still be latched (see s3c64xx_serial_startup()): acknowledge
+	 * it, or it holds the line up for good.
+	 */
+	pend &= S3C64XX_UINTM_ERR_MSK | S3C64XX_UINTM_MODEM_MSK;
+	if (pend)
+		wr_regl(port, S3C64XX_UINTP, pend);
 	return ret;
 }
 
@@ -1213,6 +1221,16 @@ static int s3c64xx_serial_startup(struct uart_port *port)
 	int ret;
 
 	wr_regl(port, S3C64XX_UINTM, 0xf);
+	/*
+	 * Clear what is pending before the line is requested. A system sleep
+	 * that powers the UART down brings it back with its mask all clear,
+	 * and a source raised before the mask is set again stays latched in
+	 * UINTP: on the Exynos 9810 the modem (CTS) interrupt does, and its
+	 * level holds the interrupt line up, so that request_irq() would
+	 * leave the CPU taking it for good.
+	 */
+	wr_regl(port, S3C64XX_UINTP, 0xf);
+	wr_regl(port, S3C64XX_UINTSP, 0xf);
 	if (ourport->dma) {
 		ret = s3c24xx_serial_request_dma(ourport);
 		if (ret < 0) {
@@ -2080,6 +2098,14 @@ static int s3c24xx_serial_resume(struct device *dev)
 		if (!IS_ERR(ourport->baudclk))
 			clk_prepare_enable(ourport->baudclk);
 		s3c24xx_serial_resetport(port, s3c24xx_port_to_cfg(port));
+		/*
+		 * The error and modem interrupts this driver never unmasks,
+		 * latched while the mask was clear after the sleep: an open
+		 * port is cleared again by its startup, a console's is not.
+		 */
+		if (ourport->info->type == TYPE_S3C6400)
+			wr_regl(port, S3C64XX_UINTP, S3C64XX_UINTM_ERR_MSK |
+				S3C64XX_UINTM_MODEM_MSK);
 		if (!IS_ERR(ourport->baudclk))
 			clk_disable_unprepare(ourport->baudclk);
 		clk_disable_unprepare(ourport->clk);

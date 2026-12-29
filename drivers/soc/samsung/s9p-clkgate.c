@@ -3,7 +3,7 @@
  * From SheroAbi's galaxy-s9plus-mainline-linux (src/soc/s9p-clkgate.c,
  * commit 7bf3313, GPL-2.0), changed for the Galaxy S9 in VibeOS: the late
  * gates after the PLLs (2026-12-24) and the boot's writes replayed after a
- * system sleep (2026-12-26). The
+ * system sleep (2026-12-26), the replay's count returned (2026-12-26). The
  * Galaxy S9 (starlte) uses it for
  * the MAX77705's bus, USI_CMGP03 (hsi2c@14360000), until there is a 9810 CMU
  * driver; the device tree lists the registers.
@@ -45,7 +45,8 @@
  * from the sleep driver's syscore resume: the gates, the set and OR lists
  * (but the WDT1 page's entries, which its driver's own resume restores, and
  * the clear list, the PMU's, which keeps them), the PLLs, and the late gates
- * if their PLL and power are there again. It maps nothing and logs nothing.
+ * if their PLL and power are there again. It maps nothing and logs nothing,
+ * and returns how many registers it wrote.
  */
 #include <linux/delay.h>
 #include <linux/export.h>
@@ -116,7 +117,7 @@ static void s9p_pll_on(void __iomem *reg)
  * the sleep driver's syscore resume (interrupts off, one core), once its exit
  * sequence has run.
  */
-void s9p_clkgate_replay(void)
+unsigned int s9p_clkgate_replay(void)
 {
 	unsigned int i;
 
@@ -145,10 +146,11 @@ void s9p_clkgate_replay(void)
 	    (PLL_CON0_ENABLE | PLL_CON0_STABLE) ||
 	    (s9p_late_power &&
 	     (readl(s9p_late_power) & s9p_late_power_bits) != s9p_late_power_bits))
-		return;
+		return s9p_replay_n;
 	for (i = 0; i < s9p_late_n; i++)
 		writel(readl(s9p_late_reg[i]) | CLK_GATE_MANUAL | CLK_GATE_CG_VAL,
 		       s9p_late_reg[i]);
+	return s9p_replay_n + s9p_late_n;
 }
 EXPORT_SYMBOL_GPL(s9p_clkgate_replay);
 

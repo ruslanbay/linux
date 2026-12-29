@@ -821,10 +821,17 @@ static int exynos5_i2c_xfer_msg(struct exynos5_i2c *i2c,
 		ret = exynos5_i2c_wait_bus_idle(i2c);
 
 	if (ret < 0) {
-		exynos5_i2c_reset(i2c);
 		if (ret == -ETIMEDOUT)
-			dev_warn(i2c->dev, "%s timeout\n",
-				 (msgs->flags & I2C_M_RD) ? "rx" : "tx");
+			dev_warn(i2c->dev, "%s timeout: CTL %#x INT_EN %#x INT_STAT %#x FIFO_STAT %#x CONF %#x TIMEOUT %#x TRANS_STAT %#x\n",
+				 (msgs->flags & I2C_M_RD) ? "rx" : "tx",
+				 readl(i2c->regs + HSI2C_CTL),
+				 readl(i2c->regs + HSI2C_INT_ENABLE),
+				 readl(i2c->regs + HSI2C_INT_STATUS),
+				 readl(i2c->regs + HSI2C_FIFO_STATUS),
+				 readl(i2c->regs + HSI2C_CONF),
+				 readl(i2c->regs + HSI2C_TIMEOUT),
+				 readl(i2c->regs + HSI2C_TRANS_STATUS));
+		exynos5_i2c_reset(i2c);
 	}
 
 	/* Return the state as in interrupt routine */

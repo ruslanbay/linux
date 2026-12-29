@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * From SheroAbi's galaxy-s9plus-mainline-linux (src/pci/pcie-exynos9810.c,
- * commit 7bf3313, GPL-2.0), unchanged: the Galaxy S9 (starlte) has the same
+ * commit 7bf3313, GPL-2.0), changed for the Galaxy S9 in VibeOS only by the
+ * system sleep ops (2026-12-26): the Galaxy S9 (starlte) has the same
  * BCM4361 on PCIe channel 0. Its firmware here is not built in: the S9's
  * initramfs carries it (the files from the phone's own VENDOR partition).
  *
@@ -573,6 +574,56 @@ static void exynos9810_pcie_remove(struct platform_device *pdev)
 	dw_pcie_host_deinit(&ep->pci.pp);
 }
 
+/*
+ * System sleep. SYS_SLEEP takes FSYS1 down: the root complex, its PHY, the
+ * DBI and the iATU come back at their reset values, with LTSSM off, so
+ * nothing behind the root port answers until the controller is brought up
+ * again. Before the sleep the link is stopped (LTSSM off, PERST# asserted)
+ * and the module powered down; after it the module is powered up as the
+ * probe does it (off 50 ms, WL_REG_ON, 200 ms for a cold chip) and the
+ * controller brought up from host_init, as at boot. dw_pcie_suspend_noirq()
+ * is not used: it does nothing while ASPM L1 is on, and its PME_Turn_Off
+ * needs a live link. If the link stays down there is no WLAN until the next
+ * boot, but the phone resumes: the core keeps away from bus 1 on a dead
+ * link, where a config access would hang this SoC.
+ */
+static int exynos9810_pcie_suspend_noirq(struct device *dev)
+{
+	struct exynos9810_pcie *ep = dev_get_drvdata(dev);
+	struct dw_pcie *pci = &ep->pci;
+
+	dw_pcie_stop_link(pci);
+	if (ep->wl_reg_on)
+		gpiod_set_value_cansleep(ep->wl_reg_on, 0);
+	pci->suspended = true;
+	return 0;
+}
+
+static int exynos9810_pcie_resume_noirq(struct device *dev)
+{
+	struct exynos9810_pcie *ep = dev_get_drvdata(dev);
+	int ret;
+
+	if (!ep->pci.suspended)
+		return 0;
+	if (ep->wl_reg_on) {
+		gpiod_set_value_cansleep(ep->wl_reg_on, 0);
+		msleep(50);
+		gpiod_set_value_cansleep(ep->wl_reg_on, 1);
+		msleep(200);
+	}
+	ret = dw_pcie_resume_noirq(&ep->pci);
+	if (ret)
+		dev_err(dev, "no link after the system sleep: %d\n", ret);
+	else
+		dev_info(dev, "link up again after the system sleep\n");
+	return 0;
+}
+
+static DEFINE_NOIRQ_DEV_PM_OPS(exynos9810_pcie_pm_ops,
+			       exynos9810_pcie_suspend_noirq,
+			       exynos9810_pcie_resume_noirq);
+
 static const struct of_device_id exynos9810_pcie_of_match[] = {
 	{ .compatible = "samsung,exynos9810-pcie", },
 	{ },
@@ -585,6 +636,7 @@ static struct platform_driver exynos9810_pcie_driver = {
 	.driver = {
 		.name = "pcie-exynos9810",
 		.of_match_table = exynos9810_pcie_of_match,
+		.pm = pm_sleep_ptr(&exynos9810_pcie_pm_ops),
 	},
 };
 module_platform_driver(exynos9810_pcie_driver);

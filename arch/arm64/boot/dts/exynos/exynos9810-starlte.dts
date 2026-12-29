@@ -362,6 +362,9 @@
 		i2c9 = &hsi2c_1;	/* the rear camera's lens */
 		i2c10 = &hsi2c_22;	/* the front camera's lens */
 		spi0 = &spi_shub;
+		/* systemd feeds watchdog0; the sleep guard, when bound, is 1 */
+		watchdog0 = &watchdog_cl1;
+		watchdog1 = &watchdog_cl0;
 	};
 
 	/*
@@ -733,6 +736,9 @@
 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
 		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+		/* in a sleep: as they were (stock) */
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
 	};
 
 	/* the vibrator's PWM (stock vib-pwm: TOUT1), as S-Boot leaves it */
@@ -907,6 +913,28 @@
 		clocks = <&wdt_clk>;
 		clock-names = "watchdog";
 		samsung,syscon-phandle = <&pmu_system_controller>;
+		timeout-sec = <60>;
+	};
+
+	/*
+	 * Cluster 0's watchdog (stock watchdog_cl0: 0x10050000, SPI 464,
+	 * "samsung,exynos8-wdt": PMU disable 0x408 and mask 0x40c bit 24, reset
+	 * status bit 24 at 0x404), the core that is still up when the others
+	 * are off for a system sleep. Left alone unless s3c2410_wdt.sleep_guard
+	 * is set: then the kernel feeds it and it counts through the sleep
+	 * (exynos9810-pm puts its registers back after SYS_SLEEP), so a hang in
+	 * the late suspend, the firmware's sleep or the early resume resets the
+	 * phone (a warm reset, which should keep ramoops) instead of stopping
+	 * it for good.
+	 */
+	watchdog_cl0: watchdog@10050000 {
+		compatible = "samsung,exynos9810-wdt";
+		reg = <0x10050000 0x100>;
+		interrupts = <GIC_SPI 464 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&wdt_clk>;
+		clock-names = "watchdog";
+		samsung,syscon-phandle = <&pmu_system_controller>;
+		samsung,cluster-index = <0>;
 		timeout-sec = <60>;
 	};
 
@@ -1242,6 +1270,8 @@
 		expander: gpio@22 {
 			compatible = "nxp,pcal6524";
 			reg = <0x22>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&expander_reset>;
 			gpio-controller;
 			#gpio-cells = <2>;
 			reset-gpios = <&gpg3 6 GPIO_ACTIVE_LOW>;
@@ -1788,16 +1818,24 @@
 		      <0x0203c000 0x1d000>;
 	};
 
+	/*
+	 * reg: stock's 0x700 (the INTEN words sit at 0x110-0x330).
+	 * samsung,sleep-sensors: the union of stock's "sensors" of the TMU
+	 * nodes on the block (0x5e and 0x20; 0x02 and 0x04), whose INTEN
+	 * stock clears at suspend.
+	 */
 	tmu_cpu: tmu@10070000 {
 		compatible = "samsung,exynos9810-tmu";
-		reg = <0x10070000 0x100>;
+		reg = <0x10070000 0x700>;
 		#thermal-sensor-cells = <1>;
+		samsung,sleep-sensors = <0x7e>;
 	};
 
 	tmu_g3d: tmu@10074000 {
 		compatible = "samsung,exynos9810-tmu";
-		reg = <0x10074000 0x100>;
+		reg = <0x10074000 0x700>;
 		#thermal-sensor-cells = <1>;
+		samsung,sleep-sensors = <0x06>;
 	};
 
 	gpu: gpu@17500000 {
@@ -2470,6 +2508,9 @@
 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
 		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+		/* in a sleep: let go, inputs (stock) */
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
 	};
 
 	hsi2c1_bus: hsi2c1-bus-pins {
@@ -2485,6 +2526,9 @@
 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
 		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+		/* in a sleep: let go, inputs (stock) */
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
 	};
 
 	hsi2c21_bus: hsi2c21-bus-pins {
@@ -2506,6 +2550,9 @@
 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
 		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+		/* in a sleep: let go, inputs (stock) */
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
 	};
 
 	hsi2c25_bus: hsi2c25-bus-pins {
@@ -2513,6 +2560,22 @@
 		samsung,pin-function = <EXYNOS_PIN_FUNC_3>;
 		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+		/* in a sleep: let go, inputs (stock) */
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_INPUT>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
+
+	/*
+	 * The PCAL6524's reset (gpg3-6, active low), held high in a sleep as
+	 * stock's expander_reset_active/_sleep do: these TOP pads take their
+	 * power-down values in SYS_SLEEP, and a low one resets the expander,
+	 * its outputs (BT_EN among them) back to inputs. Only the power-down
+	 * fields: the driver's reset-gpios sets the pin itself.
+	 */
+	expander_reset: expander-reset-pins {
+		samsung,pins = "gpg3-6";
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT1>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
 	};
 
 	cis_clk0_on: cis-clk0-on-pins {
