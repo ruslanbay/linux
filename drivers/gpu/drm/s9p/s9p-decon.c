@@ -478,6 +478,7 @@ static void s9p_decon_pipe_update(struct drm_simple_display_pipe *pipe,
 	struct drm_crtc *crtc = &pipe->crtc;
 	struct drm_gem_dma_object *obj;
 	struct drm_framebuffer *fb = pipe->plane.state->fb;
+	bool latched = false;
 
 	if (fb && priv->enabled) {
 		if (s9p_wait_shadow_idle(priv)) {
@@ -503,6 +504,8 @@ static void s9p_decon_pipe_update(struct drm_simple_display_pipe *pipe,
 			if (s9p_wait_shadow_idle(priv))
 				drm_err_ratelimited(&priv->drm,
 					"flip did not latch within 50 ms\n");
+			else
+				latched = true;
 		}
 	}
 
@@ -510,8 +513,19 @@ static void s9p_decon_pipe_update(struct drm_simple_display_pipe *pipe,
 		unsigned long flags;
 
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (crtc->state->active &&
-		    drm_crtc_vblank_get(crtc) == 0)
+		/*
+		 * starlte: a latched flip is complete now -- DECON fetches the
+		 * new buffer from the TE that latched it -- so its event goes
+		 * out at once. Armed for the next frame start instead, it came
+		 * a whole frame late (that TE's frame-start interrupt has
+		 * already passed when the poll above sees the latch), the
+		 * compositor's next commit then missed the following TE, and
+		 * the panel showed every other frame: 30 fps on the S9 (12-23).
+		 */
+		if (latched)
+			drm_crtc_send_vblank_event(crtc, crtc->state->event);
+		else if (crtc->state->active &&
+			 drm_crtc_vblank_get(crtc) == 0)
 			drm_crtc_arm_vblank_event(crtc, crtc->state->event);
 		else
 			drm_crtc_send_vblank_event(crtc, crtc->state->event);
