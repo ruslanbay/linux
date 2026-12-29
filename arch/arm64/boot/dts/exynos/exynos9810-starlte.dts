@@ -290,6 +290,21 @@
 		 * read from /dev/mem and the logo's real place on the panel
 		 * measured. 1440 x 2960 x 4 bytes.
 		 */
+		/*
+		 * CMA for DECON's scanout buffers, as in the S9+ port: each one
+		 * contiguous and below 4 GB (DECON's fetch address register is
+		 * 32 bits wide), and room for several 16.3 MiB 1440x2960 frames
+		 * (the default 160 MiB is what made the S9+'s compositor copy
+		 * every frame through the CPU). The S9's free stretch between
+		 * fbcopy and rkp (0xaf800000), as on the S9+.
+		 */
+		display_cma: linux,cma {
+			compatible = "shared-dma-pool";
+			reg = <0x0 0x98000000 0x14000000>;	/* 320 MiB */
+			reusable;
+			linux,cma-default;
+		};
+
 		fbcopy@96000000 {
 			reg = <0x0 0x96000000 0x1100000>;
 			no-map;
@@ -611,5 +626,92 @@
 			#address-cells = <0>;
 			#interrupt-cells = <1>;
 		};
+	};
+};
+
+/*
+ * The display and the GPU, as in SheroAbi's galaxy-s9plus-mainline-linux
+ * (src/mainline-dts/exynos9810-star2lte.dts, bcee601, GPL-2.0): the S9 has the
+ * S9+'s DECON0/DSIM0 pipeline (left running by S-Boot, with the panel set up)
+ * and Mali-G72 MP18.
+ */
+&soc {
+	/*
+	 * DECON0 plus the six DPU_DMA channels: the s9p-decon driver finds
+	 * the window S-Boot left scanning out 0xcc000000 and takes the scanout
+	 * over (page flips, vblank from frame start, DCS display off/on and
+	 * sleep for blanking); it evicts simpledrm itself.
+	 */
+	decon@16030000 {
+		compatible = "samsung,exynos9810-decon";
+		reg = <0x16030000 0x10000>,	/* DECON0 + blender windows */
+		      <0x16070000 0x7000>;	/* DPU_DMA common + IDMA channels
+						 * 0..5 at 0x16071000+0x1000*ch */
+		interrupts = <GIC_SPI 182 IRQ_TYPE_LEVEL_HIGH>,	/* frame start */
+			     <GIC_SPI 183 IRQ_TYPE_LEVEL_HIGH>,	/* frame done */
+			     <GIC_SPI 188 IRQ_TYPE_LEVEL_HIGH>;	/* extra */
+	};
+
+	/*
+	 * S-Boot leaves the G3D domain off; s9p-g3d-pd runs the vendor
+	 * sequence (CMU_G3D around the PMU write, EL3 restoring the domain's
+	 * TrustZone protection). A read into the unpowered block is a bus hang.
+	 */
+	pd_g3d: power-domain@14064040 {
+		compatible = "samsung,exynos9810-g3d-pd";
+		reg = <0x14064040 0x8>,		/* PMU EMBEDDED_G3D_CONFIGURATION/STATUS */
+		      <0x17400000 0x2000>,	/* CMU_G3D: PLL_G3D, muxes, dividers */
+		      <0x14060000 0x5000>;	/* PMU: vendor G3D low-power prerequisites */
+		#power-domain-cells = <0>;
+		label = "G3D";
+	};
+
+	gpu: gpu@17500000 {
+		compatible = "samsung,exynos9810-mali", "arm,mali-bifrost";
+		reg = <0x17500000 0x5000>;
+		interrupts = <GIC_SPI 282 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 281 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 283 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "job", "mmu", "gpu";
+		clocks = <&g3d_clk>;
+		clock-names = "core";
+		operating-points-v2 = <&gpu_opp_table>;
+		power-domains = <&pd_g3d>;
+
+		/*
+		 * The port's validated stock points, all at 950 mV (s9p-g3d
+		 * holds BUCK6 there: the lower stock voltages gave Panfrost
+		 * DATA_INVALID_FAULTs). A child of the GPU node: as a sibling,
+		 * fw_devlink held the GPU's probe back 14 s on the S9+.
+		 */
+		gpu_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-260000000 {
+				opp-hz = /bits/ 64 <260000000>;
+				opp-microvolt = <950000>;
+			};
+			opp-455000000 {
+				opp-hz = /bits/ 64 <455000000>;
+				opp-microvolt = <950000>;
+			};
+			opp-572000000 {
+				opp-hz = /bits/ 64 <572000000>;
+				opp-microvolt = <950000>;
+			};
+		};
+	};
+};
+
+&{/} {
+	/*
+	 * PLL_G3D as a clock, from s9p-g3d, published only once BUCK6 is at
+	 * 950 mV (S-Boot leaves 260 MHz on 644 mV), so panfrost defers until
+	 * then and runs its own devfreq on it.
+	 */
+	g3d_clk: clock-g3d {
+		compatible = "samsung,exynos9810-g3d-clock";
+		#clock-cells = <0>;
+		clock-output-names = "g3d";
 	};
 };
