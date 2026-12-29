@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Broadcom BCM4775 sensor hub (Samsung Galaxy S10e "SSP over BBD").
+ * Broadcom BCM4775 sensor hub (Samsung Galaxy S10e "SSP over BBD"; also the
+ * Galaxy S20 FE's B1 and the Galaxy S9's B0, which stock calls "BCM4773").
  *
  * The hub boots from ROM and needs a RAM patch on every power-up. The host
  * talks to it over SPI using Broadcom's "transport layer" (TL): framed,
@@ -111,7 +112,9 @@
 #define HUB_TS_OFFSET		0xa8
 
 #define SENSOR_ACCEL		0
+#define SENSOR_GYRO		1
 #define SENSOR_MAG		4
+#define SENSOR_PRESSURE		5
 #define SENSOR_PROX		7
 #define SENSOR_LIGHT		9
 #define SENSOR_TYPES		51
@@ -143,6 +146,20 @@ static const u8 shub_data_len[SENSOR_TYPES] = {
 	[17] = 17, [18] = 4, [26] = 1, [27] = 1, [29] = 3, [30] = 2,
 	[33] = 12, [34] = 3, [35] = 3, [36] = 1, [37] = 1, [38] = 1,
 	[39] = 6, [40] = 21, [42] = 1, [48] = 1, [50] = 1,
+};
+
+/*
+ * The Galaxy S9's older SSP (Samsung's 9810 kernel, ssp_data.c with its star
+ * options: light with lux, 1-byte gain; TMD4906 proximity): light carries
+ * 18 bytes and proximity 3, in the same order as above (lux, cct, r, g, b, w;
+ * detect, adc), so only the lengths differ.
+ */
+static const u8 shub_data_len_starlte[SENSOR_TYPES] = {
+	[0] = 6, [1] = 12, [2] = 13, [3] = 6, [4] = 8, [5] = 6, [6] = 20,
+	[7] = 3, [8] = 5, [9] = 18, [10] = 2, [13] = 1, [14] = 1, [15] = 24,
+	[16] = 17, [17] = 17, [18] = 4, [23] = 1, [24] = 12, [25] = 12,
+	[26] = 1, [27] = 1, [30] = 3, [31] = 2, [32] = 18, [33] = 12, [34] = 3,
+	[35] = 3, [36] = 1,
 };
 
 /* initialize_mcu() as stock sends it; values are the phone's DT/EFS data */
@@ -212,11 +229,54 @@ static const struct shub_init_cmd shub_init_r8s[] = {
 		0x09, 0x60, 0x06, 0x40, 0x3f, 0xf0, 0x03, 0xe8 } },
 };
 
+/*
+ * Galaxy S9 (starlte): BCM4775 B0 ("ssp,BCM4773" in its stock DT), with
+ * Samsung's 9810 sequence (initialize_mcu, then sync_sensor_state): accel and
+ * gyro position 4, AKM compass position 5 and its PDC matrix, glass type 0,
+ * thermistor tables entry 18 (0x3ce, 0x3da), Samsung's star light
+ * coefficients and proximity thresholds (light_colorid.c: 2300/1000, detect
+ * 16368/1000). No EFS data is read here: compass, gyro and accel
+ * calibrations are zeros, as stock sends them without the files.
+ */
+static const struct shub_init_cmd shub_init_starlte[] = {
+	{ 0xf1, 3, (const u8 []){ 0x04, 0x04, 0x05 } },		/* accel, gyro, mag position */
+	{ 0xec, 1, (const u8 []){ 0x00 } },			/* glass type */
+	{ SSP_SCANNING, 8, NULL },
+	{ 0x01, 3, NULL },					/* fuse ROM */
+	{ 0xfd, 27, (const u8 []){				/* mag PDC matrix */
+		0xd8, 0x52, 0x6e, 0x14, 0x10, 0x7b, 0xff, 0xd1, 0xd3,
+		0x36, 0x46, 0x25, 0xb4, 0x08, 0x00, 0x93, 0xff, 0x71,
+		0x84, 0x79, 0xbe, 0xfc, 0xfa, 0x0f, 0x09, 0x28, 0xb4 } },
+	{ 0x46, 13, (const u8 [13]){ 0 } },			/* mag cal param: none */
+	{ 0xb3, 4, (const u8 []){ 0xce, 0x03, 0xda, 0x03 } },	/* thermistor up, sub */
+	{ SSP_FW_REV, 4, NULL },
+	{ 0xe1, 1, NULL },					/* accel range */
+	{ 0xcd, 12, (const u8 [12]){ 0 } },			/* gyro cal: none */
+	{ 0xce, 6, (const u8 [6]){ 0 } },			/* accel cal: none */
+	{ 0xf2, 8, (const u8 []){				/* prox thresholds */
+		0x08, 0xfc, 0x03, 0xe8, 0x3f, 0xf0, 0x03, 0xe8 } },
+	{ 0x49, 28, (const u8 []){				/* light coefficients */
+		0x56, 0xff, 0xff, 0xff, 0x50, 0x00, 0x00, 0x00,
+		0xde, 0xfe, 0xff, 0xff, 0xe8, 0x03, 0x00, 0x00,
+		0xda, 0x08, 0x00, 0x00, 0x5c, 0x04, 0x00, 0x00,
+		0xdc, 0x05, 0x00, 0x00 } },
+	{ 0xdb, 0, (const u8 []){ 0 } },			/* MCU dump mode off */
+};
+
 struct shub_board {
 	const char *fw_name;		/* the RAM patch, unless DT names another */
 	u32 fw_version;			/* 0: any */
 	const struct shub_init_cmd *init;
 	unsigned int n_init;
+	const u8 *data_len;		/* SENSOR_TYPES entries */
+	/*
+	 * The accelerometer comes from the hub turned 180 degrees in the
+	 * screen's plane (x and y negated), the magnetometer in Android's
+	 * axes. Its IIO channels are left as the hub gives them, for udev's
+	 * ACCEL_MOUNT_MATRIX to turn in user space; the heading's tilt
+	 * compensation turns it here.
+	 */
+	bool acc_turned;
 };
 
 static const struct shub_board shub_beyond0 = {
@@ -224,12 +284,23 @@ static const struct shub_board shub_beyond0 = {
 	.fw_version = SHUB_FW_VERSION,
 	.init = shub_init_beyond0,
 	.n_init = ARRAY_SIZE(shub_init_beyond0),
+	.data_len = shub_data_len,
 };
 
 static const struct shub_board shub_r8s = {
 	.fw_name = "brcm/bcm4775b1-shub-r8s.patch",
 	.init = shub_init_r8s,
 	.n_init = ARRAY_SIZE(shub_init_r8s),
+	.data_len = shub_data_len,
+};
+
+/* its RAM patch is the one in the phone's own stock kernel (/dev/bbd_patch) */
+static const struct shub_board shub_starlte = {
+	.fw_name = "brcm/bcm4775-shub-starlte.patch",
+	.init = shub_init_starlte,
+	.n_init = ARRAY_SIZE(shub_init_starlte),
+	.data_len = shub_data_len_starlte,
+	.acc_turned = true,	/* the owner's turns, 2026-12-24 */
 };
 
 struct ssp_msg {
@@ -253,7 +324,7 @@ struct shub_sensor {
 	wait_queue_head_t wait;
 };
 
-enum { SHUB_ACC, SHUB_LIGHT, SHUB_PROX, SHUB_MAG, SHUB_NSENS };
+enum { SHUB_ACC, SHUB_LIGHT, SHUB_PROX, SHUB_MAG, SHUB_GYRO, SHUB_PRESS, SHUB_NSENS };
 
 struct shub {
 	struct spi_device *spi;
@@ -751,8 +822,11 @@ static s32 shub_atan2_mdeg(s64 y, s64 x)
 /*
  * Android's getRotationMatrix() and azimuth: H = E x A points east, M = A x H
  * north; the heading of the device's y axis is atan2(Hy / |H|, My / |M|), and
- * |M| = |A| |H| since A and H are perpendicular. Both vectors come from the
- * hub in the same (Android) axes, so no mount matrix enters here.
+ * |M| = |A| |H| since A and H are perpendicular. Both vectors are taken in
+ * Android's axes: the magnetometer's as the hub gives it, the accelerometer's
+ * turned back first on a board that has it turned (acc_turned). Lying flat
+ * that changes nothing; tilted, the accelerometer's turn would tilt the
+ * compensation the wrong way.
  */
 static void shub_compute_heading(struct shub *h)
 {
@@ -761,9 +835,18 @@ static void shub_compute_heading(struct shub *h)
 	s64 ez = (s16)get_unaligned_le16(m + 4);
 	s64 ax = (s16)get_unaligned_le16(g), ay = (s16)get_unaligned_le16(g + 2);
 	s64 az = (s16)get_unaligned_le16(g + 4);
-	s64 hx = ey * az - ez * ay, hy = ez * ax - ex * az, hz = ex * ay - ey * ax;
-	s64 my = az * hx - ax * hz;
-	u64 na = int_sqrt64(ax * ax + ay * ay + az * az);
+	s64 hx, hy, hz, my;
+	u64 na;
+
+	if (h->board->acc_turned) {
+		ax = -ax;
+		ay = -ay;
+	}
+	hx = ey * az - ez * ay;
+	hy = ez * ax - ex * az;
+	hz = ex * ay - ey * ax;
+	my = az * hx - ax * hz;
+	na = int_sqrt64(ax * ax + ay * ay + az * az);
 
 	if (!na || (!hx && !hy && !hz))
 		return;
@@ -825,11 +908,11 @@ static void ssp_frame(struct shub *h, const u8 *f, unsigned int len)
 			if (i >= len)
 				return;
 			t = f[i++];
-			if (t >= SENSOR_TYPES || !shub_data_len[t]) {
+			if (t >= SENSOR_TYPES || !h->board->data_len[t]) {
 				dev_dbg(&h->spi->dev, "data for sensor %u\n", t);
 				return;
 			}
-			n = shub_data_len[t];
+			n = h->board->data_len[t];
 			if (i + n + 8 > len)
 				return;
 			shub_sample(h, t, f + i, n);
@@ -1174,6 +1257,7 @@ static int shub_boot(struct shub *h)
 	struct device *dev = &h->spi->dev;
 	const struct firmware *fw;
 	struct shub_patch pt;
+	unsigned int i, wait;
 	u8 entry[4];
 	int ret;
 
@@ -1230,14 +1314,29 @@ static int shub_boot(struct shub *h)
 	ret = tl_send_rpc(h, RPC_JUMP, entry, sizeof(entry), false);
 	if (ret)
 		goto out;
-	msleep(45);
-	ret = shub_sync(h);
-	if (!ret)
-		ret = shub_get_version(h);
+	/*
+	 * 45 ms is enough for the patched firmware on the S10e, but on the S9
+	 * five tries in six on 2026-12-24 found it not taking bytes yet (the
+	 * flow control short, -EIO). Ask again a little later before the whole
+	 * download is done over: four tries in about a second, against 14 s for
+	 * a download over the S9's bit-banged bus.
+	 */
+	for (i = 0, wait = 45; ; i++, wait *= 2) {
+		msleep(wait);
+		ret = shub_sync(h);
+		if (!ret)
+			ret = shub_get_version(h);
+		if (!ret || i == 3)
+			break;
+		dev_dbg(dev, "patched firmware not answering after %u ms: %d\n",
+			wait, ret);
+	}
 	if (ret) {
 		dev_err(dev, "patched firmware does not answer: %d\n", ret);
 		goto out;
 	}
+	if (i)
+		dev_info(dev, "patched firmware answered on try %u\n", i + 1);
 	if (h->board->fw_version && h->version[1] != h->board->fw_version)
 		dev_warn(dev, "firmware version %u, expected %u\n",
 			 h->version[1], h->board->fw_version);
@@ -1407,7 +1506,7 @@ reboot:
 	h->resume_reset = false;
 	__pm_relax(h->ws);
 	complete_all(&h->booted);
-	if (!h->compass_added && (h->present & BIT_ULL(SENSOR_MAG))) {
+	if (!h->compass_added) {
 		h->compass_added = true;
 		queue_work(system_freezable_wq, &h->compass_work);
 	}
@@ -1578,8 +1677,10 @@ static int shub_get_sample(struct shub_sensor *s, u8 *out, unsigned int n)
 		return ret;
 	shub_queue_idle(h);
 	wake_up(&h->kick);
+	/* the first sample takes up to a report period (the barometer's is 1 s) */
 	if (!wait_event_timeout(s->wait, s->have_sample,
-				msecs_to_jiffies(SHUB_FIRST_SAMPLE_MS)))
+				msecs_to_jiffies(max(SHUB_FIRST_SAMPLE_MS,
+						     2 * s->delay_ms))))
 		return -EAGAIN;
 	mutex_lock(&h->io_lock);
 	memcpy(out, s->data, n);
@@ -1646,6 +1747,49 @@ static const struct iio_chan_spec shub_prox_channels[] = {
 	},
 };
 
+/*
+ * gyroscope data: s32 x, y, z in the accelerometer's axes (the same chip,
+ * Android's, right-handed as IIO's). The hub gives the LSM6DSL's count at
+ * stock's +-1000 dps times 1000 (still, the values step by exactly 1000), and
+ * the LSM6DSL's sensitivity there is 35 mdps a count: 35 udps here. The
+ * owner's two full turns by hand on 4i10 measured 33.2 udps (within 5%).
+ */
+#define SHUB_GYRO_CHAN(axis, idx) {					\
+	.type = IIO_ANGL_VEL,						\
+	.modified = 1,							\
+	.channel2 = IIO_MOD_##axis,					\
+	.address = idx,							\
+	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),			\
+	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE) |		\
+				    BIT(IIO_CHAN_INFO_SAMP_FREQ),	\
+}
+
+static const struct iio_chan_spec shub_gyro_channels[] = {
+	SHUB_GYRO_CHAN(X, 0),
+	SHUB_GYRO_CHAN(Y, 1),
+	SHUB_GYRO_CHAN(Z, 2),
+};
+
+/*
+ * barometer data: s32 pressure, s16 temperature, the LPS22H's own units as
+ * Samsung's driver has them (pressure_lps22h.c: a 24-bit count, 4096 a hPa;
+ * the temperature in hundredths of a degree). Stock subtracts a factory
+ * offset from EFS (FactoryApp/baro_delta), which is not read here.
+ */
+static const struct iio_chan_spec shub_pressure_channels[] = {
+	{
+		.type = IIO_PRESSURE,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
+				      BIT(IIO_CHAN_INFO_SCALE),
+		.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),
+	},
+	{
+		.type = IIO_TEMP,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
+				      BIT(IIO_CHAN_INFO_SCALE),
+	},
+};
+
 static int shub_read_raw(struct iio_dev *indio, struct iio_chan_spec const *chan,
 			 int *val, int *val2, long mask)
 {
@@ -1682,6 +1826,21 @@ static int shub_read_raw(struct iio_dev *indio, struct iio_chan_spec const *chan
 		*val2 = 2394202;
 		return IIO_VAL_INT_PLUS_NANO;
 	}
+	if (mask == IIO_CHAN_INFO_SCALE && chan->type == IIO_ANGL_VEL) {
+		/* 35 udps a count in rad/s: 6.108652e-7 */
+		*val = 1;
+		*val2 = 1637022;
+		return IIO_VAL_FRACTIONAL;
+	}
+	if (mask == IIO_CHAN_INFO_SCALE && chan->type == IIO_PRESSURE) {
+		*val = 1;		/* kPa: 4096 counts a hPa */
+		*val2 = 40960;
+		return IIO_VAL_FRACTIONAL;
+	}
+	if (mask == IIO_CHAN_INFO_SCALE && chan->type == IIO_TEMP) {
+		*val = 10;		/* millidegrees: hundredths of a degree */
+		return IIO_VAL_INT;
+	}
 	ret = shub_get_sample(s, d, sizeof(d));
 	if (ret)
 		return ret;
@@ -1689,6 +1848,15 @@ static int shub_read_raw(struct iio_dev *indio, struct iio_chan_spec const *chan
 	switch (chan->type) {
 	case IIO_ACCEL:
 		*val = (s16)get_unaligned_le16(d + 2 * chan->address);
+		return IIO_VAL_INT;
+	case IIO_ANGL_VEL:
+		*val = (s32)get_unaligned_le32(d + 4 * chan->address);
+		return IIO_VAL_INT;
+	case IIO_PRESSURE:
+		*val = (s32)get_unaligned_le32(d);
+		return IIO_VAL_INT;
+	case IIO_TEMP:
+		*val = (s16)get_unaligned_le16(d + 4);
 		return IIO_VAL_INT;
 	case IIO_LIGHT:
 		*val = get_unaligned_le32(d);
@@ -1857,17 +2025,34 @@ static int shub_add_sensor(struct shub *h, int idx, const char *name, u8 type,
 
 /*
  * The compass appears only once the hub runs: iio-sensor-proxy gives up on a
- * buffer that has no data within 0.5 s, and the hub takes ~2 s to boot.
+ * buffer that has no data within 0.5 s, and the hub takes ~2 s to boot. The
+ * gyroscope and the barometer come with it, as the hub found them (SCANNING).
  */
 static void shub_compass_work(struct work_struct *w)
 {
 	struct shub *h = container_of(w, struct shub, compass_work);
 	int ret;
 
-	ret = shub_add_sensor(h, SHUB_MAG, "bcm4775-compass", SENSOR_MAG, 100,
-			      shub_compass_channels, ARRAY_SIZE(shub_compass_channels));
-	if (ret)
-		dev_warn(&h->spi->dev, "no compass: %d\n", ret);
+	if (h->present & BIT_ULL(SENSOR_MAG)) {
+		ret = shub_add_sensor(h, SHUB_MAG, "bcm4775-compass", SENSOR_MAG, 100,
+				      shub_compass_channels,
+				      ARRAY_SIZE(shub_compass_channels));
+		if (ret)
+			dev_warn(&h->spi->dev, "no compass: %d\n", ret);
+	}
+	if (h->present & BIT_ULL(SENSOR_GYRO)) {
+		ret = shub_add_sensor(h, SHUB_GYRO, "bcm4775-gyro", SENSOR_GYRO, 100,
+				      shub_gyro_channels, ARRAY_SIZE(shub_gyro_channels));
+		if (ret)
+			dev_warn(&h->spi->dev, "no gyroscope: %d\n", ret);
+	}
+	if (h->present & BIT_ULL(SENSOR_PRESSURE)) {
+		ret = shub_add_sensor(h, SHUB_PRESS, "bcm4775-pressure", SENSOR_PRESSURE,
+				      1000, shub_pressure_channels,
+				      ARRAY_SIZE(shub_pressure_channels));
+		if (ret)
+			dev_warn(&h->spi->dev, "no barometer: %d\n", ret);
+	}
 }
 
 /* ---------------------------------------------------------------- GNSS */
@@ -2357,6 +2542,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(shub_pm, shub_suspend, shub_resume);
 
 static const struct of_device_id shub_of_match[] = {
 	{ .compatible = "samsung,r8s-sensorhub", .data = &shub_r8s },
+	{ .compatible = "samsung,starlte-sensorhub", .data = &shub_starlte },
 	{ .compatible = "brcm,bcm4775-shub", .data = &shub_beyond0 },
 	{ }
 };
@@ -2365,6 +2551,7 @@ MODULE_DEVICE_TABLE(of, shub_of_match);
 static const struct spi_device_id shub_spi_id[] = {
 	{ "bcm4775-shub", (kernel_ulong_t)&shub_beyond0 },
 	{ "r8s-sensorhub", (kernel_ulong_t)&shub_r8s },
+	{ "starlte-sensorhub", (kernel_ulong_t)&shub_starlte },
 	{ }
 };
 MODULE_DEVICE_TABLE(spi, shub_spi_id);
@@ -2385,3 +2572,4 @@ MODULE_DESCRIPTION("Broadcom BCM4775 sensor hub (Samsung SSP)");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE(SHUB_FW_NAME);
 MODULE_FIRMWARE("brcm/bcm4775b1-shub-r8s.patch");
+MODULE_FIRMWARE("brcm/bcm4775-shub-starlte.patch");

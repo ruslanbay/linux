@@ -6,9 +6,9 @@ config IIO_BCM4775_SHUB
 	select IIO_BUFFER
 	select IIO_TRIGGERED_BUFFER
 	help
-	  The BCM4775 GNSS/sensor hub in Samsung Galaxy S10 and S20 FE phones.
-	  It needs a RAM patch on every power-up (brcm/bcm4775-shub.patch, or
-	  the device tree's firmware-name). The
+	  The BCM4775 GNSS/sensor hub in Samsung Galaxy S9, S10 and S20 FE
+	  phones. It needs a RAM patch on every power-up (brcm/bcm4775-shub.patch,
+	  the board's own, or the device tree's firmware-name). The
 	  accelerometer, light, proximity and compass it runs are exposed
 	  as IIO devices, and its GNSS engine as /dev/bcm4775-gnss for
 	  Broadcom's gpsd (behind a relay in place of Samsung's lhd).

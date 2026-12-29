@@ -10,6 +10,7 @@
 #include "exynos9810.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/soc/samsung,exynos-usi.h>
 #include <dt-bindings/sound/madera.h>
 #include <dt-bindings/thermal/thermal.h>
 #include <dt-bindings/usb/pd.h>
@@ -144,6 +145,20 @@
 				   <0x109200c8 0x2>,	/* USI10 USI_OPTION: CLKREQ_ON */
 				   <0x109300c8 0x2>;	/* USI10_I2C USI_OPTION: CLKREQ_ON */
 		s9p,pll-enable = <0x1a240220>;		/* PLL_CON0_PLL_SHARED2 */
+		/*
+		 * CHUB USI00, the sensor hub's SPI: its bus runs from PLL_SHARED2,
+		 * so after it, and only with it locked and CHUB's power on
+		 * (CHUB_STATUS, stock's flexpmu chub_on waits for 0xf); else the
+		 * hub goes back to its bit-banged bus. ztos's zrn_bbd_board.c
+		 * opens the same three: in their automatic mode they stay shut.
+		 */
+		s9p,late-gate-registers = <0x13a02010>,	/* GATE_CLK_CHUB_USI00 */
+					  <0x13a02090>,	/* RSTNSYNC_CLK_CHUB_USI00 */
+					  <0x13a020a8>;	/* USI_CHUB00 IPCLK port */
+		s9p,late-gate-pll = <0x1a240220>;	/* PLL_CON0_PLL_SHARED2 */
+		s9p,late-gate-power = <0x14064084 0xf>;	/* CHUB_STATUS */
+		s9p,late-gate-users = <&usi_chub00>;
+		s9p,late-gate-fallbacks = <&spi_shub_bb>;
 	};
 
 	/*
@@ -255,6 +270,82 @@
 		regulator-max-microvolt = <3000000>;
 		regulator-always-on;
 		regulator-boot-on;
+	};
+
+	/*
+	 * The sensor hub's supply (S2MPS18 LDO37 1.8 V "vdd_mcu_1p8", always on
+	 * in the stock DT): S-Boot leaves it on, and the PMIC is behind the APM
+	 * mailbox, so this is only a handle for the driver.
+	 */
+	vdd_mcu_1p8: regulator-shub-1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_mcu_1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/* spi-s3c64xx takes its port, and so its FIFO masks, from the alias */
+	aliases {
+		spi0 = &spi_shub;
+	};
+
+	/*
+	 * CHUB USI00's clock, the sensor hub's SPI (stock spi@13AC0000 clocks
+	 * <0x1a 0x56 0x1a 0x59>): there is no 9810 CMU driver, so a fixed clock
+	 * stands in at the rate S-Boot leaves, read on 4i6b (2026-12-24):
+	 * PLL_SHARED2 800 MHz, its DIV2 400, MUX_CLKCMU_CHUB_BUS on it,
+	 * DIV_CLKCMU_CHUB_BUS /2, CHUB's BUS_USER on CMU top, MUX_CLK_CHUB_USI00
+	 * on the bus, DIV_CLK_CHUB_USI00 /1: 200 MHz. The clock-gates node
+	 * opens its gates after PLL_SHARED2 (late-gate-registers). The SPI's own
+	 * prescaler divides it, SCK = 200 MHz / 2 / (PSR + 1): stock's 25 MHz is
+	 * PSR 3, as ztos's zrn_bbd_board.c sets it; the driver's transfers ask
+	 * spi_hz (1 MHz unless set, PSR 99).
+	 */
+	shub_spi_clk: clock-shub-spi {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <200000000>;
+		clock-output-names = "shub_spi";
+	};
+
+	/*
+	 * The sensor hub's bus bit-banged on the USI's pins, as before 4i7: the
+	 * fallback, enabled by the clock-gates node only when it skips CHUB's
+	 * late gates (PLL_SHARED2 not locked or CHUB's power off), which also
+	 * disables usi_chub00. The patch then takes ~14 s of a busy core at
+	 * boot again, the rest works as it did.
+	 */
+	spi_shub_bb: spi-shub-bb {
+		compatible = "spi-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&shub_bb_out>, <&shub_bb_miso>;
+		sck-gpios = <&gph0 0 GPIO_ACTIVE_HIGH>;
+		mosi-gpios = <&gph0 1 GPIO_ACTIVE_HIGH>;
+		miso-gpios = <&gph0 2 GPIO_ACTIVE_HIGH>;
+		cs-gpios = <&gph0 3 GPIO_ACTIVE_LOW>;
+		num-chipselects = <1>;
+		status = "disabled";
+
+		sensorhub@0 {
+			compatible = "samsung,starlte-sensorhub";
+			reg = <0>;
+			spi-max-frequency = <1000000>;
+			spi-cpol;
+			spi-cpha;
+			pinctrl-names = "default";
+			pinctrl-0 = <&shub_mcu_req>, <&shub_mcu_resp>, <&shub_host_req>,
+				    <&shub_ap_sleep>, <&shub_pwr_en>;
+			vdd-supply = <&vdd_mcu_1p8>;
+			pwr-en-gpios = <&gpg0 2 GPIO_ACTIVE_HIGH>;
+			mcu-req-gpios = <&gph0 5 GPIO_ACTIVE_HIGH>;
+			mcu-resp-gpios = <&gph0 4 GPIO_ACTIVE_HIGH>;
+			host-req-gpios = <&gpa1 7 GPIO_ACTIVE_HIGH>;
+			ap-sleep-gpios = <&gpa0 5 GPIO_ACTIVE_HIGH>;
+		};
 	};
 
 	/*
@@ -1793,5 +1884,177 @@
 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
 		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+};
+
+/*
+ * The sensor hub, a BCM4775 B0 (stock "ssp,BCM4773" on spi@13AC0000, CHUB
+ * USI00 in SPI mode), on the USI's own SPI controller. The bus was
+ * bit-banged on these pins before (spi-gpio, ~14 s of a busy core for the
+ * patch at each boot, ~9 % of one while GNSS runs), and still is when CHUB's
+ * clock is not there (spi_shub_bb above).
+ *
+ * USI00 is a USIv2 like the Exynos 850's: SW_CONF 2 selects SPI (stock
+ * usi_v2.c, and ztos's zrn_bbd_board.c, which drives the same controller by
+ * hand), out of reset, clock requested, set again by exynos-usi at resume.
+ * The controller has its own prescaler (CLK_CFG ENCLK | PSR, as ztos
+ * programs it), which only the s5pv210 flavour of spi-s3c64xx still uses;
+ * its 64-byte FIFO with the 9-bit level fields at 6 and 15 that ztos reads.
+ * Polled, no DMA: long transfers wait on the RX FIFO interrupt. The chip
+ * select is a GPIO, as on stock (controller-data cs-gpio gph0-3); the
+ * controller's own select is driven active around each transfer.
+ */
+&soc {
+	sysreg_chub: syscon@13a10000 {
+		compatible = "samsung,exynos9810-chub-sysreg", "syscon";
+		reg = <0x13a10000 0x4000>;
+	};
+
+	usi_chub00: usi@13ac00c0 {
+		compatible = "samsung,exynos850-usi";
+		reg = <0x13ac00c0 0x20>;
+		samsung,sysreg = <&sysreg_chub 0x3000>;
+		samsung,mode = <USI_MODE_SPI>;
+		samsung,clkreq-on;
+		clocks = <&shub_spi_clk>, <&shub_spi_clk>;
+		clock-names = "pclk", "ipclk";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		spi_shub: spi@13ac0000 {
+			compatible = "samsung,s5pv210-spi";
+			reg = <0x13ac0000 0xc0>;
+			interrupts = <GIC_SPI 104 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&shub_spi_clk>, <&shub_spi_clk>;
+			clock-names = "spi", "spi_busclk0";
+			samsung,spi-src-clk = <0>;
+			fifo-depth = <64>;
+			num-cs = <1>;
+			cs-gpios = <&gph0 3 GPIO_ACTIVE_LOW>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&shub_spi_bus>, <&shub_spi_miso>, <&shub_spi_cs>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			sensorhub@0 {
+				compatible = "samsung,starlte-sensorhub";
+				reg = <0>;
+				spi-max-frequency = <25000000>;	/* stock's */
+				spi-cpol;
+				spi-cpha;
+				pinctrl-names = "default";
+				pinctrl-0 = <&shub_mcu_req>, <&shub_mcu_resp>, <&shub_host_req>,
+					    <&shub_ap_sleep>, <&shub_pwr_en>;
+				vdd-supply = <&vdd_mcu_1p8>;
+				pwr-en-gpios = <&gpg0 2 GPIO_ACTIVE_HIGH>;
+				mcu-req-gpios = <&gph0 5 GPIO_ACTIVE_HIGH>;
+				mcu-resp-gpios = <&gph0 4 GPIO_ACTIVE_HIGH>;
+				host-req-gpios = <&gpa1 7 GPIO_ACTIVE_HIGH>;
+				ap-sleep-gpios = <&gpa0 5 GPIO_ACTIVE_HIGH>;
+			};
+		};
+	};
+};
+
+/*
+ * The sensor hub's pin groups, with the stock DT's pulls and drive strengths:
+ * its bus on CHUB USI00 (gph0-0 SCK, gph0-1 MOSI and gph0-2 MISO on the USI,
+ * stock function 2; the chip select gph0-3 a GPIO output), or bit-banged on
+ * the same pins (the fallback's two groups). MCU_REQ gph0-5 and MCU_RESP
+ * gph0-4 (stock ssp-mcu-req/-resp), HOST_REQ gpa1-7 and SHUB_INT gpa4-0 as
+ * interrupts, AP_SLEEP gpa0-5 (stock ssp-batch-wake-irq), the power enable
+ * gpg0-2 (stock ssp-gps-pwr-en, the "gps" node's hub_en). Samsung pinctrl
+ * builds its functions from the DT at probe, so an overlay cannot add them
+ * later.
+ */
+&pinctrl_chub {
+	shub_spi_bus: shub-spi-bus-pins {
+		samsung,pins = "gph0-0", "gph0-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+	};
+
+	shub_spi_miso: shub-spi-miso-pins {
+		samsung,pins = "gph0-2";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+	};
+
+	shub_spi_cs: shub-spi-cs-pins {
+		samsung,pins = "gph0-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+	};
+
+	/* the bit-banged fallback's (spi_shub_bb): SCK, MOSI and CS out, MISO in */
+	shub_bb_out: shub-bb-out-pins {
+		samsung,pins = "gph0-0", "gph0-1", "gph0-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+	};
+
+	shub_bb_miso: shub-bb-miso-pins {
+		samsung,pins = "gph0-2";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+	};
+
+	shub_mcu_resp: shub-mcu-resp-pins {
+		samsung,pins = "gph0-4";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT0>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
+
+	shub_mcu_req: shub-mcu-req-pins {
+		samsung,pins = "gph0-5";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT1>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
+};
+
+&pinctrl_alive {
+	shub_ap_sleep: shub-ap-sleep-pins {
+		samsung,pins = "gpa0-5";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT1>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
+
+	shub_host_req: shub-host-req-pins {
+		samsung,pins = "gpa1-7";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+	};
+
+	shub_int: shub-int-pins {
+		samsung,pins = "gpa4-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+	};
+};
+
+&pinctrl_peric0 {
+	shub_pwr_en: shub-pwr-en-pins {
+		samsung,pins = "gpg0-2";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV4>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
 	};
 };
