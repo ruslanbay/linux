@@ -446,6 +446,18 @@
 		clock-frequency = <26000000>;
 	};
 
+	/*
+	 * The RTC's clocks: its 32768 Hz crystal, and its bus clock, which
+	 * CMU_APM leaves running (stock's exynos8 RTC type never touches them:
+	 * clock_ctrl_disable). Stand-ins until there is a 9810 CMU driver.
+	 */
+	rtc_clk: clock-rtc {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <32768>;
+		clock-output-names = "rtc";
+	};
+
 	hsi2c_clk_stub: clock-hsi2c-stub {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -848,6 +860,20 @@
  * the bus clock running at 200 MHz, so a fixed clock stands in for it.
  */
 &soc {
+	/*
+	 * The AP RTC in the ALIVE block (stock rtc@141E0000, samsung,exynos8-rtc:
+	 * the S3C6410 type), alarm SPI 31 and tick SPI 32. Kept in UTC. Its
+	 * probe disables an alarm the vendor OS or S-Boot left set.
+	 */
+	rtc: rtc@141e0000 {
+		compatible = "samsung,exynos9810-rtc", "samsung,s3c6410-rtc";
+		reg = <0x141e0000 0x100>;
+		interrupts = <GIC_SPI 31 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 32 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&rtc_clk>, <&rtc_clk>;
+		clock-names = "rtc", "rtc_src";
+	};
+
 	/*
 	 * Cluster 1's watchdog (stock watchdog_cl1: 0x10060000, SPI 465), as in
 	 * the S9+ port: the exynos7 flavour (PMU mask bit 23 at 0x40c, reset

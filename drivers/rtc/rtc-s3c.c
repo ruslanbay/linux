@@ -48,6 +48,8 @@ struct s3c_rtc {
 
 struct s3c_rtc_data {
 	bool needs_src_clk;
+	/* the bootloader or another OS may leave an alarm set */
+	bool clear_alarm;
 
 	void (*irq_handler) (struct s3c_rtc *info, int mask);
 	void (*enable) (struct s3c_rtc *info);
@@ -443,6 +445,18 @@ static int s3c_rtc_probe(struct platform_device *pdev)
 	dev_dbg(&pdev->dev, "s3c2410_rtc: RTCCON=%02x\n",
 		readw(info->base + S3C2410_RTCCON));
 
+	/*
+	 * An alarm left enabled would be armed again by the RTC core at
+	 * registration and could wake the system later; a pending one would
+	 * fire as soon as the interrupt is requested.
+	 */
+	if (info->data->clear_alarm) {
+		if (readb(info->base + S3C2410_RTCALM) & S3C2410_RTCALM_ALMEN)
+			dev_info(&pdev->dev, "clearing an alarm left set\n");
+		writeb(0, info->base + S3C2410_RTCALM);
+		writeb(S3C2410_INTP_ALM, info->base + S3C2410_INTP);
+	}
+
 	device_init_wakeup(&pdev->dev, true);
 
 	info->rtc = devm_rtc_allocate_device(&pdev->dev);
@@ -538,10 +552,21 @@ static const struct s3c_rtc_data s3c6410_rtc_data = {
 	.disable		= s3c6410_rtc_disable,
 };
 
+static const struct s3c_rtc_data exynos9810_rtc_data = {
+	.needs_src_clk		= true,
+	.clear_alarm		= true,
+	.irq_handler		= s3c6410_rtc_irq,
+	.enable			= s3c6410_rtc_enable,
+	.disable		= s3c6410_rtc_disable,
+};
+
 static const __maybe_unused struct of_device_id s3c_rtc_dt_match[] = {
 	{
 		.compatible = "samsung,s3c6410-rtc",
 		.data = &s3c6410_rtc_data,
+	}, {
+		.compatible = "samsung,exynos9810-rtc",
+		.data = &exynos9810_rtc_data,
 	}, {
 		.compatible = "samsung,exynos3250-rtc",
 		.data = &s3c6410_rtc_data,
