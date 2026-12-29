@@ -167,7 +167,10 @@
 				    <0x14212000 0x4>,	/* CMGP USI00 SW_CONF: I2C (S2MPB03) */
 				    <0x108600c4 0x0>,	/* I2C_CAM0 USI_CON: reset off */
 				    <0x108f00c4 0x0>,	/* USI08_I2C USI_CON: reset off */
-				    <0x143000c4 0x0>;	/* USI_CMGP00 USI_CON: reset off */
+				    <0x143000c4 0x0>,	/* USI_CMGP00 USI_CON: reset off */
+				    <0x10811034 0x4>,	/* PERIC1 USI09 SW_CONF: I2C (front lens) */
+				    <0x108700c4 0x0>,	/* I2C_CAM1 USI_CON: reset off (rear lens) */
+				    <0x109000c4 0x0>;	/* USI09 USI_CON: reset off */
 		s9p,or-registers = <0x143600c8 0x2>,	/* USI_CMGP03 USI_OPTION: CLKREQ_ON */
 				   <0x104b00c8 0x2>,	/* USI03 USI_OPTION: CLKREQ_ON */
 				   <0x109200c8 0x2>,	/* USI10 USI_OPTION: CLKREQ_ON */
@@ -176,7 +179,9 @@
 				   <0x108e00c8 0x2>,	/* USI08 USI_OPTION: CLKREQ_ON */
 				   <0x108600c8 0x2>,	/* I2C_CAM0 USI_OPTION: CLKREQ_ON */
 				   <0x108f00c8 0x2>,	/* USI08_I2C USI_OPTION: CLKREQ_ON */
-				   <0x143000c8 0x2>;	/* USI_CMGP00 USI_OPTION: CLKREQ_ON */
+				   <0x143000c8 0x2>,	/* USI_CMGP00 USI_OPTION: CLKREQ_ON */
+				   <0x108700c8 0x2>,	/* I2C_CAM1 USI_OPTION: CLKREQ_ON */
+				   <0x109000c8 0x2>;	/* USI09 USI_OPTION: CLKREQ_ON */
 		s9p,pll-enable = <0x1a240220>;		/* PLL_CON0_PLL_SHARED2 */
 		/*
 		 * CHUB USI00, the sensor hub's SPI: its bus runs from PLL_SHARED2,
@@ -354,6 +359,8 @@
 		i2c6 = &hsi2c_34;
 		i2c7 = &hsi2c_0;
 		i2c8 = &hsi2c_20;
+		i2c9 = &hsi2c_1;	/* the rear camera's lens */
+		i2c10 = &hsi2c_22;	/* the front camera's lens */
 		spi0 = &spi_shub;
 	};
 
@@ -1460,6 +1467,55 @@
 		reg = <0x16210000 0x1000>;
 	};
 
+	/*
+	 * The focus lenses: the rear AK7374 on I2C_CAM1 (stock hsi2c@10870000,
+	 * SPI 425, gpc0-2/3, beside the OIS at 0x24 and the aperture at 0x4c,
+	 * which stay unused) and the front AK7372 on USI09 (stock
+	 * hsi2c@10900000, SPI 434, gpp5-4/5, beside the front EEPROM at 0x51),
+	 * both at 0x0c as in stock. Their rails are their sensors' AF and I/O
+	 * ones, taken only while the sensor streams. The two buses' gates stay
+	 * in auto mode: both lenses answered so on a Galaxy S9.
+	 */
+	hsi2c_1: i2c@10870000 {
+		compatible = "samsung,exynosautov9-hsi2c";
+		reg = <0x10870000 0x1000>;
+		interrupts = <GIC_SPI 425 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		clocks = <&hsi2c_clk_stub>, <&hsi2c_clk_stub>;
+		clock-names = "hsi2c", "hsi2c_pclk";
+		clock-frequency = <400000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&hsi2c1_bus>;
+
+		rear_lens: lens@c {
+			compatible = "asahi-kasei,ak7374";
+			reg = <0x0c>;
+			vdd-supply = <&cam_vddaf_cam>;
+			vio-supply = <&s9cam_vddio_cam>;
+		};
+	};
+
+	hsi2c_22: i2c@10900000 {
+		compatible = "samsung,exynosautov9-hsi2c";
+		reg = <0x10900000 0x1000>;
+		interrupts = <GIC_SPI 434 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		clocks = <&hsi2c_clk_stub>, <&hsi2c_clk_stub>;
+		clock-names = "hsi2c", "hsi2c_pclk";
+		clock-frequency = <400000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&hsi2c22_bus>;
+
+		front_lens: lens@c {
+			compatible = "asahi-kasei,ak7372";
+			reg = <0x0c>;
+			vdd-supply = <&cam_vddaf_vt>;
+			vio-supply = <&cam_vddio_vt>;
+		};
+	};
+
 	hsi2c_21: i2c@108f0000 {
 		compatible = "samsung,exynosautov9-hsi2c";
 		reg = <0x108f0000 0x1000>;
@@ -1488,6 +1544,7 @@
 			orientation = <0>;	/* front */
 			/* stock HAL: android.sensor.orientation 270 (libcamera counts the other way) */
 			rotation = <90>;
+			lens-focus = <&front_lens>;
 
 			port {
 				front_camera_out: endpoint {
@@ -1588,6 +1645,7 @@
 			orientation = <1>;	/* back */
 			/* stock HAL: android.sensor.orientation 90 (libcamera counts the other way) */
 			rotation = <270>;
+			lens-focus = <&rear_lens>;
 
 			port {
 				rear_camera_out: endpoint {

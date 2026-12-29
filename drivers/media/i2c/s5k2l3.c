@@ -170,10 +170,11 @@ static const struct s5k_data s5k2l3_data = {
 	.n_modes = ARRAY_SIZE(s5k2l3_modes),
 	.n_pd_modes = 1,
 	/*
-	 * GBRG as the mode tables read it out (its colour bars at 2016x1512
-	 * on a Galaxy S9, 2026-12-24: blue in row 0, red in row 1)
+	 * GRBG, stock's bayer_order for this sensor (fimc-is-cis-2l3.c:
+	 * OTF_INPUT_ORDER_BAYER_GR_BG). Its test pattern's colour bars read
+	 * as GBRG, but real scenes came out with red and blue swapped so.
 	 */
-	.code = MEDIA_BUS_FMT_SGBRG10_1X10,
+	.code = MEDIA_BUS_FMT_SGRBG10_1X10,
 	.stream_on = 0x0103,
 	.link_freqs = s5k2l3_link_freqs,
 	.n_link_freqs = ARRAY_SIZE(s5k2l3_link_freqs),
@@ -428,10 +429,14 @@ static void s5k_lens_get(struct s5k *s)
 	s->lens_on = !pm_runtime_resume_and_get(s->lens);
 }
 
+/*
+ * At once, not later: the lens parks while its rails are still on, and its
+ * references to them are gone before the sensor's power-off order starts.
+ */
 static void s5k_lens_put(struct s5k *s)
 {
 	if (s->lens_on)
-		pm_runtime_put(s->lens);
+		pm_runtime_put_sync(s->lens);
 	s->lens_on = false;
 }
 
