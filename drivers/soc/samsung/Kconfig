@@ -94,6 +94,16 @@ config S9P_CLKGATE
 	  postcore_initcall. A stand-in for the missing Exynos 9810 clock
 	  driver: Samsung's kernels leave these off when they reboot.
 
+config S9P_ACPM
+	bool "Exynos 9810 APM mailbox: the S2MPS18 PMIC, and the touch rails"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on I2C
+	help
+	  Reaches the S2MPS18 main PMIC through the APM firmware's mailbox
+	  (Samsung's ACPM MFD channel), on the Galaxy S9 and S9+. At boot it
+	  power-cycles the touch controller's rails (LDO35, LDO43), which the
+	  previous kernel leaves off, and reprobes the S6SY761 until it binds.
+
 config S9P_MAX77705_MUIC
 	tristate "MAX77705 USB-C D+/D- path switch (Galaxy S9, S9+)"
 	depends on I2C && (ARCH_EXYNOS || COMPILE_TEST)

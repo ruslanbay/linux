@@ -28,6 +28,25 @@
 			height = <2960>;
 			stride = <(1440 * 4)>;
 			format = "a8r8g8b8";
+			panel = <&panel_size>;
+
+			/*
+			 * The S6E3HA8's active area, for simpledrm's connector
+			 * (without it, 96 dpi: a 34" monitor, and mutter's scale
+			 * 1): 5.77" across at 1440 x 2960 is 64.1 x 131.8 mm,
+			 * 571 ppi. mutter then picks its own scale, 4, as it picks
+			 * 3 from the S10e's DSI panel. A child, as upstream's
+			 * dummy panels are, and disabled: fw_devlink links no
+			 * consumer to a disabled node (of_link_to_phandle), while
+			 * simpledrm reads it all the same. Enabled, as a sibling,
+			 * it kept the framebuffer waiting for a driver it never
+			 * gets (stage 3g: no /dev/dri, no GDM).
+			 */
+			panel_size: panel-size {
+				width-mm = <64>;
+				height-mm = <132>;
+				status = "disabled";
+			};
 		};
 	};
 
@@ -56,14 +75,45 @@
 				     <0x14203050>,	/* QCH_CON_USI_CMGP03 */
 				     <0x14212030>,	/* CMGP USI03 SW_CONF */
 				     <0x14220180>,	/* gpm14 CON (PMIC SCL) */
-				     <0x142201a0>;	/* gpm15 CON (PMIC SDA) */
+				     <0x142201a0>,	/* gpm15 CON (PMIC SDA) */
+				     <0x1a2420bc>,	/* GATE_CLKCMU_PERIC0_IP */
+				     <0x10400120>,	/* PERIC0 IP_USER mux */
+				     <0x10401810>,	/* DIV_CLK_PERIC0_USI03_USI */
+				     <0x10402018>,	/* GATE_CLK_PERIC0_USI03_USI */
+				     <0x104020dc>,	/* USI03_USI IPCLK port */
+				     <0x104020e0>,	/* USI03_USI PCLK port */
+				     <0x10403038>,	/* QCH_CON_USI03_USI */
+				     <0x1041101c>,	/* PERIC0 USI03 SW_CONF */
+				     <0x104b00c4>,	/* USI03 USI_CON */
+				     <0x10430020>;	/* gpp1 CON (touch SCL/SDA = gpp1-4/5) */
 		s9p,gate-registers = <0x14202014>,	/* GATE_CLK_USI_CMGP03 */
 				     <0x1a242028>,	/* GATE_CLKCMU_CMGP_BUS (CMU top) */
 				     <0x142020a8>,	/* USI_CMGP03 IPCLK port */
-				     <0x142020ac>;	/* USI_CMGP03 PCLK port */
-		s9p,set-registers = <0x14212030 0x4>,	/* CMGP USI03 SW_CONF: I2C */
-				    <0x143600c4 0x0>;	/* USI_CMGP03 USI_CON: reset off */
-		s9p,or-registers = <0x143600c8 0x2>;	/* USI_CMGP03 USI_OPTION: CLKREQ_ON */
+				     <0x142020ac>,	/* USI_CMGP03 PCLK port */
+				     <0x10402018>,	/* GATE_CLK_PERIC0_USI03_USI (touch) */
+				     <0x1a2420bc>,	/* GATE_CLKCMU_PERIC0_IP (CMU top) */
+				     <0x104020dc>,	/* USI03_USI IPCLK port */
+				     <0x104020e0>;	/* USI03_USI PCLK port */
+		/*
+		 * Cluster 1's watchdog, armed first thing (the S9+ port's way): the
+		 * shim stops both, and a hang before userspace (a PCIe bring-up
+		 * that wedges the bus, say) then resets into TWRP (INFORM3 =
+		 * recovery) instead of needing the keys. 26 MHz / 256 / 128 =
+		 * 793 Hz: 47610 counts are 60 s. The s3c2410 driver takes it
+		 * over (watchdog_cl1 below), then systemd (RuntimeWatchdogSec).
+		 * The PMU's MASK_WDT_RESET_REQUEST bit 23 is cleared, or an
+		 * expired watchdog raises nothing.
+		 */
+		s9p,clear-registers = <0x1406040c 0x800000>;
+		s9p,set-registers = <0x10060004 47610>,	/* WDT1 WTDAT */
+				    <0x10060008 47610>,	/* WDT1 WTCNT */
+				    <0x10060000 0xff39>,	/* WDT1 WTCON: prescaler 255, div 128, on, reset */
+				    <0x14212030 0x4>,	/* CMGP USI03 SW_CONF: I2C */
+				    <0x143600c4 0x0>,	/* USI_CMGP03 USI_CON: reset off */
+				    <0x1041101c 0x4>,	/* PERIC0 USI03 SW_CONF: I2C (touch) */
+				    <0x104b00c4 0x0>;	/* USI03 USI_CON: reset off */
+		s9p,or-registers = <0x143600c8 0x2>,	/* USI_CMGP03 USI_OPTION: CLKREQ_ON */
+				   <0x104b00c8 0x2>;	/* USI03 USI_OPTION: CLKREQ_ON */
 		s9p,pll-enable = <0x1a240220>;		/* PLL_CON0_PLL_SHARED2 */
 	};
 
@@ -89,6 +139,37 @@
 		gpio = <&gpd0 2 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
+	};
+
+	/*
+	 * The touch controller's rails (S2MPS18 LDO35 1.8 V "tsp_io", LDO43
+	 * 3.0 V "tsp_avdd" in the stock DT, sec,regulator_boot_on): S-Boot
+	 * leaves both on, and the PMIC is behind the APM mailbox, so these
+	 * are only handles for the driver (as in the S9+ port).
+	 */
+	tsp_io: regulator-tsp-io {
+		compatible = "regulator-fixed";
+		regulator-name = "tsp_io";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	tsp_avdd: regulator-tsp-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "tsp_avdd";
+		regulator-min-microvolt = <3000000>;
+		regulator-max-microvolt = <3000000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/* the cluster watchdogs count on the 26 MHz crystal (stock rate_watchdog = OSCCLK) */
+	wdt_clk: clock-wdt {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
 	};
 
 	hsi2c_clk_stub: clock-hsi2c-stub {
@@ -203,6 +284,17 @@
 		};
 
 		/* plain persistent_ram, as the S9+ port: TWRP's kernel reads it back */
+		/*
+		 * Bring-up: U-Boot copies S-Boot's framebuffer here before it
+		 * boots Linux (starlte_fbcopy), so the power-on picture can be
+		 * read from /dev/mem and the logo's real place on the panel
+		 * measured. 1440 x 2960 x 4 bytes.
+		 */
+		fbcopy@96000000 {
+			reg = <0x0 0x96000000 0x1100000>;
+			no-map;
+		};
+
 		ramoops@fed10000 {
 			compatible = "ramoops";
 			reg = <0x0 0xfed10000 0x8000>;
@@ -257,7 +349,42 @@
 	};
 };
 
+/* PCIe channel 0 (Wi-Fi) pins, as the stock DT has them (FSYS1 banks) */
+&pinctrl_fsys1 {
+	pcie0_clkreq: pcie0-clkreq-pins {
+		samsung,pins = "gpf2-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV3>;
+	};
+
+	/* PERST#: held low (asserted) from the moment pinctrl applies it */
+	pcie0_perst: pcie0-perst-pins {
+		samsung,pins = "gpf2-2";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV3>;
+	};
+};
+
+&pinctrl_peric0 {
+	/* the touch controller's bus, as the stock DT has it (hsi2c10-bus) */
+	hsi2c10_bus: hsi2c10-bus-pins {
+		samsung,pins = "gpp1-4", "gpp1-5";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+};
+
 &pinctrl_alive {
+	/* the touch controller's interrupt (stock attn-irq) */
+	tsp_irq: tsp-irq-pins {
+		samsung,pins = "gpa1-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
 	key_power: key-power-pins {
 		samsung,pins = "gpa2-4";
 		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
@@ -317,6 +444,60 @@
  * the bus clock running at 200 MHz, so a fixed clock stands in for it.
  */
 &soc {
+	/*
+	 * Cluster 1's watchdog (stock watchdog_cl1: 0x10060000, SPI 465), as in
+	 * the S9+ port: the exynos7 flavour (PMU mask bit 23 at 0x40c, reset
+	 * status bit 23 at 0x404). Armed by the clock-gates node, taken over
+	 * here, then pinged by systemd.
+	 */
+	watchdog_cl1: watchdog@10060000 {
+		compatible = "samsung,exynos7-wdt";
+		reg = <0x10060000 0x100>;
+		interrupts = <GIC_SPI 465 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&wdt_clk>;
+		clock-names = "watchdog";
+		samsung,syscon-phandle = <&pmu_system_controller>;
+		timeout-sec = <60>;
+	};
+
+	/*
+	 * PERIC0 USI03 as HSI2C, the touch controller's bus (stock
+	 * hsi2c@104B0000, SPI 404). Like hsi2c_40 below: the AutoV9 flavour of
+	 * the controller, fixed-clock stand-ins (stock default-clk 200 MHz),
+	 * and the clock-gates node selects I2C in SW_CONF and releases the
+	 * USI reset first.
+	 */
+	hsi2c_10: i2c@104b0000 {
+		compatible = "samsung,exynosautov9-hsi2c";
+		reg = <0x104b0000 0x1000>;
+		interrupts = <GIC_SPI 404 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		clocks = <&hsi2c_clk_stub>, <&hsi2c_clk_stub>;
+		clock-names = "hsi2c", "hsi2c_pclk";
+		clock-frequency = <370000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&hsi2c10_bus>;
+
+		/*
+		 * Samsung S6SY761 (stock sec_ts, firmware y761_star1 in the
+		 * controller's flash). Its firmware reports 12-bit coordinates
+		 * on both axes, not pixels (the S9+ port's finding).
+		 */
+		touchscreen@48 {
+			compatible = "samsung,s6sy761";
+			reg = <0x48>;
+			interrupt-parent = <&gpa1>;
+			interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&tsp_irq>;
+			vdd-supply = <&tsp_io>;
+			avdd-supply = <&tsp_avdd>;
+			touchscreen-size-x = <4096>;
+			touchscreen-size-y = <4096>;
+		};
+	};
+
 	hsi2c_40: i2c@14360000 {
 		compatible = "samsung,exynosautov9-hsi2c";
 		reg = <0x14360000 0x1000>;
@@ -374,5 +555,61 @@
 		samsung,pmd-attr-lane = /bits/ 8 <2>;
 		samsung,pmd-attr-gear = /bits/ 8 <3>;
 		dma-coherent;
+	};
+};
+
+/*
+ * PCIe channel 0: the Wi-Fi root complex, a BCM4361 (stock pcie0@116A0000;
+ * channel 1 at 0x116b0000 is the modem's). The node is the S9+ port's
+ * (galaxy-s9plus-mainline-linux, exynos9810-star2lte.dts, commit 7bf3313):
+ * the same SoC and module. The driver opens the FSYS1 gates itself (they
+ * sit behind the PCIe power domain, and a gate access while it is down is
+ * an external abort) and replays Samsung's PHY CAL sequence. WL_REG_ON is
+ * gpg0-5, PERST# gpf2-2 (stock "samsung,brcm-wlan" and pcie0 nodes).
+ * Legacy INTx only (the stock tree's use-msi = "false"); no dma-coherent:
+ * with it the dongle read stale host-to-dongle ring items. No dma-ranges:
+ * endpoint DMA goes through untranslated.
+ */
+&soc {
+	sysreg_fsys1: syscon@11410000 {
+		compatible = "samsung,exynos9810-fsys1-sysreg", "syscon";
+		reg = <0x11410000 0x1200>;
+	};
+
+	pcie_wlan: pcie@116a0000 {
+		compatible = "samsung,exynos9810-pcie";
+		reg = <0x116a0000 0x1000>,	/* elbi */
+		      <0x116d0000 0x1000>,	/* phy (PMA) */
+		      <0x116c0000 0x1fc>,	/* pcs */
+		      <0x11700000 0x1000>,	/* dbi */
+		      <0x127fe000 0x2000>;	/* config window */
+		reg-names = "elbi", "phy", "pcs", "dbi", "config";
+		interrupts = <GIC_SPI 253 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "intr";
+		#address-cells = <3>;
+		#size-cells = <2>;
+		device_type = "pci";
+		/* the stock tree's 16 MB MEM window, identity mapped, no I/O window */
+		ranges = <0x82000000 0x0 0x11800000 0x11800000 0x0 0xff0000>;
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0 0 0 0x7>;
+		interrupt-map = <0 0 0 1 &pcie_wlan_intc 0>,
+				<0 0 0 2 &pcie_wlan_intc 1>,
+				<0 0 0 3 &pcie_wlan_intc 2>,
+				<0 0 0 4 &pcie_wlan_intc 3>;
+		num-lanes = <1>;
+		max-link-speed = <2>;
+		samsung,pmu-syscon = <&pmu_system_controller>;
+		samsung,fsys-sysreg = <&sysreg_fsys1>;
+		perst-gpios = <&gpf2 2 GPIO_ACTIVE_LOW>;
+		enable-gpios = <&gpg0 5 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pcie0_clkreq &pcie0_perst>;
+
+		pcie_wlan_intc: legacy-interrupt-controller {
+			interrupt-controller;
+			#address-cells = <0>;
+			#interrupt-cells = <1>;
+		};
 	};
 };
