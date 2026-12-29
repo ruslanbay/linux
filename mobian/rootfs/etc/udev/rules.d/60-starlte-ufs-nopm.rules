@@ -1,5 +1,0 @@
-# SPDX-License-Identifier: GPL-2.0
-# Galaxy S9 bring-up: UFS stays out of its low-power link states (runtime and system PM
-# levels 0, auto-hibern8 off) until the 9810 UFS driver's hibern8 exit works (a resume failed with ret = 5).
-ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="11120000.ufs", ATTR{rpm_lvl}="0", ATTR{spm_lvl}="0"
-ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="11120000.ufs", TEST=="auto_hibern8", ATTR{auto_hibern8}="0"

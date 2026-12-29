@@ -1,6 +1,0 @@
-# SPDX-License-Identifier: GPL-2.0
-# Galaxy S9 bring-up (Mali-G72 r0p1, Mesa 26.2): AFBC draws horizontal dashes in icons and loses glyphs in
-# the GTK glyph atlas (texture uploads). The S9+ port saw 16-pixel dashes from AFBC repacking on Mesa 25.2;
-# repacking off is not enough on 26.2, AFBC off is. Scanout buffers are linear either way.
-PAN_MAX_AFBC_PACKING_RATIO=0
-PAN_MESA_DEBUG=noafbc
