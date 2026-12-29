@@ -234,6 +234,7 @@ struct max77705_charger_data {
 	bool			wcin_hot;	/* held down for the battery's heat */
 	struct delayed_work	temp_work;	/* the hot-battery charge stop */
 	bool			bat_hot;	/* charging stopped for the heat */
+	bool			bat_cold;	/* charging stopped for the cold */
 	int			zone_misses;	/* looks without the battery zone */
 	bool			unbinding;	/* no more temperature checks */
 	struct power_supply	*psy_chg;

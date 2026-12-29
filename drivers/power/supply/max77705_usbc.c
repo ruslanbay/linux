@@ -24,6 +24,12 @@
  * switch, found through the connector's port@0: host while we are the DFP (a
  * hub or dock that took the UFP role, or a device we source), device
  * otherwise.
+ *
+ * Boards whose stock limits differ from the S20 FE's name them in the device
+ * tree: the charge current per input voltage, the BC1.2 input currents, the
+ * battery temperature zones and the charger chip's own thermistor limit. A
+ * board can also have the driver route D+/D- (the Galaxy S9, whose boot chain
+ * leaves the switches open) as the stock kernel does.
  */
 
 #include <linux/bitfield.h>
@@ -71,6 +77,7 @@ enum { CHGTYP_NONE, CHGTYP_SDP, CHGTYP_CDP, CHGTYP_DCP };
 enum { CCSTAT_NONE, CCSTAT_SINK, CCSTAT_SOURCE };
 enum { CCI_NOT_UFP, CCI_DEFAULT, CCI_1_5A, CCI_3_0A };
 
+#define OP_CONTROL1_WRITE		0x06
 #define OP_CURRENT_SRCCAP		0x30
 #define OP_SRCCAP_REQUEST		0x32
 #define OP_DATA_MAX			32
@@ -81,6 +88,18 @@ enum { CCI_NOT_UFP, CCI_DEFAULT, CCI_1_5A, CCI_3_0A };
 #define EVENT_MS			20	/* an event came in during an update */
 #define TEMP_POLL_MS			30000
 #define TEMP_WAIT_MS			60000	/* for the battery's thermal zone to register */
+
+/*
+ * CONTROL1 (OP_CONTROL1_WRITE): COMP2SW (D+) [5:3], COMN1SW (D-) [2:0]; 001
+ * to the AP's USB PHY, 111 open. The stock MUIC driver opens both for a
+ * dedicated charger (its AFC block uses the lines) and connects them for
+ * anything else.
+ */
+#define CONTROL1_COM_USB		0x09
+#define CONTROL1_COM_OPEN		0x3f
+
+#define MAX_TABLE_ZONES			8
+#define NO_LIMIT_UA			0x7fffffff
 
 /* the input current per BC1.2 port type when Rp asks for nothing more */
 #define SDP_UA				500000
@@ -151,6 +170,24 @@ struct max77705_usbc {
 	enum usb_role role;		/* what the switch was given, USB_ROLE_NONE before */
 	char why[48];
 
+	/* the board's limits: the S20 FE's stock values unless the DT names them */
+	int cc_5v_ua, cc_hv_ua;
+	int sdp_ua, cdp_ua, dcp_ua;
+	int bc12_cc_ua[4];		/* maxim,bc12-charge-current-microamp, 0: none */
+	int src_cc_ua;			/* the source's own charge cap, 0: none */
+	/* maxim,battery-temp-zones: zone i from edge[i] (0.1 degC) on, its limit */
+	int nzones;
+	int zone_limit[MAX_TABLE_ZONES];
+	int zone_edge[MAX_TABLE_ZONES];
+	int zone_hyst[MAX_TABLE_ZONES];
+	/* maxim,charger-temp-limit: the charger chip's thermistor */
+	int chg_hot_dc, chg_cool_dc, chg_hot_ilim_ua, chg_hot_cc_ua;
+	bool chg_hot;
+
+	/* D+/D- (maxim,usb-dpdm-switch) */
+	bool dpdm_switch;
+	u8 dpdm;			/* CONTROL1 as last written, 0 = unknown */
+
 	/* what the charger was given */
 	int zone;
 	bool temp_warned;
@@ -159,6 +196,8 @@ struct max77705_usbc {
 	int ilim_ua, cc_ua;
 	int saved_ilim_ua, saved_cc_ua;
 };
+
+static char *max77705_usbc_supplied_to[] = { "max77705-charger" };
 
 static char *battery_zone = "battery-thermal";
 module_param(battery_zone, charp, 0444);
@@ -238,6 +277,27 @@ static int max77705_usbc_opcode(struct max77705_usbc *u, u8 op, const u8 *data,
 	return 0;
 }
 
+/*
+ * D+/D- to the AP's USB PHY, or open for a dedicated charger, as the stock
+ * MUIC driver sets them. Written again whenever VBUS comes back: the MCU may
+ * have dropped the setting with it.
+ */
+static void max77705_usbc_dpdm(struct max77705_usbc *u, u8 val)
+{
+	u8 resp[2];
+	int ret;
+
+	if (!u->dpdm_switch || u->dpdm == val)
+		return;
+	ret = max77705_usbc_opcode(u, OP_CONTROL1_WRITE, &val, 1, resp, 1);
+	if (ret) {
+		dev_warn(u->dev, "D+/D- switch %#04x: %d\n", val, ret);
+		return;
+	}
+	u->dpdm = val;
+	dev_info(u->dev, "D+/D- %s\n", val == CONTROL1_COM_USB ? "to the AP" : "open");
+}
+
 /* What the source offers, once per attach (and again if it changes its offer) */
 static void max77705_usbc_log_pdos(struct max77705_usbc *u)
 {
@@ -282,13 +342,21 @@ static int max77705_usbc_read_srccap(struct max77705_usbc *u)
 	return 0;
 }
 
+/* power difference below which two PDOs count as equal, as the S10e's driver */
+#define PDO_MW_SLACK			100
+
 /*
  * The fixed PDO with the most power we can take (capped at max_mw, at most
  * max_mv); of equal power the higher voltage, for less current in the cable.
+ * Under a 15 W cap 5 V 3 A and 9 V 1.66 A are the same: within
+ * PDO_MW_SLACK the higher voltage wins, as stock's does, instead of losing
+ * it to rounding.
  */
 static unsigned int max77705_usbc_best_pdo(struct max77705_usbc *u)
 {
-	unsigned int i, best = 0, best_mw = 0;
+	unsigned int i, best = 0, best_mw = 0, best_mv = 0;
+	/* stock's PD step while the charger thermistor is hot: 5 V only */
+	unsigned int max_mv = u->chg_hot ? 5000 : u->max_mv;
 
 	for (i = 0; i < u->npdos; i++) {
 		u32 pdo = u->pdos[i];
@@ -297,12 +365,14 @@ static unsigned int max77705_usbc_best_pdo(struct max77705_usbc *u)
 		if (pdo_type(pdo) != PDO_TYPE_FIXED)
 			continue;
 		mv = pdo_fixed_voltage(pdo);
-		if (mv > u->max_mv)
+		if (mv > max_mv)
 			continue;
 		mw = min(mv * pdo_max_current(pdo) / 1000, u->max_mw);
-		if (mw >= best_mw) {
+		if (mw > best_mw + PDO_MW_SLACK ||
+		    (mw + PDO_MW_SLACK >= best_mw && mv > best_mv)) {
 			best = i + 1;
-			best_mw = mw;
+			best_mw = max(mw, best_mw);
+			best_mv = mv;
 		}
 	}
 	return best;
@@ -418,34 +488,151 @@ static int max77705_usbc_zone(int t, int prev)
 	return z;
 }
 
+/*
+ * maxim,battery-temp-zones: zone 0 below edge 1, zone i from edge i on. A zone
+ * with a stricter limit is entered at its edge; a laxer one only hyst past it.
+ */
+static int max77705_usbc_table_zone(struct max77705_usbc *u, int t)
+{
+	int z = u->zone, n = u->nzones;
+
+	if (z < 0 || z >= n) {
+		for (z = 0; z + 1 < n && t >= u->zone_edge[z + 1]; z++)
+			;
+		return z;
+	}
+	while (z + 1 < n) {
+		int edge = u->zone_edge[z + 1];
+
+		if (u->zone_limit[z + 1] > u->zone_limit[z])
+			edge += u->zone_hyst[z + 1];
+		if (t < edge)
+			break;
+		z++;
+	}
+	while (z > 0) {
+		int edge = u->zone_edge[z];
+
+		if (u->zone_limit[z - 1] > u->zone_limit[z])
+			edge -= u->zone_hyst[z];
+		if (t >= edge)
+			break;
+		z--;
+	}
+	return z;
+}
+
+/*
+ * maxim,charger-temp-limit: the charger chip's thermistor zone, if it has one.
+ * As stock: above 5 V the input and charge current are held down
+ * (sec_bat_check_afc_temp); on PD the sink also steps down to 5 V, at the
+ * 5 V PDO's current and at most the dedicated charger's input
+ * (sec_bat_check_pdic_temp, nv_charge_power), and back up once it has
+ * cooled to the recovery temperature.
+ */
+static void max77705_usbc_charger_temp(struct max77705_usbc *u)
+{
+	struct thermal_zone_device *tz;
+	int mc, dc;
+
+	if (!u->chg_hot_dc)
+		return;
+	tz = thermal_zone_get_zone_by_name("charger-thermal");
+	if (IS_ERR(tz) || thermal_zone_get_temp(tz, &mc))
+		return;
+	dc = mc / 100;
+	if (!u->chg_hot && dc >= u->chg_hot_dc) {
+		u->chg_hot = true;
+		dev_info(u->dev, "charger at %d.%d degC: input %d mA, charge %d mA at most%s\n",
+			 dc / 10, abs(dc % 10), u->chg_hot_ilim_ua / 1000, u->chg_hot_cc_ua / 1000,
+			 u->npdos ? ", PD at 5 V" : "");
+	} else if (u->chg_hot && dc <= u->chg_cool_dc) {
+		u->chg_hot = false;
+		dev_info(u->dev, "charger back at %d.%d degC\n", dc / 10, abs(dc % 10));
+	} else {
+		return;
+	}
+	/* a PD source: ask again for the best PDO the new state allows */
+	if (u->npdos) {
+		u->requested = false;
+		u->recheck = true;
+	}
+}
+
+static void max77705_usbc_get_charger(struct max77705_usbc *u)
+{
+	union power_supply_propval val;
+
+	if (u->charger)
+		return;
+	u->charger = power_supply_get_by_name(max77705_usbc_supplied_to[0]);
+	if (!u->charger)
+		return;
+	if (!power_supply_get_property(u->charger, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val))
+		u->saved_ilim_ua = val.intval;
+	if (!power_supply_get_property(u->charger, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, &val))
+		u->saved_cc_ua = val.intval;
+}
+
 /* Gives the charger the input and charge current the source and the battery allow. */
 static void max77705_usbc_apply(struct max77705_usbc *u)
 {
-	int ilim, cc, temp, zone = u->zone;
+	int ilim, cc, temp, zone = u->zone, limit;
 
+	max77705_usbc_get_charger(u);
 	if (!u->charger)
 		return;
 
 	if (!u->online) {
 		/* a new plug starts low until it says more */
-		ilim = SDP_UA;
-		cc = SDP_UA;
+		ilim = u->sdp_ua;
+		cc = u->sdp_ua;
 	} else {
 		ilim = clamp_t(int, u->max_ma * 1000, CHGIN_MIN_UA, CHGIN_MAX_UA);
-		cc = u->mv > 6000 ? CC_HV_UA : CC_5V_UA;
+		/* about to ask an adapter for more volts: little current meanwhile */
+		cc = u->mv > 6000 ? u->cc_hv_ua : u->cc_5v_ua;
+		if (u->src_cc_ua)
+			cc = min(cc, u->src_cc_ua);
 		cc = min_t(int, cc, div_u64((u64)ilim * u->mv * 1000 * 9, CC_BAT_UV * 10ULL));
 		if (!max77705_usbc_battery_temp(u, &temp)) {
-			zone = max77705_usbc_zone(temp, u->zone);
-			if (zone != u->zone)
-				dev_info(u->dev, "battery %d.%d degC: %s\n", temp / 10,
-					 abs(temp % 10), max77705_usbc_zones[zone].name);
+			if (u->nzones) {
+				zone = max77705_usbc_table_zone(u, temp);
+				if (zone != u->zone) {
+					if (u->zone_limit[zone] >= NO_LIMIT_UA)
+						dev_info(u->dev, "battery %d.%d degC: no limit\n",
+							 temp / 10, abs(temp % 10));
+					else
+						dev_info(u->dev, "battery %d.%d degC: charge %d mA at most\n",
+							 temp / 10, abs(temp % 10),
+							 u->zone_limit[zone] / 1000);
+				}
+			} else {
+				zone = max77705_usbc_zone(temp, u->zone);
+				if (zone != u->zone)
+					dev_info(u->dev, "battery %d.%d degC: %s\n", temp / 10,
+						 abs(temp % 10), max77705_usbc_zones[zone].name);
+			}
 			u->zone = zone;
 		} else if (!u->temp_warned &&
 			   time_after(jiffies, u->probed + msecs_to_jiffies(TEMP_WAIT_MS))) {
-			dev_warn(u->dev, "no battery temperature: no temperature limits\n");
+			dev_warn(u->dev, "no battery temperature: %s\n",
+				 u->nzones ? "charging at the least current" :
+					     "no temperature limits");
 			u->temp_warned = true;
 		}
-		cc = min(cc, max77705_usbc_zones[zone].limit_ua);
+		if (u->nzones)
+			limit = zone >= 0 && zone < u->nzones ? u->zone_limit[zone] : 0;
+		else
+			limit = max77705_usbc_zones[zone].limit_ua;
+		cc = min(cc, limit);
+		max77705_usbc_charger_temp(u);
+		if (u->chg_hot && u->mv > 6000) {
+			ilim = min(ilim, u->chg_hot_ilim_ua);
+			cc = min(cc, u->chg_hot_cc_ua);
+		} else if (u->chg_hot && u->npdos) {
+			/* PD stepped down to 5 V: at most stock's nv_charge_power */
+			ilim = min(ilim, u->dcp_ua);
+		}
 		/* the charger's least is 100 mA: as close to off as it goes */
 		cc = max(cc, CHG_MIN_UA);
 	}
@@ -499,6 +686,7 @@ static void max77705_usbc_update(struct max77705_usbc *u)
 	enum power_supply_usb_type type;
 	unsigned int mv = 5000, ma, contract_mv = 5000;
 	u8 st[ST_LEN], chgtyp, cci, ccstat;
+	int src_cc = 0;
 	char why[sizeof(u->why)];
 	int ret;
 
@@ -514,6 +702,12 @@ static void max77705_usbc_update(struct max77705_usbc *u)
 	/* VBUS from a source; as a source ourselves we are not supplied */
 	online = (st[ST_BC] & BC_VBUSDET) && ccstat != CCSTAT_SOURCE;
 	max77705_usbc_set_role(u, ccstat == CCSTAT_SOURCE || (online && (st[ST_PD1] & PD1_DFP)));
+	if (ccstat == CCSTAT_SOURCE)
+		max77705_usbc_dpdm(u, CONTROL1_COM_USB);
+	else if (online)
+		max77705_usbc_dpdm(u, chgtyp == CHGTYP_DCP ? CONTROL1_COM_OPEN : CONTROL1_COM_USB);
+	else
+		u->dpdm = 0;	/* the MCU may drop it with VBUS: written again on the next */
 	if (!online) {
 		u->npdos = 0;
 		u->sel = 0;
@@ -522,6 +716,7 @@ static void max77705_usbc_update(struct max77705_usbc *u)
 		u->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 		u->mv = 0;
 		u->max_ma = 0;
+		u->src_cc_ua = 0;
 		u->contract_mv = 0;
 		if (was_online) {
 			dev_info(u->dev, "source gone\n");
@@ -581,26 +776,30 @@ static void max77705_usbc_update(struct max77705_usbc *u)
 		}
 	} else if (cci == CCI_3_0A || cci == CCI_1_5A) {
 		ma = cci == CCI_3_0A ? 3000 : 1500;
+		/* with stock charge currents named, Rp 1.5 A charges at its input (RP2) */
+		if (cci == CCI_1_5A && u->bc12_cc_ua[CHGTYP_DCP])
+			src_cc = 1500000;
 		type = POWER_SUPPLY_USB_TYPE_C;
 		snprintf(why, sizeof(why), "Type-C Rp %s A", cci == CCI_3_0A ? "3.0" : "1.5");
 	} else {
 		switch (chgtyp) {
 		case CHGTYP_DCP:
-			ma = DCP_UA / 1000;
+			ma = u->dcp_ua / 1000;
 			type = POWER_SUPPLY_USB_TYPE_DCP;
 			break;
 		case CHGTYP_CDP:
-			ma = CDP_UA / 1000;
+			ma = u->cdp_ua / 1000;
 			type = POWER_SUPPLY_USB_TYPE_CDP;
 			break;
 		default:
-			ma = SDP_UA / 1000;
+			ma = u->sdp_ua / 1000;
 			type = chgtyp == CHGTYP_SDP ? POWER_SUPPLY_USB_TYPE_SDP :
 						      POWER_SUPPLY_USB_TYPE_UNKNOWN;
 			break;
 		}
 		snprintf(why, sizeof(why), "BC1.2 %s",
 			 (const char *[]){ "none", "SDP", "CDP", "DCP" }[chgtyp]);
+		src_cc = u->bc12_cc_ua[chgtyp];
 	}
 
 	u->online = true;
@@ -610,6 +809,7 @@ static void max77705_usbc_update(struct max77705_usbc *u)
 		u->usb_type = type;
 		u->mv = mv;
 		u->max_ma = ma;
+		u->src_cc_ua = src_cc;
 		strscpy(u->why, why);
 		dev_info(u->dev, "%s: may draw %u mA at %u mV\n", why, ma, mv);
 		power_supply_changed(u->psy);
@@ -627,8 +827,11 @@ static void max77705_usbc_work(struct work_struct *work)
 	u->event = false;
 	max77705_usbc_update(u);
 	next = u->irq > 0 ? (u->online ? TEMP_POLL_MS : 0) : POLL_MS;
-	/* the USB controller's role switch, not registered yet */
-	if (u->conn)
+	/*
+	 * The USB controller's role switch, not registered yet; or D+/D-,
+	 * which USB data needs on each plug, interrupt or not.
+	 */
+	if (u->conn || u->dpdm_switch)
 		next = min_t(unsigned long, next ?: POLL_MS, POLL_MS);
 	/*
 	 * Built in, this probes before the ADC and its thermal zones: look for
@@ -706,8 +909,6 @@ static int max77705_usbc_get_property(struct power_supply *psy,
 	return 0;
 }
 
-static char *max77705_usbc_supplied_to[] = { "max77705-charger" };
-
 static const struct power_supply_desc max77705_usbc_psy_desc = {
 	.name = "max77705-usbc",
 	.type = POWER_SUPPLY_TYPE_USB,
@@ -748,6 +949,77 @@ static void max77705_usbc_parse_connector(struct max77705_usbc *u)
 	fwnode_handle_put(conn);
 }
 
+/*
+ * The board's stock limits, where they differ from the S20 FE's:
+ *   maxim,charge-current-microamp = <at 5 V, above 6 V>
+ *   maxim,bc12-input-current-microamp = <SDP CDP DCP>
+ *   maxim,bc12-charge-current-microamp = <SDP CDP DCP>: each port's own
+ *	charge current at 5 V; with it, an Rp 1.5 A port charges at 1.5 A
+ *   maxim,battery-temp-zones = <edge hyst limit>, ...: from edge (0.1 degC)
+ *	on, charge at most limit uA (0: as little as the charger goes); the
+ *	first edge is ignored, hyst is how far past an edge a laxer zone
+ *	starts
+ *   maxim,charger-temp-limit = <hot cool input charge>: the charger chip's
+ *	thermistor (0.1 degC) and the currents above 5 V while it is hot
+ *   maxim,usb-dpdm-switch: route D+/D- here
+ */
+static void max77705_usbc_parse_board(struct max77705_usbc *u)
+{
+	u32 v[3 * MAX_TABLE_ZONES];
+	int n, i;
+
+	u->cc_5v_ua = CC_5V_UA;
+	u->cc_hv_ua = CC_HV_UA;
+	u->sdp_ua = SDP_UA;
+	u->cdp_ua = CDP_UA;
+	u->dcp_ua = DCP_UA;
+
+	if (!device_property_read_u32_array(u->dev, "maxim,charge-current-microamp", v, 2)) {
+		u->cc_5v_ua = min_t(u32, v[0], CC_5V_UA);
+		u->cc_hv_ua = min_t(u32, v[1], CC_HV_UA);
+	}
+	if (!device_property_read_u32_array(u->dev, "maxim,bc12-input-current-microamp", v, 3)) {
+		u->sdp_ua = clamp_t(u32, v[0], CHGIN_MIN_UA, SDP_UA);
+		u->cdp_ua = clamp_t(u32, v[1], CHGIN_MIN_UA, CDP_UA);
+		u->dcp_ua = clamp_t(u32, v[2], CHGIN_MIN_UA, DCP_UA);
+	}
+	if (!device_property_read_u32_array(u->dev, "maxim,bc12-charge-current-microamp", v, 3)) {
+		/* a port that is none of the three charges as an SDP */
+		u->bc12_cc_ua[CHGTYP_NONE] = max_t(u32, v[0], CHG_MIN_UA);
+		u->bc12_cc_ua[CHGTYP_SDP] = max_t(u32, v[0], CHG_MIN_UA);
+		u->bc12_cc_ua[CHGTYP_CDP] = max_t(u32, v[1], CHG_MIN_UA);
+		u->bc12_cc_ua[CHGTYP_DCP] = max_t(u32, v[2], CHG_MIN_UA);
+	}
+
+	n = device_property_count_u32(u->dev, "maxim,battery-temp-zones");
+	if (n >= 6 && n % 3 == 0 && n <= ARRAY_SIZE(v) &&
+	    !device_property_read_u32_array(u->dev, "maxim,battery-temp-zones", v, n)) {
+		for (i = 0; i < n / 3; i++) {
+			u->zone_edge[i] = (s32)v[3 * i];
+			u->zone_hyst[i] = v[3 * i + 1];
+			u->zone_limit[i] = v[3 * i + 2] ? min_t(u32, v[3 * i + 2], NO_LIMIT_UA) : 0;
+			if (i && u->zone_edge[i] <= u->zone_edge[i - 1])
+				break;
+		}
+		if (i == n / 3) {
+			u->nzones = i;
+			u->zone = -1;	/* found from the first temperature */
+		} else {
+			dev_warn(u->dev, "maxim,battery-temp-zones out of order: the S20 FE's zones\n");
+		}
+	}
+
+	if (!device_property_read_u32_array(u->dev, "maxim,charger-temp-limit", v, 4) &&
+	    (s32)v[1] < (s32)v[0]) {
+		u->chg_hot_dc = v[0];
+		u->chg_cool_dc = v[1];
+		u->chg_hot_ilim_ua = clamp_t(u32, v[2], CHGIN_MIN_UA, CHGIN_MAX_UA);
+		u->chg_hot_cc_ua = max_t(u32, v[3], CHG_MIN_UA);
+	}
+
+	u->dpdm_switch = device_property_read_bool(u->dev, "maxim,usb-dpdm-switch");
+}
+
 static void max77705_usbc_put_role(void *data)
 {
 	struct max77705_usbc *u = data;
@@ -760,6 +1032,8 @@ static void max77705_usbc_restore(void *data)
 {
 	struct max77705_usbc *u = data;
 
+	if (!u->charger)
+		return;
 	if (u->saved_ilim_ua > 0)
 		max77705_usbc_charger_set(u, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, u->saved_ilim_ua);
 	if (u->saved_cc_ua > 0)
@@ -771,7 +1045,6 @@ static int max77705_usbc_probe(struct i2c_client *client)
 {
 	struct power_supply_config cfg = {};
 	struct device *dev = &client->dev;
-	union power_supply_propval val;
 	struct max77705_usbc *u;
 	unsigned int hw, fw;
 	int ret;
@@ -805,15 +1078,18 @@ static int max77705_usbc_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	/* the charger; its settings come back on unbind */
-	u->charger = power_supply_get_by_name(max77705_usbc_supplied_to[0]);
-	if (!u->charger)
+	max77705_usbc_parse_board(u);
+
+	/*
+	 * The charger; its settings come back on unbind. A board where this
+	 * driver routes D+/D- does not wait for it: USB data needs the switch
+	 * whether or not the charger is there, and the charger is looked up
+	 * again on each update.
+	 */
+	max77705_usbc_get_charger(u);
+	if (!u->charger && !u->dpdm_switch)
 		return dev_err_probe(dev, -EPROBE_DEFER, "waiting for %s\n",
 				     max77705_usbc_supplied_to[0]);
-	if (!power_supply_get_property(u->charger, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val))
-		u->saved_ilim_ua = val.intval;
-	if (!power_supply_get_property(u->charger, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, &val))
-		u->saved_cc_ua = val.intval;
 	ret = devm_add_action_or_reset(dev, max77705_usbc_restore, u);
 	if (ret)
 		return ret;

@@ -452,6 +452,10 @@ static int max77705_get_health(struct max77705_charger_data *chg, int *val)
 		*val = POWER_SUPPLY_HEALTH_OVERHEAT;
 		return 0;
 	}
+	if (chg->bat_cold) {
+		*val = POWER_SUPPLY_HEALTH_COLD;
+		return 0;
+	}
 
 	ret = max77705_get_online(regmap, &is_online);
 	if (ret)
@@ -744,17 +748,23 @@ static int max77705_battery_mc(int *mc)
 /*
  * Stock stops charging from every input once the battery thermistor reads
  * 50.0 C and starts again at 48.0 C (battery,temp_high_threshold_normal and
- * battery,temp_high_recovery_normal). Charging stops through CHG_EN only:
- * the input keeps running the phone. Looked at every 10 s while an input is
- * online; the input interrupts start it again. A board without the zone
- * gets no stop, and one warning.
+ * battery,temp_high_recovery_normal). A board may stop sooner, with its own
+ * <stop resume> in maxim,battery-hot-stop-millicelsius (never above 50.0 C),
+ * and stop in the cold as well with maxim,battery-cold-stop-millicelsius:
+ * at or below its first value, again from its second. Charging stops through
+ * CHG_EN only: the input keeps running the phone. Looked at every 10 s while
+ * an input is online; the input interrupts start it again. A board without
+ * the zone gets no stop, and one warning.
  */
 static void max77705_temp_work(struct work_struct *work)
 {
 	struct max77705_charger_data *chg =
 		container_of(to_delayed_work(work), struct max77705_charger_data, temp_work);
 	int stop_mc = MAX77705_BAT_STOP_MC, resume_mc = MAX77705_BAT_RESUME_MC;
+	int cold_mc = INT_MIN, warm_mc = INT_MIN;
+	bool was_stopped = chg->bat_hot || chg->bat_cold;
 	unsigned int ok;
+	u32 t[2];
 	int mc;
 
 	if (READ_ONCE(chg->unbinding) ||
@@ -762,8 +772,18 @@ static void max77705_temp_work(struct work_struct *work)
 	    !(ok & (MAX77705_CHGIN_OK | MAX77705_WCIN_OK)))
 		return;
 
+	if (!device_property_read_u32_array(chg->dev, "maxim,battery-hot-stop-millicelsius",
+					    t, 2) && t[1] < t[0]) {
+		stop_mc = min_t(int, t[0], MAX77705_BAT_STOP_MC);
+		resume_mc = t[1];
+	}
+	if (!device_property_read_u32_array(chg->dev, "maxim,battery-cold-stop-millicelsius",
+					    t, 2) && t[1] > t[0]) {
+		cold_mc = t[0];
+		warm_mc = t[1];
+	}
 	if (test_stop_mc > 0)
-		stop_mc = min(test_stop_mc, MAX77705_BAT_STOP_MC);
+		stop_mc = min(test_stop_mc, stop_mc);
 	resume_mc = min(test_resume_mc > 0 ? test_resume_mc : resume_mc,
 			stop_mc - MAX77705_BAT_MIN_HYST_MC);
 
@@ -772,18 +792,33 @@ static void max77705_temp_work(struct work_struct *work)
 		    ++chg->zone_misses == MAX77705_BAT_ZONE_TRIES)
 			dev_warn(chg->dev, "no %s thermal zone: charging does not stop on a hot battery\n",
 				 MAX77705_BAT_ZONE);
-	} else if (!chg->bat_hot && mc >= stop_mc) {
-		chg->bat_hot = true;
-		max77705_charger_disable(chg);
-		dev_warn(chg->dev, "battery at %d.%d degC: charging stopped until %d.%d degC\n",
-			 mc / 1000, mc % 1000 / 100, resume_mc / 1000, resume_mc % 1000 / 100);
-		power_supply_changed(chg->psy_chg);
-	} else if (chg->bat_hot && mc <= resume_mc) {
-		chg->bat_hot = false;
-		max77705_charger_enable(chg);
-		dev_info(chg->dev, "battery back at %d.%d degC: charging again\n",
-			 mc / 1000, mc % 1000 / 100);
-		power_supply_changed(chg->psy_chg);
+	} else {
+		if (!chg->bat_hot && mc >= stop_mc) {
+			chg->bat_hot = true;
+			dev_warn(chg->dev, "battery at %d.%d degC: charging stopped until %d.%d degC\n",
+				 mc / 1000, mc % 1000 / 100,
+				 resume_mc / 1000, resume_mc % 1000 / 100);
+		} else if (chg->bat_hot && mc <= resume_mc) {
+			chg->bat_hot = false;
+		}
+		if (!chg->bat_cold && cold_mc != INT_MIN && mc <= cold_mc) {
+			chg->bat_cold = true;
+			dev_warn(chg->dev, "battery at %d.%d degC: charging stopped until %d.%d degC\n",
+				 mc / 1000, abs(mc % 1000) / 100,
+				 warm_mc / 1000, warm_mc % 1000 / 100);
+		} else if (chg->bat_cold && (cold_mc == INT_MIN || mc >= warm_mc)) {
+			chg->bat_cold = false;
+		}
+
+		if (!was_stopped && (chg->bat_hot || chg->bat_cold)) {
+			max77705_charger_disable(chg);
+			power_supply_changed(chg->psy_chg);
+		} else if (was_stopped && !chg->bat_hot && !chg->bat_cold) {
+			max77705_charger_enable(chg);
+			dev_info(chg->dev, "battery back at %d.%d degC: charging again\n",
+				 mc / 1000, abs(mc % 1000) / 100);
+			power_supply_changed(chg->psy_chg);
+		}
 	}
 
 	queue_delayed_work(chg->wqueue, &chg->temp_work,
@@ -905,6 +940,7 @@ static int max77705_charger_initialize(struct max77705_charger_data *chg)
 {
 	struct power_supply_battery_info *info;
 	struct regmap *regmap = chg->regmap;
+	u32 ocp_ua;
 	int err;
 
 	err = power_supply_get_battery_info(chg->psy_chg, &info);
@@ -950,20 +986,34 @@ static int max77705_charger_initialize(struct max77705_charger_data *chg)
 		goto err;
 
 	/*
-	 * BAT to SYS OCP off, as the S20 FE's stock device tree sets it
+	 * BAT to SYS OCP. A board that names its stock threshold gets it, with
+	 * the chip's own 6 ms debounce: the Galaxy S9's kernel sets 5.6 A
+	 * (battery,chg_ocp_current absent: its driver's default of 5600 mA).
+	 * Otherwise off, as the S20 FE's stock device tree sets it
 	 * (battery,chg_ocp_current = <0>, chg_ocp_dtc = <100>). At 4.8 A with
 	 * the 6 ms default, a load spike (every core, the GPU, the speaker)
-	 * trips it: the BATFET opens, the phone loses power at once and stays
-	 * off until a charger is plugged in.
+	 * trips it there: the BATFET opens, the phone loses power at once and
+	 * stays off until a charger is plugged in.
 	 */
-	err = regmap_field_write(chg->rfield[MAX77705_REG_B2SOVRC], MAX77705_B2SOVRC_DISABLE);
-	if (err)
-		goto err;
+	if (!device_property_read_u32(chg->dev, "maxim,bat-to-sys-ocp-microamp", &ocp_ua)) {
+		/* 4.6 A is code 7, then 200 mA a step up to 6.2 A (code 15) */
+		ocp_ua = clamp_val(ocp_ua, 4600000, 6200000);
+		err = regmap_field_write(chg->rfield[MAX77705_REG_B2SOVRC],
+					 7 + (ocp_ua - 4600000) / 200000);
+		if (err)
+			goto err;
+	} else {
+		err = regmap_field_write(chg->rfield[MAX77705_REG_B2SOVRC],
+					 MAX77705_B2SOVRC_DISABLE);
+		if (err)
+			goto err;
 
-	err = regmap_update_bits(regmap, MAX77705_CHG_REG_CNFG_06,
-				 MAX77705_B2SOVRC_DTC_100MS, MAX77705_B2SOVRC_DTC_100MS);
-	if (err)
-		goto err;
+		err = regmap_update_bits(regmap, MAX77705_CHG_REG_CNFG_06,
+					 MAX77705_B2SOVRC_DTC_100MS,
+					 MAX77705_B2SOVRC_DTC_100MS);
+		if (err)
+			goto err;
+	}
 
 	/* top off current 150mA */
 	/* top off timer 30min */

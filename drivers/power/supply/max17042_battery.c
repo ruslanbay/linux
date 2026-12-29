@@ -14,14 +14,19 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/i2c.h>
+#include <linux/ktime.h>
+#include <linux/mutex.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/power_supply.h>
+#include <linux/property.h>
 #include <linux/power/max17042_battery.h>
 #include <linux/of.h>
 #include <linux/regmap.h>
+#include <linux/thermal.h>
+#include <linux/workqueue.h>
 
 /* Status register bits */
 #define STATUS_POR_BIT         (1 << 1)
@@ -39,6 +44,20 @@
 /* Interrupt mask bits */
 #define CFG_ALRT_BIT_ENBL	(1 << 2)
 #define CFG2_DSOCI_BIT_ENBL	(1 << 7)
+
+/* Config: the temperature comes from the host, through TEMP */
+#define CFG_TEX_BIT		(1 << 8)
+
+/*
+ * Where the host's temperature comes from on the phones with a MAX77705: the
+ * battery thermistor on the SoC's ADC, as the charger reads it too.
+ */
+#define MAX17042_HOST_TEMP_ZONE		"battery-thermal"
+#define MAX17042_HOST_TEMP_MS		10000
+#define MAX17042_HOST_TEMP_TRIES	6	/* a minute before saying it is missing */
+
+/* Samsung's battery poll, at which its shown capacity moves by 1 % at most */
+#define MAX17042_CAP_STEP_MS		30000
 
 #define VFSOC0_LOCK		0x0000
 #define VFSOC0_UNLOCK		0x0080
@@ -79,6 +98,13 @@ struct max17042_chip {
 	int    vmax;	/* in millivolts */
 	int    temp_min;	/* in tenths of degree Celsius */
 	int    temp_max;	/* in tenths of degree Celsius */
+	struct delayed_work temp_work;
+	bool   host_temp;
+	int    temp_misses;
+	bool   smooth_capacity;
+	struct mutex cap_lock;
+	int    cap_shown;	/* -1 until the first read */
+	u64    cap_at;		/* boot time of the last step, in ms */
 };
 
 static enum power_supply_property max17042_battery_props[] = {
@@ -277,6 +303,57 @@ health_error:
 	return ret;
 }
 
+/* as Samsung's is_charging: the charger is charging, whatever the current */
+static bool max17042_charging(struct max17042_chip *chip)
+{
+	union power_supply_propval val;
+	int status;
+
+	if (!power_supply_get_property_from_supplier(chip->battery,
+						     POWER_SUPPLY_PROP_STATUS, &val))
+		return val.intval == POWER_SUPPLY_STATUS_CHARGING ||
+		       val.intval == POWER_SUPPLY_STATUS_FULL;
+
+	return !max17042_get_status(chip, &status) &&
+	       (status == POWER_SUPPLY_STATUS_CHARGING ||
+		status == POWER_SUPPLY_STATUS_FULL);
+}
+
+/*
+ * Samsung's ATOMIC and SKIP_ABNORMAL capacity rules (its gauge's
+ * capacity_calculation_type) at its 30 s battery poll: the capacity shown
+ * moves toward RepSOC by at most 1 % every 30 s, and never up while the
+ * battery is not charging. The time counts from the boot clock, asleep too,
+ * so whatever reads the capacity, and however seldom, sees the same: after a
+ * long sleep RepSOC as it is. The first read takes RepSOC as it is.
+ */
+static int max17042_smooth_capacity(struct max17042_chip *chip, int soc)
+{
+	u64 now = ktime_to_ms(ktime_get_boottime());
+	int steps;
+
+	soc = clamp(soc, 0, 100);
+
+	mutex_lock(&chip->cap_lock);
+	if (chip->cap_shown < 0) {
+		chip->cap_shown = soc;
+		chip->cap_at = now;
+	} else if (soc < chip->cap_shown ||
+		   (soc > chip->cap_shown && max17042_charging(chip))) {
+		steps = min_t(u64, div_u64(now - chip->cap_at, MAX17042_CAP_STEP_MS),
+			      abs(soc - chip->cap_shown));
+		chip->cap_shown += soc < chip->cap_shown ? -steps : steps;
+		chip->cap_at += (u64)steps * MAX17042_CAP_STEP_MS;
+	} else {
+		/* nothing to move toward, or a rise while not charging */
+		chip->cap_at = now;
+	}
+	soc = chip->cap_shown;
+	mutex_unlock(&chip->cap_lock);
+
+	return soc;
+}
+
 static int max17042_get_property(struct power_supply *psy,
 			    enum power_supply_property psp,
 			    union power_supply_propval *val)
@@ -372,6 +449,8 @@ static int max17042_get_property(struct power_supply *psy,
 			return ret;
 
 		val->intval = data >> 8;
+		if (chip->smooth_capacity)
+			val->intval = max17042_smooth_capacity(chip, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 		ret = regmap_read(map, MAX17042_DesignCap, &data);
@@ -1018,6 +1097,39 @@ static irqreturn_t max17042_thread_handler(int id, void *dev)
 	return IRQ_HANDLED;
 }
 
+/*
+ * With Config.TEX set the gauge measures no temperature: it runs its model,
+ * the cell's resistance and the charge left before VEmpty at the present
+ * load, on the last one written to TEMP. Samsung's driver writes the battery
+ * thermistor's there on every battery poll; without that the gauge keeps the
+ * boot chain's temperature for the whole boot, however warm the battery gets.
+ * Write it every 10 s while awake.
+ */
+static void max17042_host_temp_work(struct work_struct *work)
+{
+	struct max17042_chip *chip = container_of(to_delayed_work(work),
+						  struct max17042_chip, temp_work);
+	struct thermal_zone_device *tz;
+	int mc, ret;
+
+	tz = thermal_zone_get_zone_by_name(MAX17042_HOST_TEMP_ZONE);
+	ret = IS_ERR(tz) ? PTR_ERR(tz) : thermal_zone_get_temp(tz, &mc);
+	if (ret) {
+		if (chip->temp_misses < MAX17042_HOST_TEMP_TRIES &&
+		    ++chip->temp_misses == MAX17042_HOST_TEMP_TRIES)
+			dev_warn(chip->dev, "no %s thermal zone: the gauge keeps the boot chain's temperature\n",
+				 MAX17042_HOST_TEMP_ZONE);
+	} else {
+		/* signed, in 1/256 degC */
+		mc = clamp(mc, -40000, 90000);
+		regmap_write(chip->regmap, MAX17042_TEMP,
+			     (u16)DIV_ROUND_CLOSEST(mc * 256, 1000));
+	}
+
+	queue_delayed_work(system_freezable_wq, &chip->temp_work,
+			   msecs_to_jiffies(MAX17042_HOST_TEMP_MS));
+}
+
 static void max17042_init_worker(struct work_struct *work)
 {
 	struct max17042_chip *chip = container_of(work,
@@ -1203,6 +1315,12 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 		use_default_config = true;
 	}
 
+	chip->smooth_capacity = device_property_read_bool(dev, "maxim,smooth-capacity");
+	chip->cap_shown = -1;
+	ret = devm_mutex_init(dev, &chip->cap_lock);
+	if (ret)
+		return ret;
+
 	dev_set_drvdata(dev, chip);
 	psy_cfg.drv_data = chip;
 	psy_cfg.fwnode = dev_fwnode(dev);
@@ -1259,6 +1377,21 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 	 */
 	if (of_device_is_compatible(dev->of_node, "maxim,max77705-battery"))
 		regmap_write(chip->regmap, MAX17055_IAlrtTh, 0x7f80);
+
+	/*
+	 * Samsung's boot chain sets TEX on the MAX77705's gauge, whose battery
+	 * thermistor is the SoC's: give it that temperature, as stock does, on
+	 * a board that asks for it.
+	 */
+	if (device_property_read_bool(dev, "maxim,feed-battery-temp") &&
+	    !regmap_read(chip->regmap, MAX17042_CONFIG, &val) && (val & CFG_TEX_BIT)) {
+		ret = devm_delayed_work_autocancel(dev, &chip->temp_work,
+						   max17042_host_temp_work);
+		if (ret)
+			return ret;
+		chip->host_temp = true;
+		queue_delayed_work(system_freezable_wq, &chip->temp_work, 0);
+	}
 
 	if (irq) {
 		unsigned int flags = IRQF_ONESHOT | IRQF_SHARED | IRQF_PROBE_SHARED;
@@ -1365,6 +1498,10 @@ static int max17042_resume(struct device *dev)
 		/* re-arm runtime SOC alerts */
 		max17042_enable_soc_alerts(chip);
 	}
+
+	/* the battery may have warmed or cooled while asleep */
+	if (chip->host_temp)
+		mod_delayed_work(system_freezable_wq, &chip->temp_work, 0);
 
 	return 0;
 }

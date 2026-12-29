@@ -12,6 +12,16 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/sound/madera.h>
 #include <dt-bindings/thermal/thermal.h>
+#include <dt-bindings/usb/pd.h>
+
+/* the stock NTC table (battery, charger and USB thermistors alike): mC, ADC code */
+#define STARLTE_NTC_TABLE \
+	(-20000) 3676 (-15000) 3564 (-10000) 3446 (-5000) 3294 \
+	(0) 3116 (5000) 2924 (10000) 2702 (15000) 2476 \
+	(20000) 2239 (25000) 2007 (30000) 1769 (35000) 1554 \
+	(40000) 1361 (45000) 1210 (50000) 1013 (55000) 864 \
+	(60000) 737 (65000) 626 (70000) 535 (75000) 451 \
+	(80000) 385 (85000) 327 (90000) 275
 
 / {
 	model = "Samsung Galaxy S9 (SM-G960F)";
@@ -95,6 +105,8 @@
 				     <0x10402018>,	/* GATE_CLK_PERIC0_USI03_USI (touch) */
 				     <0x1a2420bc>,	/* GATE_CLKCMU_PERIC0_IP (CMU top) */
 				     <0x104020dc>,	/* USI03_USI IPCLK port */
+				     <0x104020e0>,	/* USI03_USI PCLK port */
+				     <0x14202018>,	/* ADC_CMGP PCLK_S0 gate (the NTCs) */
 				     <0x1420201c>,	/* ADC_CMGP PCLK_S1 gate */
 				     <0x1a2420c0>,	/* GATE_CLKCMU_PERIC1_BUS (CMU top) */
 				     <0x1a2420c4>,	/* GATE_CLKCMU_PERIC1_IP (CMU top) */
@@ -105,8 +117,7 @@
 				     <0x10802050>,	/* GATE_CLK_PERIC1_USI_I2C (the expander) */
 				     <0x108020a8>,	/* RSTNSYNC_CLK_PERIC1_USI10_I2C */
 				     <0x1080210c>,	/* USI10_I2C IPCLK port */
-				     <0x10802110>,	/* USI10_I2C PCLK port */
-				     <0x104020e0>;	/* USI03_USI PCLK port */
+				     <0x10802110>;	/* USI10_I2C PCLK port */
 		/*
 		 * Cluster 1's watchdog, armed first thing (the S9+ port's way): the
 		 * shim stops both, and a hang before userspace (a PCIe bring-up
@@ -136,6 +147,18 @@
 	};
 
 	/*
+	 * 3000 mAh. Stock floats at 4.35 V (battery,chg_float_voltage); the
+	 * charger driver programs voltage-max-design as its float voltage, and
+	 * 4.2 V (~85-90 % shown when full, the fuel gauge's own RepSOC) is
+	 * kept on purpose, as on the S20 FE: the owner's choice, 2026-12-24.
+	 */
+	battery: battery {
+		compatible = "simple-battery";
+		voltage-max-design-microvolt = <4200000>;
+		charge-full-design-microamp-hours = <3000000>;
+	};
+
+	/*
 	 * The vibrator's supply: stock's motor-boost-en (gpg1-7), which stock
 	 * holds high while awake and low in sleep. S-Boot leaves it high.
 	 */
@@ -148,6 +171,42 @@
 		enable-active-high;
 		pinctrl-0 = <&motor_boost_en>;
 		pinctrl-names = "default";
+	};
+
+	/*
+	 * The CMGP ADC's clock: OSCCLK through its own divider, which S-Boot
+	 * leaves set. Its two gates are opened by the clock-gates node.
+	 */
+	adc_clk: clock-adc {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
+		clock-output-names = "cmgp_adc";
+	};
+
+	/* the stock thermistors: battery,thermal_source, chg_ and usb_thermal_source */
+	battery_ntc: thermal-sensor-battery {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&adc 4>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = <STARLTE_NTC_TABLE>;
+	};
+
+	charger_ntc: thermal-sensor-charger {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&adc 3>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = <STARLTE_NTC_TABLE>;
+	};
+
+	usb_ntc: thermal-sensor-usb {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&adc 1>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = <STARLTE_NTC_TABLE>;
 	};
 
 	/* the UFS clocks S-Boot leaves running (it loaded the boot image over UFS) */
@@ -509,6 +568,14 @@
 		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
 	};
+
+	/* the MAX77705's interrupt (stock max77705-irq: gpa1-6, no pull) */
+	pmic_int: pmic-int-pins {
+		samsung,pins = "gpa1-6";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
 };
 
 &pmu_system_controller {
@@ -608,15 +675,82 @@
 		pinctrl-0 = <&hsi2c40_bus>;
 
 		/*
-		 * The Type-C MCU inside the MAX77705. Samsung's kernels reset it
-		 * at shutdown, which leaves its D+/D- switches open (0x3f); its
-		 * downstream driver sends CONTROL1 = 0x09 (to the AP) on a USB
-		 * attach, and this does the same.
+		 * The Type-C MCU inside the MAX77705: the charger's input and
+		 * charge current from the PD contract, Rp current or BC1.2 type,
+		 * and the D+/D- switches. Samsung's kernels reset the MCU at shutdown,
+		 * which leaves the switches open (0x3f); its downstream driver
+		 * sends CONTROL1 = 0x09 (to the AP) on a USB attach, and opens
+		 * them for a dedicated charger, and this does the same.
+		 *
+		 * All limits are stock's (battery node, cable-info): charge
+		 * 2100 mA at 5 V (TA), 2150 mA above (9V_TA); input / charge
+		 * 475 / 550 mA (USB), 1500 / 1500 mA (CDP, Rp 1.5 A), 1800 /
+		 * 2100 mA (TA); the charger thermistor's
+		 * 46.0 C (back at 44.0 C) limit to 1000 / 1250 mA above 5 V. The
+		 * battery zones are stricter than stock's swelling steps: none
+		 * at or below 5.0 C (back from 10.0 C), 700 mA to 15.0 C (back
+		 * from 20.0 C), none from 41.0 C (back at 39.0 C); the charger
+		 * stops at the same edges.
+		 *
+		 * PD: stock's 15 W, 9 V at most (9 V / 1670 mA). No AFC or QC
+		 * 2.0 request yet, until the owner has tried a Samsung fast
+		 * charger (then stock's 9 V there too: 1650 mA in, 2150 mA
+		 * charge).
+		 *
+		 * Polled every 2 s, as s9p-max77705-muic was, and without the
+		 * PMIC's interrupt (<&max77705 3>): USB data, the bring-up's ssh,
+		 * must not wait for pmic@66 to probe.
 		 */
-		muic@25 {
-			compatible = "samsung,s9p-max77705-muic";
+		usbc@25 {
+			compatible = "maxim,max77705-usbc";
 			reg = <0x25>;
+			maxim,charge-current-microamp = <2100000 2150000>;
+			maxim,bc12-input-current-microamp = <475000 1500000 1800000>;
+			maxim,bc12-charge-current-microamp = <550000 1500000 2100000>;
+			maxim,battery-temp-zones = <0 0 0>,
+						   <51 49 700000>,
+						   <151 49 2150000>,
+						   <410 19 0>;
+			maxim,charger-temp-limit = <460 440 1000000 1250000>;
+			maxim,usb-dpdm-switch;
+
+			connector {
+				compatible = "usb-c-connector";
+				power-role = "dual";
+				data-role = "dual";
+				try-power-role = "sink";
+				op-sink-microwatt = <15000000>;
+				sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)
+					     PDO_FIXED(9000, 1670, 0)>;
+			};
 		};
+
+		fuel-gauge@36 {
+			compatible = "maxim,max77705-battery";
+			reg = <0x36>;
+			power-supplies = <&max77705_charger>;
+			/* fuelgauge,fg_resistor = 2: 5 mOhm, as on the S20 FE and the S10e */
+			shunt-resistor-micro-ohms = <5000>;
+			interrupt-parent = <&max77705>;
+			interrupts = <2>;
+			/*
+			 * Stock's battery,thermal_source is the ADC: S-Boot sets
+			 * TEX and stock writes the battery thermistor into TEMP.
+			 * Its capacity_calculation_type 0x1c shows RepSOC 1 % a
+			 * poll at most, never up while not charging.
+			 */
+			maxim,feed-battery-temp;
+			maxim,smooth-capacity;
+		};
+
+		max77705: pmic@66 {
+			compatible = "maxim,max77705";
+			reg = <0x66>;
+			interrupts-extended = <&gpa1 6 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			pinctrl-0 = <&pmic_int>;
+			pinctrl-names = "default";
 
 			/*
 			 * The linear vibrator, driven at PWM / 128 (MCONFIG 0x82 at
@@ -631,6 +765,26 @@
 				haptic-supply = <&vdd_motor>;
 				pwms = <&pwm 1 49000 0>;
 			};
+		};
+
+		/*
+		 * Float from the battery node (4.2 V). BAT to SYS overcurrent at
+		 * stock's 5.6 A (battery,chg_ocp_current absent: its driver's
+		 * default). Wireless input: the driver's 820 mA, below stock's
+		 * 900 mA.
+		 */
+		max77705_charger: charger@69 {
+			compatible = "maxim,max77705-charger";
+			reg = <0x69>;
+			monitored-battery = <&battery>;
+			maxim,bat-to-sys-ocp-microamp = <5600000>;
+			maxim,battery-hot-stop-millicelsius = <41000 39000>;
+			maxim,battery-cold-stop-millicelsius = <5000 10000>;
+			interrupt-parent = <&max77705>;
+			interrupts = <0>;
+		};
+	};
+
 	/*
 	 * PERIC1 USI10 as HSI2C (stock hsi2c@10920000, SPI 436, 100 kHz): the
 	 * S2MPB02 camera PMIC. Its regulators are stock's nodes for the rails
@@ -743,6 +897,14 @@
 		};
 	};
 
+	/* the CMGP ADC (stock adc@14230000, exynos-adc-v3: the 990's layout) */
+	adc: adc@14230000 {
+		compatible = "samsung,exynos990-adc";
+		reg = <0x14230000 0x100>;
+		interrupts = <GIC_SPI 8 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&adc_clk>;
+		clock-names = "adc";
+		#io-channel-cells = <1>;
 	};
 
 	/*
@@ -1168,6 +1330,28 @@
 						<&cpu3 9 9>;
 				};
 			};
+		};
+
+		/*
+		 * The stock thermistors, to be read by the charger and
+		 * max77705-usbc for their limits; no trips of their own yet.
+		 */
+		battery-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&battery_ntc>;
+		};
+
+		charger-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&charger_ntc>;
+		};
+
+		usb-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&usb_ntc>;
 		};
 
 		gpu-thermal {
