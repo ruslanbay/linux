@@ -67,6 +67,30 @@
 		s9p,pll-enable = <0x1a240220>;		/* PLL_CON0_PLL_SHARED2 */
 	};
 
+	/* the UFS clocks S-Boot leaves running (it loaded the boot image over UFS) */
+	ufs_clk_hci: clock-ufs-hci {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <166500000>;
+		clock-output-names = "GATE_UFS_EMBD";
+	};
+
+	ufs_clk_unipro: clock-ufs-unipro {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <166500000>;
+		clock-output-names = "UFS_EMBD";
+	};
+
+	/* S-Boot's fixedregulator@0 "ufs-vcc": gpd0-2, active high, on at boot */
+	ufs_vcc: regulator-ufs-vcc {
+		compatible = "regulator-fixed";
+		regulator-name = "ufs-vcc";
+		gpio = <&gpd0 2 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+	};
+
 	hsi2c_clk_stub: clock-hsi2c-stub {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -210,6 +234,20 @@
 	clock-frequency = <26000000>;
 };
 
+&pinctrl_fsys0 {
+	ufs_rst_n: ufs-rst-n-pins {
+		samsung,pins = "gpf0-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+	};
+
+	ufs_refclk_out: ufs-refclk-out-pins {
+		samsung,pins = "gpf0-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+	};
+};
+
 &pinctrl_cmgp {
 	hsi2c40_bus: hsi2c40-bus-pins {
 		samsung,pins = "gpm14-0", "gpm15-0";
@@ -301,5 +339,40 @@
 			compatible = "samsung,s9p-max77705-muic";
 			reg = <0x25>;
 		};
+	};
+};
+
+/*
+ * UFS 2.1 (2 lanes, HS gear 3), as S-Boot's ufs@0x11120000 and SheroAbi's S9+ port describe it.
+ * The protector window is 0x300 (its region registers at 0x200..0x20c are programmed directly).
+ */
+&soc {
+	sysreg_fsys0: syscon@11010000 {
+		compatible = "samsung,exynos9810-fsys0-sysreg", "syscon";
+		reg = <0x11010000 0x1000>;
+	};
+
+	ufs: ufs@11120000 {
+		compatible = "samsung,exynos9810-ufs";
+		reg = <0x11120000 0x200>,	/* standard HCI */
+		      <0x11121100 0x200>,	/* vendor specific HCI */
+		      <0x11110000 0x8000>,	/* UNIPRO */
+		      <0x11130000 0x300>,	/* UFS protector */
+		      <0x11124000 0x800>;	/* PHY (PMA) */
+		reg-names = "hci", "vs_hci", "unipro", "ufsp", "pma";
+		interrupts = <GIC_SPI 242 IRQ_TYPE_LEVEL_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ufs_rst_n &ufs_refclk_out>;
+		vcc-supply = <&ufs_vcc>;
+		clocks = <&ufs_clk_hci>, <&ufs_clk_unipro>;
+		clock-names = "GATE_UFS_EMBD", "UFS_EMBD";
+		/* "present, not scaled": without it ufshcd builds no clock list */
+		freq-table-hz = <0 0>, <0 0>;
+		samsung,pmu-syscon = <&pmu_system_controller 0x724>;	/* UFS_PHY_CONTROL */
+		samsung,sysreg = <&sysreg_fsys0 0x700 0x300 0x300>;	/* IO coherency */
+		hw-rev = <5>;
+		samsung,pmd-attr-lane = /bits/ 8 <2>;
+		samsung,pmd-attr-gear = /bits/ 8 <3>;
+		dma-coherent;
 	};
 };
