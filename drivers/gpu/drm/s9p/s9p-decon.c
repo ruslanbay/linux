@@ -43,28 +43,44 @@
  * with Panfrost through kmsro.
  */
 #include <linux/aperture.h>
+#include <linux/backlight.h>
+#include <linux/bitfield.h>
+#include <linux/cleanup.h>
+#include <linux/ktime.h>
+#include <linux/mutex.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/unaligned.h>
+#include <linux/wait.h>
 
 #include <drm/clients/drm_client_setup.h>
+#include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_bridge.h>
+#include <drm/drm_bridge_connector.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_drv.h>
 #include <linux/delay.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
+#include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_mipi_dsi.h>
 #include <drm/drm_module.h>
+#include <drm/drm_prime.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
 #include <linux/iopoll.h>
+#include <linux/of.h>
+#include <video/mipi_display.h>
 
 #define DRIVER_NAME "exynos"
 
@@ -80,6 +96,8 @@
 #define  DECON_FRAME_DONE_INT_PEND	BIT(13)
 #define  DECON_EXTRA_INT_PEND		BIT(4)
 #define DECON_EXTRA_INTERRUPT_PENDING	0x0050
+#define DECON_GLOBAL_CONTROL		0x0000
+#define  DECON_GLOBAL_IDLE_STATUS	BIT(5)
 #define DECON_SHADOW_REG_UPDATE_REQ	0x0060
 #define  DECON_SHADOW_REQ_GLOBAL	BIT(31)
 #define  DECON_SHADOW_REQ_WIN(win)	BIT(win)
@@ -122,23 +140,21 @@
 
 /*
  * DSIM0 (0x16080000), the MIPI host the bootloader configured and left
- * running. The driver never reconfigures it; it only pushes single DCS
- * short writes through the packet FIFO, which is what turns the panel's
- * emission off and on. Layout from the vendor register header
- * (dpu_9810/regs-dsim.h).
+ * running. The driver never reconfigures its link; it only sends the panel
+ * commands through its packet FIFOs (s9p_dsim_send()). Layout from the
+ * vendor register header (dpu_9810/regs-dsim.h): the payload FIFO takes 32
+ * bits a write, the header FIFO the data type in bits 7:0 and the two data
+ * bytes (or the word count) in bits 23:8, and bit 24 asks for a bus
+ * turnaround, which a write does not.
  */
 #define DSIM_PHYS			0x16080000
 #define DSIM_INTSRC			0x0050
 #define  DSIM_INTSRC_PH_FIFO_EMPTY	BIT(28)
 #define DSIM_PKTHDR			0x0058
-#define  DSIM_PKTHDR_ID(x)		((x) << 0)
-#define  DSIM_PKTHDR_DATA0(x)		((x) << 8)
-#define  DSIM_PKTHDR_DATA1(x)		((x) << 16)
-#define MIPI_DCS_SHORT_WRITE		0x05
-#define MIPI_DCS_ENTER_SLEEP_MODE	0x10
-#define MIPI_DCS_EXIT_SLEEP_MODE	0x11
-#define MIPI_DCS_SET_DISPLAY_OFF	0x28
-#define MIPI_DCS_SET_DISPLAY_ON		0x29
+#define  DSIM_PKTHDR_DATA		GENMASK(23, 0)
+#define DSIM_PAYLOAD			0x005c
+#define DSIM_FIFOCTRL			0x0068
+#define  DSIM_FIFOCTRL_EMPTY_PH_SFR	BIT(10)
 
 /*
  * DCS timing from the MIPI DCS specification, which every Samsung AMOLED
@@ -178,6 +194,179 @@ MODULE_PARM_DESC(panel_sleep, "also put the panel into sleep mode when blanking"
 #define PANEL_W				1440
 #define PANEL_H				2960
 
+#define DECON_SCALED_SIZE_CONTROL_0	0x00a0
+#define DECON_OUTFIFO_SIZE_CONTROL_0	0x0120
+#define DECON_BLENDER_BG_IMAGE_SIZE_0	0x0200
+#define DECON_DATA_PATH_CONTROL_2	0x0230
+#define DPP_IMG_SIZE			0x0018
+
+/* the S6E3HA8's test key levels (s9p_test_key) */
+#define S9P_KEY_LEVELS			3
+
+/*
+ * FHD+ (the S9's resolution, as the owner chose it 12-23): the picture is
+ * 1080x2220, and the S6E3HA8 scales it up to its 1440x2960 itself. Stock
+ * calls the panel's resolutions DSU modes and switches between them in
+ * set_dsu_config() (dpu_9810/dsu.c); its "Screen resolution" setting picks
+ * mode 2, FHD+. Here the switch is made once, at probe, before the DRM
+ * device exists (s9p_set_dsu_config()), and only from exactly what S-Boot
+ * leaves for mode 1: a bootloader that set anything else keeps its mode.
+ */
+static bool s9p_fhd = true;
+module_param_named(fhd, s9p_fhd, bool, 0444);
+MODULE_PARM_DESC(fhd, "1080x2220 (FHD+), scaled up by the panel; 0 keeps the bootloader's 1440x2960");
+
+/* the two DSU modes used here, as indexes into the tables below */
+enum s9p_dsu {
+	S9P_DSU_WQHD,		/* stock's DSU_MODE_1, 1440x2960 */
+	S9P_DSU_FHD,		/* stock's DSU_MODE_2, 1080x2220 */
+	S9P_DSU_MODES
+};
+
+static const struct {
+	unsigned int w, h;
+} s9p_dsu_size[S9P_DSU_MODES] = {
+	[S9P_DSU_WQHD] = { 1440, 2960 },
+	[S9P_DSU_FHD] = { 1080, 2220 },
+};
+
+/* Registers, from stock's regs-decon.h and regs-dsim.h */
+#define DECON_OUTFIFO_SIZE_CONTROL_1	0x0124
+#define DECON_OUTFIFO_SIZE_CONTROL_2	0x0128
+#define  DECON_COMP_OUTIF_PATH		GENMASK(7, 0)
+#define  DECON_DPATH_DSCC_DSCENC01_OUTFIFO01_DSIMIF0	0x0b1
+#define DECON_DSC(n)			(0x4000 + 0x1000 * (n))	/* DSC0/1_OFFSET */
+#define DSIM_NUM_OF_TRANSFER		0x0030
+#define DSIM_UNDERRUN_CTRL		0x0034
+#define DSIM_THRESHOLD			0x0038
+#define DSIM_RESOL			0x003c
+#define DSIM_SLICE01			0x0078
+#define DPP0_PHYS			0x16021000	/* channel 0's DPP (G0) */
+
+/* one register field and its value in each mode */
+struct s9p_dsu_field {
+	u16 reg;
+	u32 mask;
+	u32 val[S9P_DSU_MODES];
+};
+
+#define S9P_HW(h, w)			((h) << 16 | (w))
+
+/*
+ * DECON0, as decon_reg_set_dsu() sets it with two DSC encoders: the
+ * blender's and the scaled size, and the output FIFOs, whose width is the
+ * compressed one, CEIL(slice width / 6) * 2 (decon_reg_config_data_path_size()).
+ */
+static const struct s9p_dsu_field s9p_dsu_decon[] = {
+	{ DECON_BLENDER_BG_IMAGE_SIZE_0, 0x3fff3fff,
+	  { S9P_HW(2960, 1440), S9P_HW(2220, 1080) } },
+	{ DECON_SCALED_SIZE_CONTROL_0,   0x3fff3fff,
+	  { S9P_HW(2960, 1440), S9P_HW(2220, 1080) } },
+	{ DECON_OUTFIFO_SIZE_CONTROL_0,  0x3fff3fff,
+	  { S9P_HW(2960, 240), S9P_HW(2220, 180) } },
+	{ DECON_OUTFIFO_SIZE_CONTROL_1,  0x00003fff, { 240, 180 } },
+	{ DECON_OUTFIFO_SIZE_CONTROL_2,  0x3fff3fff,
+	  { S9P_HW(40, 240), S9P_HW(30, 180) } },
+};
+
+/*
+ * Each DSC encoder compresses one half of the picture as one slice, 720 or
+ * 540 pixels wide and 40 or 30 lines high (the stock DT's lcd_info). The
+ * values are what stock's dsc_calc_pps_info() works out for that, as
+ * dsc_reg_set_pps() writes them (with its fixed initial_dec_delay of 1B4h),
+ * and dsc_reg_init()'s remainder and groups per line; the masks are its
+ * fields'.
+ */
+static const struct s9p_dsu_field s9p_dsu_dsc[] = {
+	/* DSC_CONTROL3: remainder 3, groups per line (slice width + 2) / 3 */
+	{ 0x0c, 0x000033ff, { 3 << 12 | 240, 3 << 12 | 180 } },
+	/* PPS04-07: comp_cfg 30h, 8 bits a pixel, the picture's height */
+	{ 0x24, 0x3fffffff, { 0x3080u << 16 | 2960, 0x3080u << 16 | 2220 } },
+	/* PPS08-11: the encoder's picture width, the slice height */
+	{ 0x28, 0xffffffff, { S9P_HW(720, 40), S9P_HW(540, 30) } },
+	/* PPS12-15: the slice width, the chunk size */
+	{ 0x2c, 0xffffffff, { S9P_HW(720, 720), S9P_HW(540, 540) } },
+	/* PPS16-19: initial transmit and decode delay */
+	{ 0x30, 0x03ffffff, { S9P_HW(0x200, 0x1b4), S9P_HW(0x200, 0x1b4) } },
+	/* PPS20-23: initial scale value, scale increment interval */
+	{ 0x34, 0x003fffff, { S9P_HW(0x20, 0x046c), S9P_HW(0x20, 0x02e3) } },
+	/* PPS24-27: scale decrement interval, first line's BPG offset */
+	{ 0x38, 0x0fff001f, { S9P_HW(0x0a, 0x0c), S9P_HW(0x07, 0x0c) } },
+	/* PPS28-31: the other lines' and the slice's BPG offset */
+	{ 0x3c, 0xffffffff, { S9P_HW(0x0277, 0x01e9), S9P_HW(0x0350, 0x0364) } },
+	/* PPS32-35: initial and final offset */
+	{ 0x40, 0xffffffff, { S9P_HW(0x1800, 0x10f0), S9P_HW(0x1800, 0x10f0) } },
+};
+
+/*
+ * DSIM0, as dsim_reg_set_dsu() sets it for a compressed picture: a third of
+ * the width per line, as many transfers as lines, two slices. The underrun
+ * reference is S-Boot's own value for mode 1 and the stock DT's
+ * cmd_underrun_lp_ref for mode 2.
+ */
+static const struct s9p_dsu_field s9p_dsu_dsim[] = {
+	{ DSIM_NUM_OF_TRANSFER, 0x000fffff, { 2960, 2220 } },
+	{ DSIM_UNDERRUN_CTRL,   0x0000ffff, { 0x0bce, 0x14ef } },
+	{ DSIM_THRESHOLD,       0x0000ffff, { 1440 / 3, 1080 / 3 } },
+	{ DSIM_RESOL,           0x1fff1fff,
+	  { S9P_HW(2960, 1440 / 3), S9P_HW(2220, 1080 / 3) } },
+	{ DSIM_SLICE01,         0x1fff1fff,
+	  { S9P_HW(720, 720), S9P_HW(540, 540) } },
+};
+
+/*
+ * The panel's side: stock's star_a3_s0 tables for the DSC decoder's
+ * compression command (star_a3_s0_dsc_table, on), its PPS
+ * (star_a3_s0_pps_table, the rest of each row zero), the picture's column
+ * and page window (star_a3_s0_caset_table, _paset_table) and the scaler
+ * (star_a3_s0_scaler_table: off, or on at 1.78 times by area).
+ */
+static const u8 s9p_dsc_on[] = { 0x01 };
+
+static const u8 s9p_pps[S9P_DSU_MODES][128] = {
+	[S9P_DSU_WQHD] = {	/* DSU mode 1: 1440x2960, slices 720x40 */
+		0x11, 0x00, 0x00, 0x89, 0x30, 0x80, 0x0b, 0x90,
+		0x05, 0xa0, 0x00, 0x28, 0x02, 0xd0, 0x02, 0xd0,
+		0x02, 0x00, 0x02, 0x68, 0x00, 0x20, 0x04, 0x6c,
+		0x00, 0x0a, 0x00, 0x0c, 0x02, 0x77, 0x01, 0xe9,
+		0x18, 0x00, 0x10, 0xf0, 0x03, 0x0c, 0x20, 0x00,
+		0x06, 0x0b, 0x0b, 0x33, 0x0e, 0x1c, 0x2a, 0x38,
+		0x46, 0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7b,
+		0x7d, 0x7e, 0x01, 0x02, 0x01, 0x00, 0x09, 0x40,
+		0x09, 0xbe, 0x19, 0xfc, 0x19, 0xfa, 0x19, 0xf8,
+		0x1a, 0x38, 0x1a, 0x78, 0x1a, 0xb6, 0x2a, 0xf6,
+		0x2b, 0x34, 0x2b, 0x74, 0x3b, 0x74, 0x6b, 0xf4,
+	},
+	[S9P_DSU_FHD] = {	/* DSU mode 2: 1080x2220, slices 540x30 */
+		0x11, 0x00, 0x00, 0x89, 0x30, 0x80, 0x08, 0xac,
+		0x04, 0x38, 0x00, 0x1e, 0x02, 0x1c, 0x02, 0x1c,
+		0x02, 0x00, 0x02, 0x0e, 0x00, 0x20, 0x02, 0xe3,
+		0x00, 0x07, 0x00, 0x0c, 0x03, 0x50, 0x03, 0x64,
+		0x18, 0x00, 0x10, 0xf0, 0x03, 0x0c, 0x20, 0x00,
+		0x06, 0x0b, 0x0b, 0x33, 0x0e, 0x1c, 0x2a, 0x38,
+		0x46, 0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7b,
+		0x7d, 0x7e, 0x01, 0x02, 0x01, 0x00, 0x09, 0x40,
+		0x09, 0xbe, 0x19, 0xfc, 0x19, 0xfa, 0x19, 0xf8,
+		0x1a, 0x38, 0x1a, 0x78, 0x1a, 0xb6, 0x2a, 0xf6,
+		0x2b, 0x34, 0x2b, 0x74, 0x3b, 0x74, 0x6b, 0xf4,
+	},
+};
+
+static const u8 s9p_caset[S9P_DSU_MODES][5] = {
+	[S9P_DSU_WQHD] = { MIPI_DCS_SET_COLUMN_ADDRESS, 0x00, 0x00, 0x05, 0x9f },
+	[S9P_DSU_FHD] = { MIPI_DCS_SET_COLUMN_ADDRESS, 0x00, 0x00, 0x04, 0x37 },
+};
+
+static const u8 s9p_paset[S9P_DSU_MODES][5] = {
+	[S9P_DSU_WQHD] = { MIPI_DCS_SET_PAGE_ADDRESS, 0x00, 0x00, 0x0b, 0x8f },
+	[S9P_DSU_FHD] = { MIPI_DCS_SET_PAGE_ADDRESS, 0x00, 0x00, 0x08, 0xab },
+};
+
+static const u8 s9p_scaler[S9P_DSU_MODES][6] = {
+	[S9P_DSU_WQHD] = { 0xba, 0x01, 0x26, 0x08, 0x08, 0xf3 },
+	[S9P_DSU_FHD] = { 0xba, 0x02, 0x26, 0x08, 0x08, 0xf3 },
+};
+
 struct s9p_decon {
 	struct drm_device drm;
 	struct drm_simple_display_pipe pipe;
@@ -189,6 +378,9 @@ struct s9p_decon {
 	unsigned int win;		/* the window sboot left scanning */
 	unsigned int chan;		/* DPU_DMA channel behind that window */
 	unsigned int width, height;
+	unsigned int fetch_w;		/* the fetch channel's line, pixels */
+	enum s9p_dsu dsu;		/* the panel's resolution (FHD+) */
+	void __iomem *dpp_ch0;		/* channel 0's DPP, for its size */
 	bool command_mode;		/* stock DT psr_mode=2: TE-driven */
 	bool hw_trigger;		/* stock DT trig_mode=0 */
 	bool enabled;
@@ -197,9 +389,19 @@ struct s9p_decon {
 	u32 inherited_path1;
 	int irq_frame_start;
 	/* one all-black frame, for display-off (see s9p_decon_blank) */
-	void __iomem *dsim;		/* DSIM0, for DCS display off/on */
+	void __iomem *dsim;		/* DSIM0, for the panel's commands */
 	void *black_cpu;
 	dma_addr_t black_dma;
+	struct backlight_device *bl;	/* the panel's AOR (s9p_panel_bl_*) */
+	/*
+	 * Held for every flip and every panel command, and while the pipe
+	 * goes up or down: a command wants the frame trigger off (see
+	 * s9p_cmd_window_open()), a flip waits for a latch only the trigger
+	 * gives. Named after Samsung's dsim->cmd_lock.
+	 */
+	struct mutex cmd_lock;
+	/* how often each test key level is open, as stock's props.key[] */
+	unsigned int key_open[S9P_KEY_LEVELS + 1];
 };
 
 #define to_s9p_decon(x) container_of(x, struct s9p_decon, drm)
@@ -343,51 +545,621 @@ static void s9p_decon_disable_vblank(struct drm_simple_display_pipe *pipe)
 				false);
 }
 
+/* -------------------------------------------------------- panel commands */
+
 /*
- * One DCS short write. The command FIFO is shared with the pixel path, so
- * the caller does this between frames; the status bit is cleared first and
- * then polled, exactly as the vendor driver does.
+ * The S6E3HA8's commands go out the way Samsung's stock kernel sends them
+ * (the Exynos9810-LTS universal9810 tree, GPL-2.0: mipi_write() in
+ * dpu_9810/panels/common_mipi_lcd.c over dsim_write_data() in
+ * dpu_9810/dsim_drv.c):
+ *
+ *  - a command of one byte is a DCS short write (05h), a longer one a DCS
+ *    long write (39h); the compression command is a short 07h packet with
+ *    its one byte, the decoder's picture parameters a long 0Ah packet;
+ *  - a command written from an offset into its register is preceded by
+ *    that offset, a short write with parameter (15h) of B0h;
+ *  - DSIM takes a long packet's payload first and its header last, which
+ *    sends it, and the packet is out once the header FIFO is empty again.
+ *    Stock waits for that interrupt (INTSRC's SFR_PH_FIFO_EMPTY) and, when
+ *    it times out, still counts the write as done if FIFOCTRL shows the
+ *    header FIFO empty. Its MIPI_WR_TIMEOUT is 50 ms.
+ *
+ * The header and payload themselves come from the DRM core's
+ * mipi_dsi_create_packet(), as in mainline's DSI host drivers.
  */
-static void s9p_decon_dcs(struct s9p_decon *priv, u8 command)
+#define S9P_DSIM_WR_TIMEOUT_US		50000
+
+static int s9p_dsim_send(struct s9p_decon *priv, u8 type, const u8 *data,
+			 size_t len)
+{
+	const struct mipi_dsi_msg msg = {
+		.type = type,
+		.tx_buf = data,
+		.tx_len = len,
+	};
+	struct mipi_dsi_packet pkt;
+	const u8 *p;
+	size_t left;
+	u32 st;
+	int ret;
+
+	if (!priv->dsim)
+		return -ENODEV;
+	ret = mipi_dsi_create_packet(&pkt, &msg);
+	if (ret)
+		return ret;
+
+	writel_relaxed(DSIM_INTSRC_PH_FIFO_EMPTY, priv->dsim + DSIM_INTSRC);
+	p = pkt.payload;
+	for (left = pkt.payload_length; left >= 4; left -= 4, p += 4)
+		writel_relaxed(get_unaligned_le32(p), priv->dsim + DSIM_PAYLOAD);
+	if (left) {
+		u8 tail[4] = { };
+
+		memcpy(tail, p, left);
+		writel_relaxed(get_unaligned_le32(tail),
+			       priv->dsim + DSIM_PAYLOAD);
+	}
+	/* byte 3, the ECC, is the hardware's; here it is DSIM's BTA bit */
+	writel_relaxed(get_unaligned_le32(pkt.header) & DSIM_PKTHDR_DATA,
+		       priv->dsim + DSIM_PKTHDR);
+
+	ret = readl_poll_timeout(priv->dsim + DSIM_INTSRC, st,
+				 st & DSIM_INTSRC_PH_FIFO_EMPTY, 10,
+				 S9P_DSIM_WR_TIMEOUT_US);
+	if (ret && (readl_relaxed(priv->dsim + DSIM_FIFOCTRL) &
+		    DSIM_FIFOCTRL_EMPTY_PH_SFR))
+		ret = 0;
+	if (ret)
+		dev_err_ratelimited(priv->drm.dev,
+				    "panel: packet %02xh (%02xh) not sent, INTSRC %08x\n",
+				    type, len ? data[0] : 0, st);
+	return ret;
+}
+
+/* stock's kinds of command packet (panel.h: DSI_PKT_TYPE_WR, _COMP, _PPS) */
+enum s9p_pkt_kind {
+	S9P_PKT_WR,
+	S9P_PKT_COMP,
+	S9P_PKT_PPS,
+};
+
+static int s9p_mipi_write(struct s9p_decon *priv, enum s9p_pkt_kind kind,
+			  const u8 *cmd, size_t size, u8 offset)
+{
+	u8 type;
+	int ret;
+
+	if (!size)
+		return -EINVAL;
+	switch (kind) {
+	case S9P_PKT_COMP:
+		type = MIPI_DSI_COMPRESSION_MODE;
+		size = 1;
+		break;
+	case S9P_PKT_PPS:
+		type = MIPI_DSI_PICTURE_PARAMETER_SET;
+		break;
+	default:
+		type = size == 1 ? MIPI_DSI_DCS_SHORT_WRITE :
+				   MIPI_DSI_DCS_LONG_WRITE;
+		break;
+	}
+	if (offset) {
+		const u8 gpara[] = { 0xb0, offset };
+
+		ret = s9p_dsim_send(priv, MIPI_DSI_DCS_SHORT_WRITE_PARAM,
+				    gpara, sizeof(gpara));
+		if (ret)
+			return ret;
+	}
+	return s9p_dsim_send(priv, type, cmd, size);
+}
+
+/*
+ * The panel's test keys: most of its registers only take writes while the
+ * key of their level is open. Stock's STAR_A3_S0_KEY{1,2,3}_ENABLE and
+ * _DISABLE (s6e3ha8_star_a3_s0_panel.h).
+ */
+static const struct {
+	u8 enable[3];
+	u8 disable[3];
+} s9p_test_key[S9P_KEY_LEVELS + 1] = {
+	[1] = { { 0x9f, 0xa5, 0xa5 }, { 0x9f, 0x5a, 0x5a } },
+	[2] = { { 0xf0, 0x5a, 0x5a }, { 0xf0, 0xa5, 0xa5 } },
+	[3] = { { 0xfc, 0x5a, 0x5a }, { 0xfc, 0xa5, 0xa5 } },
+};
+
+/*
+ * A key level is counted as stock's panel_do_setkey() counts it: the enable
+ * packet goes out when the first user opens the level, the disable packet
+ * when the last one closes it.
+ */
+static int s9p_setkey(struct s9p_decon *priv, unsigned int level, bool enable)
+{
+	unsigned int *open;
+
+	if (!level || level > S9P_KEY_LEVELS)
+		return -EINVAL;
+	open = &priv->key_open[level];
+	if (enable) {
+		if ((*open)++)
+			return 0;
+		return s9p_mipi_write(priv, S9P_PKT_WR,
+				      s9p_test_key[level].enable,
+				      sizeof(s9p_test_key[level].enable), 0);
+	}
+	if (!*open) {
+		dev_warn(priv->drm.dev, "panel: key level %u closed twice\n",
+			 level);
+		return -EINVAL;
+	}
+	if (--(*open))
+		return 0;
+	return s9p_mipi_write(priv, S9P_PKT_WR, s9p_test_key[level].disable,
+			      sizeof(s9p_test_key[level].disable), 0);
+}
+
+/*
+ * A command sequence, as stock's seqtbl lists one (panel.h): packets, key
+ * levels opened and closed, and delays. The macros carry stock's names.
+ */
+enum s9p_step_type {
+	S9P_STEP_PKT,
+	S9P_STEP_KEY,
+	S9P_STEP_DELAY,
+};
+
+struct s9p_step {
+	u8 type;		/* enum s9p_step_type */
+	u8 kind;		/* a packet's enum s9p_pkt_kind, a key's level */
+	u8 offset;		/* a packet's offset (B0h), 0 for none */
+	bool enable;		/* a key: open, or close */
+	u16 len;		/* a packet's length */
+	const u8 *data;		/* a packet's bytes, command first */
+	unsigned int usec;	/* a delay */
+};
+
+#define S9P_PKTINFO_OFS(cmd, ofs)	{ .type = S9P_STEP_PKT, .kind = S9P_PKT_WR, \
+					  .data = (cmd), .len = sizeof(cmd), \
+					  .offset = (ofs) }
+#define S9P_PKTINFO(cmd)		S9P_PKTINFO_OFS(cmd, 0)
+#define S9P_COMPINFO(cmd)		{ .type = S9P_STEP_PKT, .kind = S9P_PKT_COMP, \
+					  .data = (cmd), .len = sizeof(cmd) }
+#define S9P_PPSINFO(cmd)		{ .type = S9P_STEP_PKT, .kind = S9P_PKT_PPS, \
+					  .data = (cmd), .len = sizeof(cmd) }
+#define S9P_KEYINFO(lvl, on)		{ .type = S9P_STEP_KEY, .kind = (lvl), \
+					  .enable = (on) }
+#define S9P_DLYINFO(us)			{ .type = S9P_STEP_DELAY, .usec = (us) }
+
+/*
+ * Runs @seq as stock's panel_do_seqtbl() does, up to the first step that
+ * fails. A sequence cut short can leave a key level open, through which a
+ * later command would reach registers not meant for it, so every level
+ * still open afterwards is closed. Called with cmd_lock held.
+ */
+static int s9p_do_seq(struct s9p_decon *priv, const struct s9p_step *seq,
+		      size_t n)
+{
+	unsigned int level;
+	size_t i;
+	int ret = 0;
+
+	for (i = 0; i < n && !ret; i++) {
+		const struct s9p_step *step = &seq[i];
+
+		switch (step->type) {
+		case S9P_STEP_PKT:
+			ret = s9p_mipi_write(priv, step->kind, step->data,
+					     step->len, step->offset);
+			break;
+		case S9P_STEP_KEY:
+			ret = s9p_setkey(priv, step->kind, step->enable);
+			break;
+		case S9P_STEP_DELAY:
+			fsleep(step->usec);
+			break;
+		}
+	}
+	for (level = 1; level <= S9P_KEY_LEVELS; level++) {
+		if (!priv->key_open[level])
+			continue;
+		priv->key_open[level] = 1;
+		s9p_setkey(priv, level, false);
+	}
+	return ret;
+}
+
+/*
+ * Commands share DSIM's FIFOs with the frames DECON sends, so they go out
+ * between frames, the way stock's command-mode path leaves DECON after each
+ * update: decon_reg_wait_update_done_and_mask() waits until the shadow
+ * update has latched and then disables the trigger
+ * (decon_reg_set_trigger(DECON_TRIG_DISABLE): for the hardware trigger,
+ * HW_TRIG_EN off and HW_TRIG_MASK_DECON on, the other bits as they are), and
+ * decon_reg_wait_idle_status_timeout() waits for the frame in flight to
+ * finish (GLOBAL_CONTROL's IDLE_STATUS). s9p_cmd_window_close() enables the
+ * trigger again, as a flip leaves it. Called with cmd_lock held.
+ */
+#define S9P_IDLE_TIMEOUT_US		50000
+
+static void s9p_cmd_window_open(struct s9p_decon *priv)
 {
 	u32 v;
 
-	if (!priv->dsim || !s9p_panel_dcs)
-		return;
-	writel_relaxed(DSIM_INTSRC_PH_FIFO_EMPTY, priv->dsim + DSIM_INTSRC);
-	writel_relaxed(DSIM_PKTHDR_ID(MIPI_DCS_SHORT_WRITE) |
-		       DSIM_PKTHDR_DATA0(command) | DSIM_PKTHDR_DATA1(0),
-		       priv->dsim + DSIM_PKTHDR);
-	if (readl_poll_timeout_atomic(priv->dsim + DSIM_INTSRC, v,
-				      v & DSIM_INTSRC_PH_FIFO_EMPTY, 10, 20000))
-		dev_warn_once(priv->drm.dev,
-			      "panel did not take DCS %02x (INTSRC=%08x)\n",
-			      command, v);
+	if (s9p_wait_shadow_idle(priv))
+		dev_warn_ratelimited(priv->drm.dev,
+				     "panel: a shadow update is still pending\n");
+	if (priv->command_mode && priv->hw_trigger) {
+		v = readl_relaxed(priv->decon + DECON_HW_SW_TRIG_CONTROL);
+		v &= ~DECON_HW_TRIG_EN;
+		v |= DECON_HW_TRIG_MASK_DECON;
+		writel_relaxed(v, priv->decon + DECON_HW_SW_TRIG_CONTROL);
+	}
+	if (readl_poll_timeout(priv->decon + DECON_GLOBAL_CONTROL, v,
+			       v & DECON_GLOBAL_IDLE_STATUS, 10,
+			       S9P_IDLE_TIMEOUT_US))
+		dev_warn_ratelimited(priv->drm.dev,
+				     "panel: DECON not idle before a command\n");
 }
+
+static void s9p_cmd_window_close(struct s9p_decon *priv)
+{
+	s9p_hw_trigger_unmask(priv);
+}
+
+/* a sequence between frames; called with cmd_lock held and the pipe up */
+static int s9p_panel_do_seq(struct s9p_decon *priv,
+			    const struct s9p_step *seq, size_t n)
+{
+	int ret;
+
+	s9p_cmd_window_open(priv);
+	ret = s9p_do_seq(priv, seq, n);
+	s9p_cmd_window_close(priv);
+	return ret;
+}
+
+/*
+ * The blanking path's DCS commands. They go out with the frame trigger as it
+ * is, as the base driver sent them; panel_dcs off leaves the panel alone.
+ */
+static const u8 s9p_display_off[] = { MIPI_DCS_SET_DISPLAY_OFF };
+static const u8 s9p_display_on[] = { MIPI_DCS_SET_DISPLAY_ON };
+static const u8 s9p_sleep_in[] = { MIPI_DCS_ENTER_SLEEP_MODE };
+static const u8 s9p_sleep_out[] = { MIPI_DCS_EXIT_SLEEP_MODE };
 
 /*
  * Panel down: stop the emission, then power the controller down. The order
  * is the one the MIPI DCS specification gives -- set_display_off first, so
  * the panel does not latch a half-drawn frame, then enter_sleep_mode.
+ * Called with cmd_lock held.
  */
 static void s9p_panel_down(struct s9p_decon *priv)
 {
-	s9p_decon_dcs(priv, MIPI_DCS_SET_DISPLAY_OFF);
-	if (!s9p_panel_sleep)
-		return;
-	msleep(PANEL_FRAME_DELAY_MS);
-	s9p_decon_dcs(priv, MIPI_DCS_ENTER_SLEEP_MODE);
-	msleep(PANEL_SLEEP_DELAY_MS);
+	static const struct s9p_step seq[] = {
+		S9P_PKTINFO(s9p_display_off),
+		S9P_DLYINFO(PANEL_FRAME_DELAY_MS * USEC_PER_MSEC),
+		S9P_PKTINFO(s9p_sleep_in),
+		S9P_DLYINFO(PANEL_SLEEP_DELAY_MS * USEC_PER_MSEC),
+	};
+
+	if (s9p_panel_dcs)
+		s9p_do_seq(priv, seq, s9p_panel_sleep ? ARRAY_SIZE(seq) : 1);
 }
 
-/* Panel up: the reverse, with the boost converter's settling time. */
+/*
+ * A sleep-out puts the panel back to its own defaults. At FHD+ it is told
+ * the picture's format again in the order of stock's init-seq
+ * (star_a3_s0_init_cmdtbl): the compression and the PPS before the
+ * sleep-out, the scaler and the window after it.
+ */
+static const struct s9p_step s9p_fhd_before_sleep_out[] = {
+	S9P_KEYINFO(1, true),
+	S9P_COMPINFO(s9p_dsc_on),
+	S9P_PPSINFO(s9p_pps[S9P_DSU_FHD]),
+	S9P_KEYINFO(1, false),
+};
+
+static const struct s9p_step s9p_fhd_after_sleep_out[] = {
+	S9P_KEYINFO(2, true),
+	S9P_PKTINFO(s9p_scaler[S9P_DSU_FHD]),
+	S9P_KEYINFO(2, false),
+	S9P_PKTINFO(s9p_caset[S9P_DSU_FHD]),
+	S9P_PKTINFO(s9p_paset[S9P_DSU_FHD]),
+};
+
+/*
+ * Panel up: the reverse, with the boost converter's settling time.
+ * Called with cmd_lock held.
+ */
 static void s9p_panel_up(struct s9p_decon *priv)
 {
+	static const struct s9p_step sleep_out[] = {
+		S9P_PKTINFO(s9p_sleep_out),
+		S9P_DLYINFO(PANEL_SLEEP_DELAY_MS * USEC_PER_MSEC),
+	};
+	static const struct s9p_step display_on[] = {
+		S9P_PKTINFO(s9p_display_on),
+	};
+	const bool fhd = priv->dsu == S9P_DSU_FHD;
+
+	if (!s9p_panel_dcs)
+		return;
 	if (s9p_panel_sleep) {
-		s9p_decon_dcs(priv, MIPI_DCS_EXIT_SLEEP_MODE);
-		msleep(PANEL_SLEEP_DELAY_MS);
+		if (fhd)
+			s9p_do_seq(priv, s9p_fhd_before_sleep_out,
+				   ARRAY_SIZE(s9p_fhd_before_sleep_out));
+		s9p_do_seq(priv, sleep_out, ARRAY_SIZE(sleep_out));
+		if (fhd)
+			s9p_do_seq(priv, s9p_fhd_after_sleep_out,
+				   ARRAY_SIZE(s9p_fhd_after_sleep_out));
 	}
-	s9p_decon_dcs(priv, MIPI_DCS_SET_DISPLAY_ON);
+	s9p_do_seq(priv, display_on, ARRAY_SIZE(display_on));
+}
+
+/* ------------------------------------------------------ resolution (FHD+) */
+
+/* the fields of one block, set to their values for @mode */
+static void s9p_dsu_write(void __iomem *base, const struct s9p_dsu_field *f,
+			  size_t n, enum s9p_dsu mode)
+{
+	u32 v;
+
+	for (; n; n--, f++) {
+		v = readl_relaxed(base + f->reg) & ~f->mask;
+		writel_relaxed(v | f->val[mode], base + f->reg);
+	}
+}
+
+/* whether the fields of one block read as S-Boot sets them for mode 1 */
+static bool s9p_dsu_block_is_sboot(struct s9p_decon *priv, const char *block,
+				   void __iomem *base,
+				   const struct s9p_dsu_field *f, size_t n)
+{
+	u32 v;
+
+	for (; n; n--, f++) {
+		v = readl_relaxed(base + f->reg) & f->mask;
+		if (v == f->val[S9P_DSU_WQHD])
+			continue;
+		dev_warn(priv->drm.dev,
+			 "FHD+: %s %03xh reads %08x where S-Boot sets %08x; staying at 1440x2960\n",
+			 block, f->reg, v, f->val[S9P_DSU_WQHD]);
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Is the pipeline the one S-Boot leaves for 1440x2960? The fetch channel
+ * must be channel 0 with its DPP mapped; the encoders are read only once
+ * DATA_PATH_CONTROL_2 shows both of them feeding DSIM0, so that they are
+ * clocked.
+ */
+static bool s9p_dsu_from_sboot(struct s9p_decon *priv)
+{
+	const u32 sboot = S9P_HW(PANEL_H, PANEL_W);
+	void __iomem *ch;
+	u32 path;
+
+	if (priv->chan || !priv->dpp_ch0 || !priv->dsim || !priv->black_dma) {
+		dev_warn(priv->drm.dev,
+			 "FHD+: needs channel 0, its DPP, DSIM0 and the black frame; staying at 1440x2960\n");
+		return false;
+	}
+	path = readl_relaxed(priv->decon + DECON_DATA_PATH_CONTROL_2) &
+	       DECON_COMP_OUTIF_PATH;
+	if (path != DECON_DPATH_DSCC_DSCENC01_OUTFIFO01_DSIMIF0) {
+		dev_warn(priv->drm.dev,
+			 "FHD+: data path %03xh is not both encoders to DSIM0; staying at 1440x2960\n",
+			 path);
+		return false;
+	}
+	ch = s9p_chan_regs(priv, priv->chan);
+	if (readl_relaxed(ch + IDMA_SRC_SIZE) != sboot ||
+	    readl_relaxed(ch + IDMA_IMG_SIZE) != sboot ||
+	    readl_relaxed(priv->dpp_ch0 + DPP_IMG_SIZE) != sboot) {
+		dev_warn(priv->drm.dev,
+			 "FHD+: the fetch channel is not at 1440x2960; staying there\n");
+		return false;
+	}
+	return s9p_dsu_block_is_sboot(priv, "DECON0", priv->decon, s9p_dsu_decon,
+				      ARRAY_SIZE(s9p_dsu_decon)) &&
+	       s9p_dsu_block_is_sboot(priv, "DSC0", priv->decon + DECON_DSC(0),
+				      s9p_dsu_dsc, ARRAY_SIZE(s9p_dsu_dsc)) &&
+	       s9p_dsu_block_is_sboot(priv, "DSC1", priv->decon + DECON_DSC(1),
+				      s9p_dsu_dsc, ARRAY_SIZE(s9p_dsu_dsc)) &&
+	       s9p_dsu_block_is_sboot(priv, "DSIM0", priv->dsim, s9p_dsu_dsim,
+				      ARRAY_SIZE(s9p_dsu_dsim));
+}
+
+/* stock's dsu-mode-seq (star_a3_s0_dsu_mode_cmdtbl) for @mode */
+static int s9p_panel_dsu_seq(struct s9p_decon *priv, enum s9p_dsu mode)
+{
+	const struct s9p_step seq[] = {
+		S9P_KEYINFO(1, true),
+		S9P_COMPINFO(s9p_dsc_on),
+		S9P_PPSINFO(s9p_pps[mode]),
+		S9P_KEYINFO(1, false),
+		S9P_PKTINFO(s9p_caset[mode]),
+		S9P_PKTINFO(s9p_paset[mode]),
+		S9P_KEYINFO(2, true),
+		S9P_PKTINFO(s9p_scaler[mode]),
+		S9P_KEYINFO(2, false),
+	};
+
+	return s9p_do_seq(priv, seq, ARRAY_SIZE(seq));
+}
+
+/*
+ * The switch to @mode, in stock's set_dsu_config() order, between frames:
+ * the panel's dsu-mode-seq and DSIM0's sizes (its DSIM_IOC_DSU), then
+ * DECON0's and the encoders' (decon_reg_set_dsu()). The window, the fetch
+ * channel and its DPP take the new size too, and the channel is pointed at
+ * the black frame until the first flip. One global shadow update request
+ * makes it all one change, latched at the next TE. Called with cmd_lock
+ * held, before the DRM device exists.
+ */
+static int s9p_set_dsu_config(struct s9p_decon *priv, enum s9p_dsu mode)
+{
+	void __iomem *ch = s9p_chan_regs(priv, priv->chan);
+	const unsigned int w = s9p_dsu_size[mode].w;
+	const unsigned int h = s9p_dsu_size[mode].h;
+	const u32 req = DECON_SHADOW_REQ_GLOBAL | s9p_shadow_mask(priv);
+	unsigned int i;
+	u32 v;
+	int ret;
+
+	s9p_cmd_window_open(priv);
+	ret = s9p_panel_dsu_seq(priv, mode);
+	s9p_dsu_write(priv->dsim, s9p_dsu_dsim, ARRAY_SIZE(s9p_dsu_dsim), mode);
+	s9p_dsu_write(priv->decon, s9p_dsu_decon, ARRAY_SIZE(s9p_dsu_decon),
+		      mode);
+	for (i = 0; i < 2; i++)
+		s9p_dsu_write(priv->decon + DECON_DSC(i), s9p_dsu_dsc,
+			      ARRAY_SIZE(s9p_dsu_dsc), mode);
+	writel_relaxed(S9P_HW(h - 1, w - 1),
+		       priv->decon + WIN_END_POSITION(priv->win));
+	writel_relaxed(S9P_HW(h, w), ch + IDMA_SRC_SIZE);
+	writel_relaxed(S9P_HW(h, w), ch + IDMA_IMG_SIZE);
+	writel_relaxed(S9P_HW(h, w), priv->dpp_ch0 + DPP_IMG_SIZE);
+	writel_relaxed(lower_32_bits(priv->black_dma), ch + IDMA_IN_BASE_ADDR_Y);
+	writel_relaxed(lower_32_bits(priv->black_dma),
+		       ch + IDMA_IN_BASE_ADDR_Y + 4);
+	wmb();
+	writel_relaxed(req, priv->decon + DECON_SHADOW_REG_UPDATE_REQ);
+	s9p_cmd_window_close(priv);
+
+	if (readl_poll_timeout(priv->decon + DECON_SHADOW_REG_UPDATE_REQ, v,
+			       !(v & req), SHADOW_POLL_US, SHADOW_TIMEOUT_US)) {
+		dev_err(priv->drm.dev, "FHD+: the %ux%u update did not latch (%08x)\n",
+			w, h, v);
+		if (!ret)
+			ret = -ETIMEDOUT;
+	}
+	priv->width = w;
+	priv->height = h;
+	priv->fetch_w = w;
+	priv->dsu = mode;
+	return ret;
+}
+
+/* the fetch channel's line length follows the framebuffer's pitch */
+static void s9p_decon_fetch_width(struct s9p_decon *priv,
+				  const struct drm_framebuffer *fb)
+{
+	unsigned int w = fb->pitches[0] / 4;
+
+	if (w == priv->fetch_w)
+		return;
+	writel_relaxed(S9P_HW(priv->height, w),
+		       s9p_chan_regs(priv, priv->chan) + IDMA_SRC_SIZE);
+	priv->fetch_w = w;
+}
+
+/* ------------------------------------------------------ panel brightness */
+
+/*
+ * The S6E3HA8 has no DCS brightness. Stock's set-bl-seq
+ * (star_a3_s0_set_bl_cmdtbl in s6e3ha8_star_a3_s0_panel.h) writes, behind
+ * the level-2 key, each step's gamma (CAh), AOR (B1h), ELVSS (B5h) and
+ * more, and latches them with the gamma update (F7h 03h). The gamma is
+ * built from each panel's own factory calibration, so it is left as the
+ * bootloader set it, at its brightest, and only AOR is written: how much of
+ * each frame the OLED is kept dark. That is the part of stock's table that
+ * still dims below its gamma steps, and with one gamma the light falls
+ * steadily from AOR 000Ch (STAR_A3_S0_AOR, stock's brightest) to 0B76h (the
+ * first row of star_a3_s0_aor_table, its darkest).
+ *
+ * The light is in proportion to the lit share of a frame, so the level sets
+ * AOR in proportion and the device reports a linear scale.
+ */
+#define S9P_BRIGHTNESS_MAX		1000
+#define S9P_AOR_MAX_LUM			0x000c
+#define S9P_AOR_MIN_LUM			0x0b76
+
+/* STAR_A3_S0_GAMMA_UPDATE_ENABLE: latches what was written */
+static const u8 s9p_gamma_update[] = { 0xf7, 0x03 };
+
+static u16 s9p_level_to_aor(unsigned int level)
+{
+	const unsigned int span = S9P_AOR_MIN_LUM - S9P_AOR_MAX_LUM;
+
+	level = min(level, S9P_BRIGHTNESS_MAX);
+	return S9P_AOR_MIN_LUM - DIV_ROUND_CLOSEST(span * level,
+						   S9P_BRIGHTNESS_MAX);
+}
+
+/* AOR, behind the level-2 key. Called with cmd_lock held and the pipe up. */
+static int s9p_panel_write_aor(struct s9p_decon *priv, u16 aor)
+{
+	const u8 aor_cmd[] = { 0xb1, aor >> 8, aor & 0xff };
+	const struct s9p_step seq[] = {
+		S9P_KEYINFO(2, true),
+		S9P_PKTINFO(aor_cmd),
+		S9P_PKTINFO(s9p_gamma_update),
+		S9P_KEYINFO(2, false),
+	};
+
+	if (!s9p_panel_dcs)
+		return 0;
+	return s9p_panel_do_seq(priv, seq, ARRAY_SIZE(seq));
+}
+
+/*
+ * The backlight's level, onto the panel. Sleep-out reloads the panel's
+ * registers, so the pipe's enable sends it again. Called with cmd_lock held
+ * and the pipe up.
+ */
+static void s9p_panel_bl_apply(struct s9p_decon *priv)
+{
+	if (priv->bl)
+		s9p_panel_write_aor(priv,
+			s9p_level_to_aor(backlight_get_brightness(priv->bl)));
+}
+
+/*
+ * The backlight core's update_status, its suspend and resume included: off,
+ * blanked or suspended, backlight_get_brightness() is 0, AOR's darkest.
+ * While the pipe is down the level waits for its enable. A failed write has
+ * been logged; the level stays the one asked for.
+ */
+static int s9p_panel_set_brightness(struct backlight_device *bd)
+{
+	struct s9p_decon *priv = bl_get_data(bd);
+
+	guard(mutex)(&priv->cmd_lock);
+	if (priv->enabled)
+		s9p_panel_bl_apply(priv);
+	return 0;
+}
+
+static const struct backlight_ops s9p_panel_backlight_ops = {
+	.options = BL_CORE_SUSPENDRESUME,
+	.update_status = s9p_panel_set_brightness,
+};
+
+/* "panel", the name stock's panel_bl_probe() gives its backlight device */
+static void s9p_panel_bl_probe(struct s9p_decon *priv, struct device *dev)
+{
+	const struct backlight_properties props = {
+		.type = BACKLIGHT_RAW,
+		.scale = BACKLIGHT_SCALE_LINEAR,
+		.max_brightness = S9P_BRIGHTNESS_MAX,
+		/* S-Boot leaves AOR at its brightest */
+		.brightness = S9P_BRIGHTNESS_MAX,
+	};
+	struct backlight_device *bd;
+
+	bd = devm_backlight_device_register(dev, "panel", dev, priv,
+					    &s9p_panel_backlight_ops, &props);
+	if (IS_ERR(bd)) {
+		dev_warn(dev, "no backlight device for the panel: %pe\n", bd);
+		return;
+	}
+	scoped_guard(mutex, &priv->cmd_lock)
+		priv->bl = bd;
 }
 
 /* ----------------------------------------------------------------- pipe */
@@ -405,12 +1177,16 @@ static void s9p_decon_pipe_enable(struct drm_simple_display_pipe *pipe,
 	 * buffer (the first flip below) and arming the trigger. The channel
 	 * configuration itself is never touched.
 	 */
+	mutex_lock(&priv->cmd_lock);
 	s9p_panel_up(priv);
 	obj = to_drm_gem_dma_obj(plane_state->fb->obj[0]);
 	s9p_wait_shadow_idle(priv);
+	s9p_decon_fetch_width(priv, plane_state->fb);
 	s9p_decon_program_address(priv, obj->dma_addr);
 	s9p_frame_start_irq_set(priv, true);
 	priv->enabled = true;
+	s9p_panel_bl_apply(priv);
+	mutex_unlock(&priv->cmd_lock);
 	drm_crtc_vblank_on(&pipe->crtc);
 }
 
@@ -466,75 +1242,134 @@ static void s9p_decon_pipe_disable(struct drm_simple_display_pipe *pipe)
 	 * a vblank that will now never arrive.
 	 */
 	drm_crtc_vblank_off(&pipe->crtc);
+	mutex_lock(&priv->cmd_lock);
 	s9p_decon_blank(priv);
 	s9p_frame_start_irq_set(priv, false);
 	priv->enabled = false;
+	mutex_unlock(&priv->cmd_lock);
 }
 
+/*
+ * One flip: the new address, the window's shadow update request and the
+ * trigger, then the wait for that request to clear. Returns 0 once the TE
+ * edge has latched it, from when DECON fetches @fb. Called with cmd_lock
+ * held.
+ */
+static int s9p_decon_flip(struct s9p_decon *priv, struct drm_framebuffer *fb)
+{
+	if (s9p_wait_shadow_idle(priv)) {
+		drm_err(&priv->drm,
+			"previous shadow update stuck, skipping flip\n");
+		return -EBUSY;
+	}
+	s9p_decon_fetch_width(priv, fb);
+	s9p_decon_program_address(priv, drm_fb_dma_get_gem_obj(fb, 0)->dma_addr);
+	/*
+	 * The vendor's wait_update_done_and_mask half of the handshake. The
+	 * new base address only becomes the one DECON reads when the shadow
+	 * request is latched at a TE edge; until then the block is still
+	 * fetching the previous framebuffer.
+	 *
+	 * Returning before the latch lets the atomic helper finish the commit
+	 * and hand that previous framebuffer back to the compositor, which
+	 * then draws the next frame into it while DECON is still reading it.
+	 * On screen that is a torn, half-drawn frame right after every click,
+	 * followed by the correct one.
+	 */
+	if (s9p_wait_shadow_idle(priv)) {
+		drm_err_ratelimited(&priv->drm,
+				    "flip did not latch within 50 ms\n");
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+/*
+ * The frame-start interrupt of the TE that latched a flip normally runs
+ * before the shadow poll notices the latch; give it up to a millisecond
+ * more, so that the vblank count and time the event reports are that TE's.
+ */
+#define S9P_LATCH_IRQ_WAIT_US	1000
+
+static void s9p_wait_vblank_after(struct drm_crtc *crtc, u64 count)
+{
+	wait_event_hrtimeout(*drm_crtc_vblank_waitqueue(crtc),
+			     drm_crtc_vblank_count(crtc) != count,
+			     us_to_ktime(S9P_LATCH_IRQ_WAIT_US));
+}
+
+/* the commit's event, now: see s9p_decon_pipe_update() */
+static void s9p_crtc_send_event_now(struct drm_crtc *crtc,
+				    struct drm_crtc_state *state)
+{
+	guard(spinlock_irqsave)(&crtc->dev->event_lock);
+	if (state->event) {
+		drm_crtc_send_vblank_event(crtc, state->event);
+		state->event = NULL;
+	}
+}
+
+/*
+ * A flip's event goes out as soon as the flip has latched, not at the next
+ * frame start. In command mode a frame starts only when a flip has asked for
+ * one, and the frame start of the TE that latched this flip is already past
+ * by the time the latch is seen: drm_crtc_arm_vblank_event() would hold the
+ * event until the following flip's frame, a whole frame late. The compositor
+ * then misses every other TE, and the panel shows 30 frames a second
+ * (starlte, 12-23). The vblank reference held across the flip keeps the
+ * frame-start interrupt on, so the latching TE is counted and the event
+ * carries its time. A flip that failed has said so already; its event goes
+ * out all the same, so that the compositor is not left waiting.
+ */
 static void s9p_decon_pipe_update(struct drm_simple_display_pipe *pipe,
 				  struct drm_plane_state *old_state)
 {
 	struct s9p_decon *priv = container_of(pipe, struct s9p_decon, pipe);
 	struct drm_crtc *crtc = &pipe->crtc;
-	struct drm_gem_dma_object *obj;
 	struct drm_framebuffer *fb = pipe->plane.state->fb;
-	bool latched = false;
+	bool have_vblank = false;
+	u64 count = 0;
+	int ret;
 
 	if (fb && priv->enabled) {
-		if (s9p_wait_shadow_idle(priv)) {
-			drm_err(&priv->drm,
-				"previous shadow update stuck, skipping flip\n");
-		} else {
-			obj = to_drm_gem_dma_obj(fb->obj[0]);
-			s9p_decon_program_address(priv, obj->dma_addr);
-			/*
-			 * The vendor's wait_update_done_and_mask half of the
-			 * handshake. The new base address only becomes the one
-			 * DECON reads when the shadow request is latched at a
-			 * TE edge; until then the block is still fetching the
-			 * previous framebuffer.
-			 *
-			 * Returning before the latch lets the atomic helper
-			 * finish the commit and hand that previous framebuffer
-			 * back to the compositor, which then draws the next
-			 * frame into it while DECON is still reading it. On
-			 * screen that is a torn, half-drawn frame right after
-			 * every click, followed by the correct one.
-			 */
-			if (s9p_wait_shadow_idle(priv))
-				drm_err_ratelimited(&priv->drm,
-					"flip did not latch within 50 ms\n");
-			else
-				latched = true;
+		if (crtc->state->active && !drm_crtc_vblank_get(crtc)) {
+			have_vblank = true;
+			count = drm_crtc_vblank_count(crtc);
 		}
+		mutex_lock(&priv->cmd_lock);
+		ret = s9p_decon_flip(priv, fb);
+		mutex_unlock(&priv->cmd_lock);
+		if (!ret && have_vblank)
+			s9p_wait_vblank_after(crtc, count);
 	}
+	s9p_crtc_send_event_now(crtc, crtc->state);
+	if (have_vblank)
+		drm_crtc_vblank_put(crtc);
+}
 
-	if (crtc->state->event) {
-		unsigned long flags;
+/*
+ * The panel's pipe scans out its own size from a framebuffer at least that
+ * large; the fetch channel takes a line of up to 3FFFh pixels (IDMA_SRC_SIZE).
+ * The mode config's size limits are the DisplayPort pipe's too.
+ */
+static int s9p_decon_pipe_check(struct drm_simple_display_pipe *pipe,
+				struct drm_plane_state *plane_state,
+				struct drm_crtc_state *crtc_state)
+{
+	struct s9p_decon *priv = container_of(pipe, struct s9p_decon, pipe);
+	const struct drm_framebuffer *fb = plane_state->fb;
+	unsigned int line;
 
-		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		/*
-		 * starlte: a latched flip is complete now -- DECON fetches the
-		 * new buffer from the TE that latched it -- so its event goes
-		 * out at once. Armed for the next frame start instead, it came
-		 * a whole frame late (that TE's frame-start interrupt has
-		 * already passed when the poll above sees the latch), the
-		 * compositor's next commit then missed the following TE, and
-		 * the panel showed every other frame: 30 fps on the S9 (12-23).
-		 */
-		if (latched)
-			drm_crtc_send_vblank_event(crtc, crtc->state->event);
-		else if (crtc->state->active &&
-			 drm_crtc_vblank_get(crtc) == 0)
-			drm_crtc_arm_vblank_event(crtc, crtc->state->event);
-		else
-			drm_crtc_send_vblank_event(crtc, crtc->state->event);
-		crtc->state->event = NULL;
-		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-	}
+	if (!fb)
+	line = fb->pitches[0] / 4;
+	if (fb->pitches[0] % 4 || line < priv->width || line > 0x3fff ||
+	    fb->height < priv->height)
+		return -EINVAL;
+	return 0;
 }
 
 static const struct drm_simple_display_pipe_funcs s9p_pipe_funcs = {
+	.check = s9p_decon_pipe_check,
 	.enable = s9p_decon_pipe_enable,
 	.disable = s9p_decon_pipe_disable,
 	.update = s9p_decon_pipe_update,
@@ -559,7 +1394,7 @@ static int s9p_decon_get_modes(struct drm_connector *connector)
 	drm_mode_probed_add(connector, mode);
 
 	/* 6.4 inch diagonal; userspace uses this for its scale factor. */
-	connector->display_info.width_mm = 64;	/* the S9's 5.8": 571 ppi, mutter's scale 4 */
+	connector->display_info.width_mm = 64;	/* the S9's 5.8": mutter's scale 4, 3 at FHD+ */
 	connector->display_info.height_mm = 132;
 
 	return 1;
@@ -586,6 +1421,40 @@ static const struct drm_connector_funcs s9p_conn_funcs = {
 
 /* ------------------------------------------------------------- drm device */
 
+/*
+ * drm_atomic_helper_commit_tail() with flip_done in place of its
+ * drm_atomic_helper_wait_for_vblanks(). That wait expects a frame start after
+ * every commit, which a command-mode panel only gives when a flip triggers
+ * one: the last commit of a burst sat out the whole 100 ms and warned "vblank
+ * wait timed out". What the wait is for, that no plane still scans out a
+ * framebuffer about to be cleaned up, holds here once a flip has latched,
+ * and the flip's event is sent then (s9p_decon_pipe_update()).
+ *
+ * A commit that changes the CRTC but not its plane never reaches the flip,
+ * so an event it carries is sent here, once everything is enabled.
+ */
+static void s9p_atomic_commit_tail(struct drm_atomic_commit *state)
+{
+	struct drm_device *drm = state->dev;
+	struct drm_crtc_state *crtc_state;
+	struct drm_crtc *crtc;
+	int i;
+
+	drm_atomic_helper_commit_modeset_disables(drm, state);
+	drm_atomic_helper_commit_planes(drm, state, 0);
+	drm_atomic_helper_commit_modeset_enables(drm, state);
+	drm_atomic_helper_fake_vblank(state);
+	for_each_new_crtc_in_state(state, crtc, crtc_state, i)
+		s9p_crtc_send_event_now(crtc, crtc_state);
+	drm_atomic_helper_commit_hw_done(state);
+	drm_atomic_helper_wait_for_flip_done(drm, state);
+	drm_atomic_helper_cleanup_planes(drm, state);
+}
+
+static const struct drm_mode_config_helper_funcs s9p_mode_config_helpers = {
+	.atomic_commit_tail = s9p_atomic_commit_tail,
+};
+
 static const struct drm_mode_config_funcs s9p_mode_funcs = {
 	.fb_create = drm_gem_fb_create,
 	.atomic_check = drm_atomic_helper_check,
@@ -594,9 +1463,32 @@ static const struct drm_mode_config_funcs s9p_mode_funcs = {
 
 DEFINE_DRM_GEM_FOPS(s9p_fops);
 
+/*
+ * starlte (12-24): DECON scans out physically contiguous memory below 4 GB
+ * only. A buffer exported by another DRM device -- Panfrost's shmem objects,
+ * scattered over all of RAM since the GPU no longer allocates below 4 GB --
+ * never qualifies, and mapping one for this 32-bit device only fills the
+ * swiotlb ("swiotlb buffer is full", several times a second while mutter
+ * tries a fullscreen client for direct scanout) before
+ * drm_gem_dma_prime_import_sg_table() refuses it for being scattered. Refuse
+ * it before the mapping. Our own buffers (Mesa's kmsro allocates scanout
+ * buffers as dumb buffers here) and dma-heap buffers take the usual path.
+ * Panfrost exports under its own name, the DRM helpers' exporters as "drm".
+ */
+static struct drm_gem_object *s9p_gem_prime_import(struct drm_device *dev,
+						   struct dma_buf *dma_buf)
+{
+	if (!drm_gem_is_prime_exported_dma_buf(dev, dma_buf) && dma_buf->exp_name &&
+	    (!strcmp(dma_buf->exp_name, "drm") ||
+	     !strcmp(dma_buf->exp_name, "panfrost")))
+		return ERR_PTR(-EOPNOTSUPP);
+	return drm_gem_prime_import(dev, dma_buf);
+}
+
 static const struct drm_driver s9p_drm_driver = {
 	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
 	DRM_GEM_DMA_DRIVER_OPS,
+	.gem_prime_import = s9p_gem_prime_import,
 	.fbdev_probe = drm_fbdev_dma_driver_fbdev_probe,
 	.fops = &s9p_fops,
 	.name = DRIVER_NAME,
@@ -619,6 +1511,9 @@ static int s9p_decon_probe(struct platform_device *pdev)
 	if (IS_ERR(priv))
 		return PTR_ERR(priv);
 	drm = &priv->drm;
+	ret = devm_mutex_init(&pdev->dev, &priv->cmd_lock);
+	if (ret)
+		return ret;
 
 	priv->decon = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(priv->decon))
@@ -730,6 +1625,8 @@ static int s9p_decon_probe(struct platform_device *pdev)
 	priv->hw_trigger = true;
 	priv->width = PANEL_W;
 	priv->height = PANEL_H;
+	priv->fetch_w = src & 0x3fff;
+	priv->dsu = S9P_DSU_WQHD;
 
 	/* Enable only our observation interrupt, read-modify-write. */
 	s9p_frame_start_irq_set(priv, false);
@@ -765,6 +1662,8 @@ static int s9p_decon_probe(struct platform_device *pdev)
 	 * the next flip.
 	 */
 	priv->dsim = devm_ioremap(&pdev->dev, DSIM_PHYS, 0x100);
+	if (priv->chan == 0)
+		priv->dpp_ch0 = devm_ioremap(&pdev->dev, DPP0_PHYS, 0x100);
 
 	priv->black_cpu = dma_alloc_wc(&pdev->dev, PANEL_W * PANEL_H * 4,
 				       &priv->black_dma, GFP_KERNEL);
@@ -776,12 +1675,26 @@ static int s9p_decon_probe(struct platform_device *pdev)
 	aperture_remove_conflicting_devices(S9P_SBOOT_FB_BASE,
 					    PANEL_W * PANEL_H * 4, DRIVER_NAME);
 
+	if (s9p_fhd && s9p_panel_dcs && s9p_dsu_from_sboot(priv)) {
+		guard(mutex)(&priv->cmd_lock);
+		ret = s9p_set_dsu_config(priv, S9P_DSU_FHD);
+		if (!ret) {
+			dev_info(&pdev->dev, "FHD+: 1080x2220, scaled up by the panel\n");
+		} else {
+			dev_err(&pdev->dev, "FHD+ failed (%d): back to 1440x2960\n", ret);
+			ret = s9p_set_dsu_config(priv, S9P_DSU_WQHD);
+			if (ret)
+				dev_err(&pdev->dev, "1440x2960 failed too (%d)\n", ret);
+		}
+	}
+
 	drm_mode_config_init(drm);
 	drm->mode_config.min_width = priv->width;
 	drm->mode_config.max_width = priv->width;
 	drm->mode_config.min_height = priv->height;
 	drm->mode_config.max_height = priv->height;
 	drm->mode_config.funcs = &s9p_mode_funcs;
+	drm->mode_config.helper_private = &s9p_mode_config_helpers;
 
 	ret = drm_connector_init(drm, &priv->connector, &s9p_conn_funcs,
 				 DRM_MODE_CONNECTOR_DSI);
@@ -805,6 +1718,7 @@ static int s9p_decon_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_config;
 
+	s9p_panel_bl_probe(priv, &pdev->dev);
 	drm_client_setup_with_fourcc(drm, s9p_formats[0]);
 	drm_info(drm, "DECON scanout %ux%u on window %u\n",
 		 priv->width, priv->height, priv->win);
