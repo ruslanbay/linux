@@ -130,6 +130,7 @@ static int max17042_get_temperature(struct max17042_chip *chip, int *temp)
 
 static int max17042_get_status(struct max17042_chip *chip, int *status)
 {
+	union power_supply_propval val;
 	int ret, charge_full, charge_now;
 	int current_now;
 	u32 data;
@@ -140,7 +141,37 @@ static int max17042_get_status(struct max17042_chip *chip, int *status)
 		return 0;
 	}
 	if (ret == 0) {
+		union power_supply_propval sup;
+
+		/*
+		 * A charger can charge from an input that is a supply of its
+		 * own, not of the battery: the MAX77705 from its wireless
+		 * input while its cable input is offline. Believe it then,
+		 * also when it has stopped on that input (a hot battery).
+		 */
+		if (!power_supply_get_property_from_supplier(chip->battery,
+							     POWER_SUPPLY_PROP_STATUS, &sup) &&
+		    (sup.intval == POWER_SUPPLY_STATUS_CHARGING ||
+		     sup.intval == POWER_SUPPLY_STATUS_FULL ||
+		     sup.intval == POWER_SUPPLY_STATUS_NOT_CHARGING)) {
+			*status = sup.intval;
+			return 0;
+		}
 		*status = POWER_SUPPLY_STATUS_DISCHARGING;
+		return 0;
+	}
+
+	/*
+	 * A charger that has ended the charge says so before FullCAP catches
+	 * up, and with a float voltage below the one the gauge learnt as full
+	 * FullCAP never does: the small current the battery then reads, an
+	 * offset or a load peak, would otherwise make it "discharging".
+	 */
+	if (!power_supply_get_property_from_supplier(chip->battery,
+						     POWER_SUPPLY_PROP_STATUS, &val) &&
+	    (val.intval == POWER_SUPPLY_STATUS_FULL ||
+	     val.intval == POWER_SUPPLY_STATUS_NOT_CHARGING)) {
+		*status = val.intval;
 		return 0;
 	}
 
@@ -1216,6 +1247,18 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 	     chip->chip_type == MAXIM_DEVICE_TYPE_MAX17050))
 		regmap_write(chip->regmap, MAX17047_FullSOCThr,
 			     MAX17042_BATTERY_FULL << 8);
+
+	/*
+	 * The MAX77705's gauge is a ModelGauge m5 like the MAX17055, with a current
+	 * alert window (IAlrtTh). The phone comes out of its boot chain with it at
+	 * 0x0003: an alert above 0 mA and below 240 mA, so at any current one of
+	 * them holds and ALRT never goes inactive; with alerts enabled that is an
+	 * interrupt storm (~350 a second). Samsung's driver never writes the
+	 * register and gets by because its first alert turns alerts off for good.
+	 * Open the window as at power-on, so only the SOC and voltage alerts count.
+	 */
+	if (of_device_is_compatible(dev->of_node, "maxim,max77705-battery"))
+		regmap_write(chip->regmap, MAX17055_IAlrtTh, 0x7f80);
 
 	if (irq) {
 		unsigned int flags = IRQF_ONESHOT | IRQF_SHARED | IRQF_PROBE_SHARED;
