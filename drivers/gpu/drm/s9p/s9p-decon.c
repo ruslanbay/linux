@@ -46,11 +46,13 @@
 #include <linux/backlight.h>
 #include <linux/bitfield.h>
 #include <linux/cleanup.h>
+#include <linux/device/faux.h>
 #include <linux/ktime.h>
 #include <linux/mutex.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/sysfs.h>
 #include <linux/unaligned.h>
 #include <linux/wait.h>
 
@@ -393,6 +395,11 @@ struct s9p_decon {
 	void *black_cpu;
 	dma_addr_t black_dma;
 	struct backlight_device *bl;	/* the panel's AOR (s9p_panel_bl_*) */
+	/* the panel's low power mode, for an always-on display (s9p_alpm_*) */
+	unsigned int lpm_nits;		/* its luminance; 0, the normal mode */
+	ktime_t panel_on;		/* the last sleep-out */
+	struct faux_device *dsi_faux;	/* the DSI host's device */
+	struct mipi_dsi_host dsi_host;	/* the home of the `lpm` file */
 	/*
 	 * Held for every flip and every panel command, and while the pipe
 	 * goes up or down: a command wants the frame trigger off (see
@@ -896,6 +903,7 @@ static void s9p_panel_up(struct s9p_decon *priv)
 				   ARRAY_SIZE(s9p_fhd_after_sleep_out));
 	}
 	s9p_do_seq(priv, display_on, ARRAY_SIZE(display_on));
+	priv->panel_on = ktime_get();
 }
 
 /* ------------------------------------------------------ resolution (FHD+) */
@@ -1122,15 +1130,16 @@ static void s9p_panel_bl_apply(struct s9p_decon *priv)
 /*
  * The backlight core's update_status, its suspend and resume included: off,
  * blanked or suspended, backlight_get_brightness() is 0, AOR's darkest.
- * While the pipe is down the level waits for its enable. A failed write has
- * been logged; the level stays the one asked for.
+ * While the pipe is down the level waits for its enable, and in low power
+ * mode, which has a luminance of its own, for the way out of it. A failed
+ * write has been logged; the level stays the one asked for.
  */
 static int s9p_panel_set_brightness(struct backlight_device *bd)
 {
 	struct s9p_decon *priv = bl_get_data(bd);
 
 	guard(mutex)(&priv->cmd_lock);
-	if (priv->enabled)
+	if (priv->enabled && !priv->lpm_nits)
 		s9p_panel_bl_apply(priv);
 	return 0;
 }
@@ -1160,6 +1169,328 @@ static void s9p_panel_bl_probe(struct s9p_decon *priv, struct device *dev)
 	}
 	scoped_guard(mutex, &priv->cmd_lock)
 		priv->bl = bd;
+}
+
+/* ------------------------------------------------- always-on display (HLPM) */
+
+/*
+ * The S6E3HA8's low power mode for an always-on display, stock's HLPM: the
+ * panel shows the picture in its memory at a luminance of its own, 2, 10,
+ * 30 or 60 nits, whatever the backlight says, and flips go on updating it.
+ * VibeOS's shell finds it as an `lpm` file on a MIPI DSI device, as on the
+ * Galaxy S10e: it writes 10 once its always-on display is up and 0 when the
+ * phone wakes.
+ *
+ * Entering is stock's __panel_seq_set_alpm() (panel/panel_drv.c): the
+ * 124 ms from the sleep-out of its __delay_normal_alpm(), then alpm-enter-seq
+ * (star_a3_s0_alpm_enter_cmdtbl) and the AOD driver's enter_aod
+ * (s6e3ha8_aod_enter_aod_cmdtbl, sent by its CONFIG_EXTEND_LIVE_CLOCK).
+ * Leaving is __panel_seq_exit_alpm(): exit_aod (s6e3ha8_aod_exit_aod_cmdtbl),
+ * then alpm-exit-seq (star_a3_s0_alpm_exit_cmdtbl), then the backlight's
+ * level again. The bytes are stock's for this panel, star_a3_s0, from
+ * s6e3ha8_star_a3_s0_panel.h and s6e3ha8_aod_panel.h; the luminance rows
+ * are the HLPM layer of its LPM tables.
+ *
+ * Not done here, as stock does it around the doze: the self-drawn clock and
+ * its images, the self mask, the display PMIC's 1.5 V and short detection
+ * (no driver for it here). Low power mode neither sleeps nor resets the
+ * panel, so FHD+ stays as it is.
+ */
+#define S9P_ALPM_ENTER_DELAY_US		124000	/* alpm-enter-delay-seq */
+#define S9P_ONE_FRAME_60HZ_US		16700	/* star_a3_s0_wait_1_frame_in_60hz */
+
+struct s9p_alpm_level {
+	unsigned int nits;
+	u8 lpm_nit[7];		/* STAR_A3_S0_LPM_NIT, with its HLPM row */
+	u8 lpm_mode[2];		/* STAR_A3_S0_LPM_MODE, with its HLPM row */
+};
+
+static const struct s9p_alpm_level s9p_alpm_levels[] = {
+	{  2, { 0xbb, 0x05, 0x0c, 0xbb, 0x4f, 0x4f, 0x84 }, { 0x53, 0x03 } },
+	{ 10, { 0xbb, 0x05, 0x0c, 0x9b, 0xee, 0x4f, 0x84 }, { 0x53, 0x02 } },
+	{ 30, { 0xbb, 0x05, 0x0c, 0x6b, 0x3f, 0x4f, 0x84 }, { 0x53, 0x02 } },
+	{ 60, { 0xbb, 0x05, 0x0c, 0x0b, 0x10, 0x4f, 0x04 }, { 0x53, 0x02 } },
+};
+
+/* s6e3ha8_star_a3_s0_panel.h */
+static const u8 s9p_lpm_aor[] = { 0xb1, 0x0b, 0x74 };
+static const u8 s9p_avs_on[] = { 0xfd, 0x03 };			/* at 2Bh */
+static const u8 s9p_avc2_off[] = { 0xf4, 0xeb, 0x23, 0x0b, 0x17, 0x8a };
+static const u8 s9p_avc2_on[] = { 0xf4, 0xeb, 0x23, 0x0b, 0x17, 0xca };
+static const u8 s9p_lpm_off_nit[] = { 0xbb, 0x01 };	/* star_a3_s0_lpm_off_table */
+static const u8 s9p_exit_alpm[] = { 0x53, 0x00 };
+/* s6e3ha8_aod_panel.h */
+static const u8 s9p_aod_move_setting[] = { 0xfe, 0x00 };	/* at 15h */
+static const u8 s9p_aod_aod_setting[] = {
+	0x76, 0x09, 0x0f, 0x85, 0xa0, 0x0b, 0x90
+};
+static const u8 s9p_aod_normal_setting[] = { 0x76, 0x09, 0x0f, 0x00 };
+static const u8 s9p_aod_timer_off_ctrl[] = { 0x77, 0x00, 0x00 };
+static const u8 s9p_aod_digital_blink_off[] = { 0x79, 0x00, 0x00 };
+
+static const struct s9p_step s9p_aod_enter_aod_seq[] = {
+	S9P_KEYINFO(3, true),
+	S9P_PKTINFO_OFS(s9p_aod_move_setting, 0x15),
+	S9P_PKTINFO(s9p_aod_aod_setting),
+	S9P_KEYINFO(3, false),
+};
+
+static const struct s9p_step s9p_aod_exit_aod_seq[] = {
+	S9P_KEYINFO(2, true),
+	S9P_PKTINFO(s9p_aod_normal_setting),
+	S9P_PKTINFO(s9p_aod_timer_off_ctrl),
+	S9P_PKTINFO(s9p_aod_digital_blink_off),
+	S9P_KEYINFO(2, false),
+};
+
+static const struct s9p_step s9p_alpm_exit_seq[] = {
+	S9P_KEYINFO(2, true),
+	S9P_PKTINFO(s9p_lpm_off_nit),
+	S9P_PKTINFO(s9p_avc2_on),
+	S9P_PKTINFO(s9p_exit_alpm),
+	S9P_KEYINFO(2, false),
+};
+
+/* stock's __delay_normal_alpm(): against a current leak after a sleep-out */
+static void s9p_delay_normal_alpm(struct s9p_decon *priv)
+{
+	s64 gap = ktime_us_delta(ktime_get(), priv->panel_on);
+
+	if (gap >= 0 && gap < S9P_ALPM_ENTER_DELAY_US)
+		fsleep(S9P_ALPM_ENTER_DELAY_US - gap);
+}
+
+/* into low power mode at @l. Called with cmd_lock held and the pipe up. */
+static int s9p_panel_seq_set_alpm(struct s9p_decon *priv,
+				  const struct s9p_alpm_level *l)
+{
+	const struct s9p_step alpm_enter[] = {
+		S9P_KEYINFO(2, true),
+		S9P_PKTINFO(s9p_lpm_aor),
+		S9P_PKTINFO(s9p_gamma_update),
+		S9P_KEYINFO(2, false),
+		S9P_DLYINFO(S9P_ONE_FRAME_60HZ_US),
+		S9P_KEYINFO(2, true),
+		S9P_PKTINFO(l->lpm_nit),
+		S9P_KEYINFO(3, true),
+		S9P_PKTINFO_OFS(s9p_avs_on, 0x2b),
+		S9P_KEYINFO(3, false),
+		S9P_PKTINFO(l->lpm_mode),
+		S9P_PKTINFO(s9p_avc2_off),
+		S9P_PKTINFO(s9p_gamma_update),
+		S9P_KEYINFO(2, false),
+	};
+	int ret;
+
+	s9p_delay_normal_alpm(priv);
+	s9p_cmd_window_open(priv);
+	ret = s9p_do_seq(priv, alpm_enter, ARRAY_SIZE(alpm_enter));
+	if (!ret)
+		ret = s9p_do_seq(priv, s9p_aod_enter_aod_seq,
+				 ARRAY_SIZE(s9p_aod_enter_aod_seq));
+	s9p_cmd_window_close(priv);
+	return ret;
+}
+
+/* out of low power mode. Called with cmd_lock held and the pipe up. */
+static int s9p_panel_seq_exit_alpm(struct s9p_decon *priv)
+{
+	int ret;
+
+	s9p_cmd_window_open(priv);
+	ret = s9p_do_seq(priv, s9p_aod_exit_aod_seq,
+			 ARRAY_SIZE(s9p_aod_exit_aod_seq));
+	if (!ret)
+		ret = s9p_do_seq(priv, s9p_alpm_exit_seq,
+				 ARRAY_SIZE(s9p_alpm_exit_seq));
+	s9p_cmd_window_close(priv);
+	return ret;
+}
+
+/*
+ * To @l's luminance, from the normal mode or from another luminance (stock's
+ * panel_update_doze() runs the entry again for that), or back to the normal
+ * mode with @l NULL. An entry that fails goes back out, so that the panel is
+ * not left halfway; an exit that fails is tried once more, and otherwise the
+ * mode stays set, with the backlight still kept out of it, for the next write
+ * to try again. Called with cmd_lock held and the pipe up.
+ */
+static int s9p_alpm_update(struct s9p_decon *priv,
+			   const struct s9p_alpm_level *l)
+{
+	struct device *dev = priv->drm.dev;
+	int ret;
+
+	if (l) {
+		ret = s9p_panel_seq_set_alpm(priv, l);
+		if (!ret) {
+			WRITE_ONCE(priv->lpm_nits, l->nits);
+			dev_info(dev, "low power mode: %u nits\n", l->nits);
+			return 0;
+		}
+		dev_err(dev, "low power mode at %u nits failed (%d), back to the normal mode\n",
+			l->nits, ret);
+		if (s9p_panel_seq_exit_alpm(priv))
+			dev_err(dev, "and leaving it failed too\n");
+	} else {
+		ret = s9p_panel_seq_exit_alpm(priv);
+		if (ret)
+			ret = s9p_panel_seq_exit_alpm(priv);
+		if (ret) {
+			dev_err(dev, "leaving low power mode failed (%d)\n", ret);
+			return ret;
+		}
+		dev_info(dev, "low power mode off\n");
+	}
+	WRITE_ONCE(priv->lpm_nits, 0);
+	s9p_panel_bl_apply(priv);
+	return ret;
+}
+
+/* lpm: 0 for the normal mode, or 2, 10, 30 or 60 for that many nits */
+static ssize_t s9p_lpm_attr_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct s9p_decon *priv = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(priv->lpm_nits));
+}
+
+static ssize_t s9p_lpm_attr_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct s9p_decon *priv = dev_get_drvdata(dev);
+	const struct s9p_alpm_level *l = NULL;
+	unsigned int nits, i;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &nits);
+	if (ret)
+		return ret;
+	for (i = 0; nits && i < ARRAY_SIZE(s9p_alpm_levels); i++)
+		if (s9p_alpm_levels[i].nits == nits)
+			l = &s9p_alpm_levels[i];
+	if (nits && !l)
+		return -EINVAL;
+	if (!priv->dsim || !s9p_panel_dcs)
+		return -ENODEV;
+
+	guard(mutex)(&priv->cmd_lock);
+	if (nits == priv->lpm_nits)
+		return count;
+	/* blanked, the panel sleeps, and it wakes in the normal mode */
+	if (!priv->enabled)
+		return -EBUSY;
+	ret = s9p_alpm_update(priv, l);
+	return ret ? ret : count;
+}
+
+/*
+ * sleep_ok: always 1. This panel comes back from blanking (sleep-in, then
+ * the sleep-out with FHD+'s format again), so the shell may blank it when
+ * there is nothing to show and keep low power mode for its always-on
+ * display. The S10e's panel driver has no such file: its DSI link does not
+ * come back once it went down.
+ */
+static ssize_t s9p_sleep_ok_attr_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "1\n");
+}
+
+static struct device_attribute s9p_attr_lpm =
+	__ATTR(lpm, 0644, s9p_lpm_attr_show, s9p_lpm_attr_store);
+static struct device_attribute s9p_attr_sleep_ok =
+	__ATTR(sleep_ok, 0444, s9p_sleep_ok_attr_show, NULL);
+
+static struct attribute *s9p_alpm_dev_attrs[] = {
+	&s9p_attr_lpm.attr,
+	&s9p_attr_sleep_ok.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(s9p_alpm_dev);
+
+/*
+ * Where `lpm` lives: a MIPI DSI device of type "s9p-panel" on a DSI host of
+ * this driver's (s9p-dsi.0 on the mipi-dsi bus), bound by a DSI driver of
+ * the same name whose dev_groups carry the files, so that they are there
+ * when udev sees the bind. The device package's 63-starlte-panel-aod.rules
+ * matches that driver and gives `lpm` to the video group. The host sits on
+ * a faux device of its own, "s9p-dsi", so that its teardown concerns that
+ * device alone. Nothing goes through the host: the panel's commands keep
+ * to cmd_lock and the command window.
+ */
+#define S9P_ALPM_DSI_NAME		"s9p-panel"
+
+static ssize_t s9p_alpm_host_transfer(struct mipi_dsi_host *host,
+				      const struct mipi_dsi_msg *msg)
+{
+	return -EOPNOTSUPP;
+}
+
+static const struct mipi_dsi_host_ops s9p_alpm_host_ops = {
+	.transfer = s9p_alpm_host_transfer,
+};
+
+static int s9p_alpm_dsi_probe(struct mipi_dsi_device *dsi)
+{
+	struct s9p_decon *priv = container_of(dsi->host, struct s9p_decon,
+					      dsi_host);
+
+	mipi_dsi_set_drvdata(dsi, priv);
+	return 0;
+}
+
+static struct mipi_dsi_driver s9p_alpm_dsi_driver = {
+	.probe = s9p_alpm_dsi_probe,
+	.driver = {
+		.name = S9P_ALPM_DSI_NAME,
+		.dev_groups = s9p_alpm_dev_groups,
+	},
+};
+
+static void s9p_alpm_host_remove(void *data)
+{
+	struct s9p_decon *priv = data;
+
+	/* unregisters the panel's DSI device with the host */
+	mipi_dsi_host_unregister(&priv->dsi_host);
+	faux_device_destroy(priv->dsi_faux);
+}
+
+static void s9p_alpm_host_add(struct s9p_decon *priv, struct device *dev)
+{
+	const struct mipi_dsi_device_info info = {
+		.type = S9P_ALPM_DSI_NAME,
+	};
+	struct mipi_dsi_device *dsi;
+	int ret;
+
+	if (!priv->dsim)
+		return;
+	priv->dsi_faux = faux_device_create("s9p-dsi", dev, NULL);
+	if (!priv->dsi_faux) {
+		dev_warn(dev, "no DSI host for the panel's low power mode\n");
+		return;
+	}
+	priv->dsi_host.dev = &priv->dsi_faux->dev;
+	priv->dsi_host.ops = &s9p_alpm_host_ops;
+	ret = mipi_dsi_host_register(&priv->dsi_host);
+	if (ret) {
+		dev_warn(dev, "the panel's DSI host: %d, no low power mode\n", ret);
+		faux_device_destroy(priv->dsi_faux);
+		return;
+	}
+	dsi = mipi_dsi_device_register_full(&priv->dsi_host, &info);
+	if (IS_ERR(dsi)) {
+		dev_warn(dev, "the panel's DSI device: %pe, no low power mode\n",
+			 dsi);
+		s9p_alpm_host_remove(priv);
+		return;
+	}
+	if (devm_add_action_or_reset(dev, s9p_alpm_host_remove, priv))
+		dev_warn(dev, "the panel's DSI device could not stay: no low power mode\n");
 }
 
 /* ----------------------------------------------------------------- pipe */
@@ -1243,6 +1574,10 @@ static void s9p_decon_pipe_disable(struct drm_simple_display_pipe *pipe)
 	 */
 	drm_crtc_vblank_off(&pipe->crtc);
 	mutex_lock(&priv->cmd_lock);
+	/* the wake is to come up in the normal mode */
+	if (priv->lpm_nits && s9p_panel_seq_exit_alpm(priv))
+		dev_warn(priv->drm.dev, "blanking: low power mode not left\n");
+	WRITE_ONCE(priv->lpm_nits, 0);
 	s9p_decon_blank(priv);
 	s9p_frame_start_irq_set(priv, false);
 	priv->enabled = false;
@@ -1719,6 +2054,7 @@ static int s9p_decon_probe(struct platform_device *pdev)
 		goto err_config;
 
 	s9p_panel_bl_probe(priv, &pdev->dev);
+	s9p_alpm_host_add(priv, &pdev->dev);
 	drm_client_setup_with_fourcc(drm, s9p_formats[0]);
 	drm_info(drm, "DECON scanout %ux%u on window %u\n",
 		 priv->width, priv->height, priv->win);
@@ -1746,6 +2082,9 @@ static struct platform_driver s9p_decon_driver = {
  * finds it and it cannot come back afterwards */
 static int __init s9p_decon_init(void)
 {
+	/* the DSI driver first, so that it binds the device the probe makes */
+	if (mipi_dsi_driver_register(&s9p_alpm_dsi_driver))
+		pr_warn("s9p-decon: no driver for the panel's DSI device: no low power mode\n");
 	return platform_driver_register(&s9p_decon_driver);
 }
 late_initcall(s9p_decon_init);
