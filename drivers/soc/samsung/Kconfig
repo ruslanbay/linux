@@ -84,4 +84,23 @@ config SAMSUNG_PM_CHECK_CHUNKSIZE
 config EXYNOS_REGULATOR_COUPLER
 	bool "Exynos SoC Regulator Coupler" if COMPILE_TEST
 	depends on ARCH_EXYNOS || COMPILE_TEST
+
+config S9P_CLKGATE
+	bool "Exynos 9810 clock gates and USI setup from the device tree"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	help
+	  Opens CMU gates, re-enables PLLs and writes USI mode, reset and
+	  option registers listed in a "s9p,clock-gates" node, at
+	  postcore_initcall. A stand-in for the missing Exynos 9810 clock
+	  driver: Samsung's kernels leave these off when they reboot.
+
+config S9P_MAX77705_MUIC
+	tristate "MAX77705 USB-C D+/D- path switch (Galaxy S9, S9+)"
+	depends on I2C && (ARCH_EXYNOS || COMPILE_TEST)
+	help
+	  Routes the MAX77705 Type-C MCU's D+/D- switches to the AP over I2C
+	  (CONTROL1 = USB), and again whenever VBUS reappears. After the reset
+	  Samsung's kernels give the MCU at shutdown the switches are open,
+	  and a USB gadget is not seen by the host.
+
 endif

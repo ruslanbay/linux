@@ -31,6 +31,48 @@
 		};
 	};
 
+	/*
+	 * The MAX77705's bus, USI_CMGP03 (hsi2c@14360000), arrives switched off:
+	 * Samsung's I2C driver gates its clock after each transfer and TWRP's kernel
+	 * releases PLL_SHARED2 and the peripherals before it reboots (every transfer
+	 * timed out, stage1-b). Until there is a 9810 CMU driver, s9p-clkgate opens
+	 * the chain from CMU top to the USI's ports, turns PLL_SHARED2 back on and
+	 * sets the USI to I2C, out of reset, clock requested. The registers and
+	 * their order are those of SheroAbi's S9+ port (vendor cmucal-sfr tables),
+	 * its CMGP/I2C entries only; U-Boot opens the USB gates.
+	 */
+	clock-gates {
+		compatible = "s9p,clock-gates";
+		s9p,dump-registers = <0x1a240220>,	/* PLL_CON0_PLL_SHARED2 */
+				     <0x1a2418ec>,	/* DIV_PLL_SHARED2_DIV2 */
+				     <0x1a241028>,	/* MUX_CLKCMU_CMGP_BUS */
+				     <0x1a242028>,	/* GATE_CLKCMU_CMGP_BUS */
+				     <0x14200100>,	/* CMGP BUS_USER mux */
+				     <0x14201018>,	/* MUX_CLK_USI_CMGP03 */
+				     <0x14201814>,	/* DIV_CLK_USI_CMGP03 */
+				     <0x14202014>,	/* GATE_CLK_USI_CMGP03 */
+				     <0x142020a8>,	/* USI_CMGP03 IPCLK gate */
+				     <0x142020ac>,	/* USI_CMGP03 PCLK gate */
+				     <0x14203050>,	/* QCH_CON_USI_CMGP03 */
+				     <0x14212030>,	/* CMGP USI03 SW_CONF */
+				     <0x14220180>,	/* gpm14 CON (PMIC SCL) */
+				     <0x142201a0>;	/* gpm15 CON (PMIC SDA) */
+		s9p,gate-registers = <0x14202014>,	/* GATE_CLK_USI_CMGP03 */
+				     <0x1a242028>,	/* GATE_CLKCMU_CMGP_BUS (CMU top) */
+				     <0x142020a8>,	/* USI_CMGP03 IPCLK port */
+				     <0x142020ac>;	/* USI_CMGP03 PCLK port */
+		s9p,set-registers = <0x14212030 0x4>,	/* CMGP USI03 SW_CONF: I2C */
+				    <0x143600c4 0x0>;	/* USI_CMGP03 USI_CON: reset off */
+		s9p,or-registers = <0x143600c8 0x2>;	/* USI_CMGP03 USI_OPTION: CLKREQ_ON */
+		s9p,pll-enable = <0x1a240220>;		/* PLL_CON0_PLL_SHARED2 */
+	};
+
+	hsi2c_clk_stub: clock-hsi2c-stub {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <200000000>;
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 
@@ -77,6 +119,86 @@
 		#size-cells = <1>;
 		ranges;
 
+		/*
+		 * The firmware's carve-outs, from the FDT S-Boot hands this phone
+		 * (TWRP's /sys/firmware/fdt, G960FXXUHFVG4) and its command line
+		 * (the sec_*_log windows, kaslr_region). U-Boot passes this
+		 * devicetree, not S-Boot's, so they are listed here. Android's
+		 * dynamic ION heaps are left out.
+		 */
+		sec-debug@80000000 {
+			reg = <0x0 0x80000000 0x2000>;
+			no-map;
+		};
+
+		sboot-logs@91202000 {
+			reg = <0x0 0x91202000 0x59a000>;
+			no-map;
+		};
+
+		rkp@af800000 {
+			reg = <0x0 0xaf800000 0x2000000>;
+			no-map;
+		};
+
+		tima@b8000000 {
+			reg = <0x0 0xb8000000 0x200000>;
+			no-map;
+		};
+
+		seclog@c0000000 {
+			reg = <0x0 0xc0000000 0x80000>;
+			no-map;
+		};
+
+		secure-camera@e1900000 {
+			reg = <0x0 0xe1900000 0x1e00000>;
+			no-map;
+		};
+
+		modem@f0000000 {
+			reg = <0x0 0xf0000000 0x9200000>;
+			no-map;
+		};
+
+		cp-logging@f9200000 {
+			reg = <0x0 0xf9200000 0x2000000>;
+			no-map;
+		};
+
+		abox@fb200000 {
+			reg = <0x0 0xfb200000 0x2800000>;
+			no-map;
+		};
+
+		/* exynos_ss (0xfda00000-0xff608000) around the ramoops window, its
+		 * log_pstore, up to the camera firmware */
+		debug-snapshot@fda00000 {
+			reg = <0x0 0xfda00000 0x1310000>;
+			no-map;
+		};
+
+		/* plain persistent_ram, as the S9+ port: TWRP's kernel reads it back */
+		ramoops@fed10000 {
+			compatible = "ramoops";
+			reg = <0x0 0xfed10000 0x8000>;
+			record-size = <0x4000>;
+			console-size = <0x4000>;
+			pmsg-size = <0x0>;
+			ftrace-size = <0x0>;
+			ecc-size = <0x0>;
+		};
+
+		debug-snapshot@fed18000 {
+			reg = <0x0 0xfed18000 0xae8000>;
+			no-map;
+		};
+
+		camera-firmware@ff800000 {
+			reg = <0x0 0xff800000 0x800000>;
+			no-map;
+		};
+
 		framebuffer@cc000000 {
 			reg = <0x0 0xcc000000 (1440 * 2960 * 4)>;
 			no-map;
@@ -86,6 +208,15 @@
 
 &oscclk {
 	clock-frequency = <26000000>;
+};
+
+&pinctrl_cmgp {
+	hsi2c40_bus: hsi2c40-bus-pins {
+		samsung,pins = "gpm14-0", "gpm15-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
 };
 
 &pinctrl_alive {
@@ -115,5 +246,60 @@
 		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
 		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+};
+
+&pmu_system_controller {
+	/*
+	 * S-Boot's reboot reason, PMU INFORM3 (downstream sec_reboot.c):
+	 * 0x12345670 | 0 normal, 1 download, 4 recovery. INFORM2 = 0x12345678
+	 * (no LPM charging) is set by the bootloader shim on every boot.
+	 */
+	reboot-mode {
+		compatible = "syscon-reboot-mode";
+		offset = <0x80c>;
+		mode-normal = <0x12345670>;
+		mode-download = <0x12345671>;
+		mode-recovery = <0x12345674>;
+	};
+};
+
+&usbdrd {
+	status = "okay";
+};
+
+&usbdrd_phy {
+	status = "okay";
+};
+
+/*
+ * The MAX77705 (PMIC, charger, fuel gauge and the USB-C MCU) on hsi2c@14360000,
+ * as in S-Boot's device tree (usi-i2c-v2, SPI 6, gpm14-0/gpm15-0, 200 MHz)
+ * and in SheroAbi's S9+ port. There is no 9810 CMU driver yet: S-Boot leaves
+ * the bus clock running at 200 MHz, so a fixed clock stands in for it.
+ */
+&soc {
+	hsi2c_40: i2c@14360000 {
+		compatible = "samsung,exynosautov9-hsi2c";
+		reg = <0x14360000 0x1000>;
+		interrupts = <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		clocks = <&hsi2c_clk_stub>, <&hsi2c_clk_stub>;
+		clock-names = "hsi2c", "hsi2c_pclk";
+		clock-frequency = <370000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&hsi2c40_bus>;
+
+		/*
+		 * The Type-C MCU inside the MAX77705. Samsung's kernels reset it
+		 * at shutdown, which leaves its D+/D- switches open (0x3f); its
+		 * downstream driver sends CONTROL1 = 0x09 (to the AP) on a USB
+		 * attach, and this does the same.
+		 */
+		muic@25 {
+			compatible = "samsung,s9p-max77705-muic";
+			reg = <0x25>;
+		};
 	};
 };
