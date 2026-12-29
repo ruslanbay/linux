@@ -25,11 +25,24 @@ the kernel configuration and the root file system settings (see `mobian/` below)
 Releases
 ========
 
-None yet: VibeOS has no Galaxy S9 release. `main` is the source of the kernel the test phone runs (its boot
-image "stage 4i12", 2026-12-26).
+VibeOS 0.3.1 (vibeos-0.3.1-starlte.zip): its boot image is built from tag `s9-0.3.1`, the kernel code of stage
+4i12o with the release's initramfs, configuration and boot image tools in `mobian/release-0.3.1/` (see its
+README). `main` is also the source of the kernel the test phone runs (stage 4i12o, 2026-12-28).
 
 New in this version
 ===================
+
+Stage 4i12o (2026-12-28), after 4i12 (2026-12-26):
+
+* **The GPU on this chip's own voltages.** Each GPU step runs on the voltage of the APM firmware's own table
+  (725 mV at 572 MHz, 687.5 at 455, 618.75 at 260), where every step ran on 950 mV, at which the GPU's PLL failed
+  to lock now and then and the GPU faulted (artefacts on the screen). Panfrost powers the GPU off as Samsung's
+  kbase driver does: the caches cleaned first, then a wait for each block to be off.
+* **The display:** a page flip's event goes out only once the flip has latched, so the compositor no longer draws
+  into the buffer the panel is still being sent; DECON is put at rest for system sleep, as stock does.
+* **Deep sleep, in progress:** what SYS_SLEEP takes with it put back (the PERIC dividers, the pins' power-down
+  state, the Bluetooth UART's latched interrupt, the PCIe link to Wi-Fi), the cluster-0 watchdog as an optional
+  sleep guard, stock's TMU switch-off and pmucal_lpm_init rows behind parameters, and logs at the SYS_SLEEP call.
 
 Stage 4i12 (2026-12-26), after 4i10e (2026-12-25):
 
@@ -243,6 +256,7 @@ mobian/
 | `uboot/starlte-ubshim.S`, `uboot/build-ubshim.sh` | the shim in front of U-Boot (see Booting it) |
 | `uboot/starlte-fit.its`, `uboot/make-boot.sh`, `uboot/mkboot-starlte.py` | the FIT and the BOOT image |
 | `initramfs/init`, `initramfs/build-initramfs.sh` | the initramfs and its builder |
+| `release-0.3.1/` | VibeOS 0.3.1's boot image for the S9: its initramfs (`init`), configuration, shim and image tools, with how to build it |
 | `rootfs/` | the files the root needs on the S9, where they go: suspend off, UFS power states, systemd's watchdog, Mesa's AFBC off, input-boost's floors, `starlte-reached.service` |
 | `tools/split-userdata.sh`, `tools/gptcheck.py`, `tools/s10e-part-data-option.diff` | the `linux` partition, from TWRP |
 | `tools/flash-boot.sh`, `tools/flash-boot-ssh.sh` | writing BOOT from TWRP or from VibeOS, with a log of each write and its undo |

@@ -1,0 +1,40 @@
+/dts-v1/;
+/* FIT that S-Boot loads as the boot image's ramdisk (at 0x89000000); U-Boot boots it with
+ * bootm ${prevbl_initrd_start_addr}. After G780F/kit/uboot/r8s-fit.its. The kernel goes to
+ * 0xa0000000, 2 MiB aligned, between S-Boot's log windows (end 0x9179c000) and rkp
+ * (0xaf800000): room for a 248 MiB Image. */
+/ {
+	description = "starlte mainline";
+	#address-cells = <1>;
+
+	images {
+		kernel {
+			description = "Linux (initramfs built in)";
+			data = /incbin/("Image.gz");
+			type = "kernel";
+			arch = "arm64";
+			os = "linux";
+			compression = "gzip";
+			load = <0xa0000000>;
+			entry = <0xa0000000>;
+			hash { algo = "sha256"; };
+		};
+		fdt {
+			description = "exynos9810-starlte";
+			data = /incbin/("exynos9810-starlte.dtb");
+			type = "flat_dt";
+			arch = "arm64";
+			compression = "none";
+			hash { algo = "sha256"; };
+		};
+	};
+
+	configurations {
+		default = "starlte";
+		starlte {
+			description = "exynos9810-starlte";
+			kernel = "kernel";
+			fdt = "fdt";
+		};
+	};
+};
