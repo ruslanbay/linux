@@ -1281,11 +1281,32 @@
 	decon@16030000 {
 		compatible = "samsung,exynos9810-decon";
 		reg = <0x16030000 0x10000>,	/* DECON0 + blender windows */
-		      <0x16070000 0x7000>;	/* DPU_DMA common + IDMA channels
+		      <0x16070000 0x7000>,	/* DPU_DMA common + IDMA channels
 						 * 0..5 at 0x16071000+0x1000*ch */
+		      <0x16050000 0x1000>;	/* DECON2, for the DisplayPort */
 		interrupts = <GIC_SPI 182 IRQ_TYPE_LEVEL_HIGH>,	/* frame start */
 			     <GIC_SPI 183 IRQ_TYPE_LEVEL_HIGH>,	/* frame done */
-			     <GIC_SPI 188 IRQ_TYPE_LEVEL_HIGH>;	/* extra */
+			     <GIC_SPI 188 IRQ_TYPE_LEVEL_HIGH>,	/* extra */
+			     <GIC_SPI 194 IRQ_TYPE_LEVEL_HIGH>;	/* DECON2's frame start */
+	};
+
+	/*
+	 * The DisplayPort link controller and the DP half of the USB/DP combo
+	 * PHY, the bridge behind DECON2 (drm/s9p's s9p-dp), for USB-C to HDMI
+	 * adapters and docks; the MAX77705's USB-C driver enters the alternate
+	 * mode. From stock's displayport@11090000: dp,aux_sw_oe = expander 4
+	 * (low: on), dp,sbu_sw_sel = expander 1, dp,usb_con_sel = gpg0-4.
+	 * "usbcon" is the USB PHY's block, only read and its COMBO_PMA_CTRL
+	 * written: the driver maps it without requesting it.
+	 */
+	displayport@11090000 {
+		compatible = "samsung,exynos9810-dp";
+		reg = <0x11090000 0x10000>, <0x110a0000 0x1000>, <0x11100000 0x100>;
+		reg-names = "dp", "pma", "usbcon";
+		interrupts = <GIC_SPI 248 IRQ_TYPE_LEVEL_HIGH>;
+		aux-en-gpios = <&expander 4 GPIO_ACTIVE_LOW>;
+		sbu-sel-gpios = <&expander 1 GPIO_ACTIVE_HIGH>;
+		port-gpios = <&gpg0 4 GPIO_ACTIVE_LOW>;
 	};
 
 	/*

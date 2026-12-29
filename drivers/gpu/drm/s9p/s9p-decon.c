@@ -84,6 +84,8 @@
 #include <linux/of.h>
 #include <video/mipi_display.h>
 
+#include "s9p-dp.h"
+
 #define DRIVER_NAME "exynos"
 
 /* The framebuffer sboot scans out (its boot logo), from the port's DT. */
@@ -409,6 +411,21 @@ struct s9p_decon {
 	struct mutex cmd_lock;
 	/* how often each test key level is open, as stock's props.key[] */
 	unsigned int key_open[S9P_KEY_LEVELS + 1];
+
+	/* the DisplayPort output: DECON2, window 4 on G1 (s9p_dp_*) */
+	struct drm_simple_display_pipe dp_pipe;
+	struct device_node *dp_np;	/* s9p-dp's node */
+	struct drm_bridge *dp_bridge;	/* set once s9p-dp has bound */
+	struct notifier_block dp_bus_nb;
+	struct work_struct dp_attach_work;
+	void __iomem *decon2;
+	void __iomem *dp_dma;		/* G1's IDMA, inside the DPU_DMA region */
+	void __iomem *dp_dpp;		/* G1's DPP */
+	struct mutex dp_lock;		/* DECON2 start, flips and stop */
+	struct drm_pending_vblank_event *dp_event;	/* under event_lock */
+	u32 dp_saved_270, dp_saved_dma_en, dp_saved_dpp_en;
+	u32 dp_win_ctl0, dp_win_ctl1;
+	bool dp_pipe_ok, dp_running;
 };
 
 #define to_s9p_decon(x) container_of(x, struct s9p_decon, drm)
@@ -1696,6 +1713,7 @@ static int s9p_decon_pipe_check(struct drm_simple_display_pipe *pipe,
 	unsigned int line;
 
 	if (!fb)
+		return 0;
 	line = fb->pitches[0] / 4;
 	if (fb->pitches[0] % 4 || line < priv->width || line > 0x3fff ||
 	    fb->height < priv->height)
@@ -1753,6 +1771,628 @@ static const struct drm_connector_funcs s9p_conn_funcs = {
 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
 };
+
+/* ------------------------------------------------------------ DisplayPort */
+
+#if IS_ENABLED(CONFIG_DRM_S9P_DP)
+/*
+ * DECON2 to the DisplayPort, after the Galaxy S10e's exynos9820-decon-kms
+ * (decon2_start/stop, vgrfs_set_fb), with the 9810's values from stock
+ * dpu_9810 decon_reg.c and dpp_reg.c. It was tried first from a test module
+ * (12-24: 1920x1080 colour bars on the owner's TV, the panel untouched):
+ *
+ *  - DECON2 (the decon node's third region; its frame start is the fourth
+ *    interrupt) takes window 4 on the G1 channel: CHMAP 3, DPU_DMA channel 1
+ *    (0x16072000) and its DPP at 0x16022000, with no scaler and no CSC.
+ *    It uses SRAM 1-3, DECON2_NOCOMP_OUTFIFO0_DPIF, RGB order and video
+ *    mode; the DP controller makes the timing.
+ *  - SysMMU DPUD2 is in bypass: G1 reads physical addresses, as channel 0
+ *    does.
+ *  - In DECON0's space: DP_CONNECTION_CONTROL's SEL_DP0 (set at start, put
+ *    back at stop) and window 4's blend, position and start time. Window 4
+ *    is only ever enabled in DECON2's own DATA_PATH_CONTROL_0, and nothing
+ *    here asks DECON0 for a shadow update.
+ *
+ * The bridge is s9p-dp. It binds after this driver, as its AUX switch sits
+ * on an I2C expander whose driver is a module, so the pipe (plane, CRTC,
+ * encoder) is made at probe without a connector, and the bridge and its
+ * connector join when s9p-dp binds.
+ */
+#define DECON_GC_TEN_BPC		BIT(20)
+#define DECON_GC_SRESET			BIT(28)
+#define DECON_GC_CMD_MODE		BIT(8)
+#define DECON_GC_RUN_STATUS		BIT(4)
+#define DECON_GC_EN			BIT(1)
+#define DECON_GC_EN_F			BIT(0)
+#define DECON_SRAM_SHARE_ENABLE		0x0030
+#define  DECON_SRAM1_3_SHARE		(BIT(16) | BIT(20) | BIT(24))
+#define DECON_EXTRA_TIME_OUT		BIT(4)
+#define DECON_EXTRA_RES_CONFLICT	BIT(8)
+#define DECON_CLOCK_CONTROL_0		0x00f0
+#define  DECON_CC_CG_QACTIVE_MASK	(0x11111 | BIT(24) | BIT(28))
+#define  DECON_CC_TE_QACTIVE_PLL_ON	BIT(28)
+#define DECON_OUTFIFO_TH_CONTROL_0	0x012c
+#define DECON_OUTFIFO_DATA_ORDER	0x0130
+#define  DECON_OUTFIFO_SWAP_MASK	GENMASK(6, 4)
+#define DECON_WIN_MAPCOLOR_EN(w)	BIT(4 * (w) + 1)
+#define DECON_WIN_CHMAP(w, ch)		(((ch) & 7) << (4 * (w)))
+#define DECON_WIN_CHMAP_MASK(w)		(7 << (4 * (w)))
+#define DECON2_NOCOMP_OUTFIFO0_DPIF	0x008
+#define DECON_DP_CONNECTION_CONTROL	0x0270	/* DECON0 */
+#define  DECON_SEL_DP0_MASK		GENMASK(2, 0)
+#define DECON_WIN_CONTROL_0(w)		(0x1000 + (w) * 0x30)	/* DECON0 */
+#define DECON_WIN_CONTROL_1(w)		(0x1004 + (w) * 0x30)
+#define DECON_WIN_START_TIME(w)		(0x1018 + (w) * 0x30)
+#define  DECON_WIN_SRESET		BIT(4)
+
+#define DP_WIN				4
+#define DP_CHMAP_G1			3
+#define DP_DMA_CHAN			1	/* G1's IDMA, 0x16072000 */
+#define DPP_G1_PHYS			0x16022000
+
+#define IDMA_ENABLE			0x0000
+#define  IDMA_SRAM_CLOCK_GATE_EN	BIT(9)
+#define IDMA_IRQ			0x0004
+#define  IDMA_ALL_IRQ_CLEAR		(0x1fb << 16)
+#define  IDMA_ALL_IRQ_MASK		(0x1fb << 1)
+#define  IDMA_IRQ_ENABLE		BIT(0)
+#define IDMA_OUT_CON			0x000c
+#define  IDMA_OUT_FRAME_ALPHA		GENMASK(31, 24)
+#define IDMA_SRC_OFFSET			0x0014
+#define IDMA_DYNAMIC_GATING_EN		0x0058
+#define IDMA_FMT_ARGB8888		0
+#define IDMA_FMT_XRGB8888		4
+#define IDMA_IN_CON_DEFAULT		0x02000000	/* as S-Boot leaves G0 and G1 */
+
+#define DPP_ENABLE			0x0000
+#define  DPP_CLOCK_GATE_EN		(7 << 8)
+#define DPP_IRQ				0x0004
+#define  DPP_ALL_IRQ_CLEAR		(0x21 << 16)
+#define  DPP_ALL_IRQ_MASK		(0x21 << 1)
+#define  DPP_IRQ_ENABLE			BIT(0)
+#define DPP_IN_CON			0x0008
+#define DPP_DYNAMIC_GATING_EN		0x0a54
+#define DPP_LINECNT_CON			0x0d00
+
+/* read before DECON2, G1 or SysMMU DPUD2 is touched: open, or no DisplayPort */
+#define PMU_PD_DPU_STATUS		0x14064024
+static const struct {
+	const char *name;
+	phys_addr_t pa;
+	bool qch;
+} s9p_dp_gates[] = {
+	{ "DPU DECON0", 0x1600200c }, { "DPU DECON2", 0x1600201c },
+	{ "DPU DPP", 0x16002024 }, { "DPU DMA", 0x1600202c },
+	{ "DPU SMMU2", 0x1600206c }, { "DPU AXI2APB0", 0x16002078 },
+	{ "DPU AXI2APB1", 0x1600207c },
+	{ "QCH DPU", 0x16003020, true }, { "QCH DPU_DMA", 0x16003024, true },
+	{ "QCH DPU_DPP", 0x16003028, true }, { "QCH LHS_D2", 0x1600303c, true },
+	{ "QCH SMMU_DPUD2", 0x16003054, true },
+};
+#define SMMU_DPUD2_CTRL			0x160c0000	/* bit 0: translating */
+
+static const u32 s9p_dp_formats[] = {
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_ARGB8888,
+};
+
+static void s9p_rmw(void __iomem *base, u32 reg, u32 mask, u32 val)
+{
+	writel((readl(base + reg) & ~mask) | (val & mask), base + reg);
+}
+
+static u32 s9p_peek(phys_addr_t pa)
+{
+	void __iomem *va = ioremap(pa, 4);
+	u32 v = 0;
+
+	if (va) {
+		v = readl(va);
+		iounmap(va);
+	}
+	return v;
+}
+
+static int s9p_dp_check_gates(struct device *dev)
+{
+	u32 v = s9p_peek(PMU_PD_DPU_STATUS);
+	int i;
+
+	if ((v & 0xf) != 0xf) {
+		dev_warn(dev, "DisplayPort: pd-dpu off (%08x)\n", v);
+		return -EIO;
+	}
+	for (i = 0; i < ARRAY_SIZE(s9p_dp_gates); i++) {
+		bool open;
+
+		v = s9p_peek(s9p_dp_gates[i].pa);
+		if (s9p_dp_gates[i].qch)
+			open = !(v & BIT(0)) && (v & BIT(1));
+		else
+			open = (v & BIT(20)) ? !!(v & BIT(21)) : !(v & BIT(28));
+		if (!open) {
+			dev_warn(dev, "DisplayPort: %s gate not known open (%08x)\n",
+				 s9p_dp_gates[i].name, v);
+			return -EIO;
+		}
+	}
+	v = s9p_peek(SMMU_DPUD2_CTRL);
+	if (v & BIT(0)) {
+		dev_warn(dev, "DisplayPort: SysMMU DPUD2 translating (%08x)\n", v);
+		return -EIO;
+	}
+	return 0;
+}
+
+static inline struct s9p_decon *dp_pipe_to_priv(struct drm_simple_display_pipe *pipe)
+{
+	return container_of(pipe, struct s9p_decon, dp_pipe);
+}
+
+/* stock dpp_reg_init() for G1 */
+static void s9p_dp_g1_init(struct s9p_decon *priv)
+{
+	priv->dp_saved_dma_en = readl(priv->dp_dma + IDMA_ENABLE);
+	priv->dp_saved_dpp_en = readl(priv->dp_dpp + DPP_ENABLE);
+	s9p_rmw(priv->dp_dma, IDMA_IRQ, IDMA_ALL_IRQ_MASK | IDMA_IRQ_ENABLE, IDMA_IRQ_ENABLE);
+	s9p_rmw(priv->dp_dma, IDMA_ENABLE, IDMA_SRAM_CLOCK_GATE_EN, 0);
+	writel(0, priv->dp_dma + IDMA_DYNAMIC_GATING_EN);
+	s9p_rmw(priv->dp_dma, IDMA_OUT_CON, IDMA_OUT_FRAME_ALPHA, IDMA_OUT_FRAME_ALPHA);
+	s9p_rmw(priv->dp_dpp, DPP_IRQ, DPP_ALL_IRQ_MASK | DPP_IRQ_ENABLE, DPP_IRQ_ENABLE);
+	s9p_rmw(priv->dp_dpp, DPP_ENABLE, DPP_CLOCK_GATE_EN, 0);
+	writel(0, priv->dp_dpp + DPP_DYNAMIC_GATING_EN);
+	s9p_rmw(priv->dp_dpp, DPP_LINECNT_CON, 0x5, 0x1);	/* line counter on, capture mode 0 */
+	writel(0, priv->dp_dpp + DPP_IN_CON);	/* ARGB8888 path, per-frame alpha */
+}
+
+/* stock dpp_reg_deinit() without the reset, and the enables put back as found */
+static void s9p_dp_g1_deinit(struct s9p_decon *priv)
+{
+	writel(IDMA_ALL_IRQ_CLEAR | IDMA_ALL_IRQ_MASK, priv->dp_dma + IDMA_IRQ);
+	writel(DPP_ALL_IRQ_CLEAR | DPP_ALL_IRQ_MASK, priv->dp_dpp + DPP_IRQ);
+	s9p_rmw(priv->dp_dma, IDMA_ENABLE, IDMA_SRAM_CLOCK_GATE_EN, priv->dp_saved_dma_en);
+	s9p_rmw(priv->dp_dpp, DPP_ENABLE, DPP_CLOCK_GATE_EN, priv->dp_saved_dpp_en);
+}
+
+static void s9p_dp_set_fb(struct s9p_decon *priv, struct drm_plane_state *state)
+{
+	struct drm_framebuffer *fb = state->fb;
+	u32 w = drm_rect_width(&state->dst), h = drm_rect_height(&state->dst);
+	u32 x = state->src.x1 >> 16, y = state->src.y1 >> 16;
+	u32 fmt = fb->format->format == DRM_FORMAT_ARGB8888 ?
+		  IDMA_FMT_ARGB8888 : IDMA_FMT_XRGB8888;
+
+	writel((y << 16) | x, priv->dp_dma + IDMA_SRC_OFFSET);
+	writel((fb->height << 16) | (fb->pitches[0] / 4), priv->dp_dma + IDMA_SRC_SIZE);
+	writel((h << 16) | w, priv->dp_dma + IDMA_IMG_SIZE);
+	writel((h << 16) | w, priv->dp_dpp + DPP_IMG_SIZE);
+	writel(lower_32_bits(drm_fb_dma_get_gem_addr(fb, state, 0)),
+	       priv->dp_dma + IDMA_IN_BASE_ADDR_Y);
+	writel(IDMA_IN_CON_DEFAULT | FIELD_PREP(IDMA_IMG_FORMAT_MASK, fmt),
+	       priv->dp_dma + IDMA_IN_CON);
+}
+
+/* stock decon_reg_init(2)/decon_reg_start() for DECON_OUT_DP */
+static int s9p_dp_decon2_start(struct s9p_decon *priv, const struct drm_display_mode *mode,
+			       struct drm_plane_state *state)
+{
+	void __iomem *d2 = priv->decon2, *d0 = priv->decon;
+	u32 size = (mode->vdisplay << 16) | mode->hdisplay, v;
+	int ret;
+
+	s9p_dp_g1_init(priv);
+	s9p_dp_set_fb(priv, state);
+
+	/* DECON0's TE_QACTIVE_PLL_ON is set (checked at probe): not written */
+	s9p_rmw(d2, DECON_CLOCK_CONTROL_0, DECON_CC_CG_QACTIVE_MASK, 0);
+	writel(DECON_SRAM1_3_SHARE, d2 + DECON_SRAM_SHARE_ENABLE);
+	s9p_rmw(d2, DECON_GLOBAL_CONTROL, DECON_GC_CMD_MODE, 0);
+	writel(size, d2 + DECON_BLENDER_BG_IMAGE_SIZE_0);
+	writel(size, d2 + DECON_SCALED_SIZE_CONTROL_0);
+	s9p_rmw(d2, DECON_HW_SW_TRIG_CONTROL, DECON_HW_TRIG_EN, DECON_HW_TRIG_EN);
+	s9p_rmw(d2, DECON_OUTFIFO_DATA_ORDER, DECON_OUTFIFO_SWAP_MASK, 0);	/* RGB for DP */
+	s9p_rmw(d2, DECON_DATA_PATH_CONTROL_2, GENMASK(25, 24) | GENMASK(7, 0),
+		DECON2_NOCOMP_OUTFIFO0_DPIF);
+	writel(size, d2 + DECON_OUTFIFO_SIZE_CONTROL_0);
+	s9p_rmw(d2, DECON_OUTFIFO_TH_CONTROL_0, 0x7, 0x5);
+	s9p_rmw(d2, DECON_GLOBAL_CONTROL, DECON_GC_TEN_BPC | DECON_GC_EN_F, 0);	/* 8 bpc */
+	writel(DECON_FRAME_DONE_INT_PEND | DECON_FRAME_START_INT_PEND | DECON_EXTRA_INT_PEND,
+	       d2 + DECON_INTERRUPT_PENDING);
+	writel(DECON_EXTRA_RES_CONFLICT | DECON_EXTRA_TIME_OUT, d2 + DECON_EXTRA_INTERRUPT_PENDING);
+	writel(DECON_FRAME_START_INT_EN | DECON_INT_EN, d2 + DECON_INTERRUPT_ENABLE);
+	priv->dp_saved_270 = readl(d0 + DECON_DP_CONNECTION_CONTROL);
+	s9p_rmw(d0, DECON_DP_CONNECTION_CONTROL, DECON_SEL_DP0_MASK, 2);
+
+	/* window 4: full screen, the panel window's blend */
+	writel(priv->dp_win_ctl0, d0 + DECON_WIN_CONTROL_0(DP_WIN));
+	writel(priv->dp_win_ctl1, d0 + DECON_WIN_CONTROL_1(DP_WIN));
+	writel(0, d0 + WIN_START_POSITION(DP_WIN));
+	writel(((mode->vdisplay - 1) << 16) | (mode->hdisplay - 1), d0 + WIN_END_POSITION(DP_WIN));
+	writel(0, d0 + DECON_WIN_START_TIME(DP_WIN));
+	s9p_rmw(d2, DECON_DATA_PATH_CONTROL_1, DECON_WIN_CHMAP_MASK(DP_WIN),
+		DECON_WIN_CHMAP(DP_WIN, DP_CHMAP_G1));
+	s9p_rmw(d2, DECON_DATA_PATH_CONTROL_0, DECON_WIN_EN(DP_WIN) | DECON_WIN_MAPCOLOR_EN(DP_WIN),
+		DECON_WIN_EN(DP_WIN));
+
+	/* the DP side has already put the LH channel on */
+	s9p_rmw(d2, DECON_GLOBAL_CONTROL, DECON_GC_EN | DECON_GC_EN_F, DECON_GC_EN | DECON_GC_EN_F);
+	writel(DECON_SHADOW_REQ_GLOBAL | DECON_SHADOW_REQ_WIN(DP_WIN),
+	       d2 + DECON_SHADOW_REG_UPDATE_REQ);
+	ret = readl_poll_timeout(d2 + DECON_GLOBAL_CONTROL, v, v & DECON_GC_RUN_STATUS, 10, 20000);
+	if (ret)
+		drm_err(&priv->drm, "DECON2 did not start (%08x)\n", v);
+	return ret;
+}
+
+/* stock decon_reg_stop() for DP: instant off, then the soft reset */
+static void s9p_dp_decon2_stop(struct s9p_decon *priv)
+{
+	void __iomem *d2 = priv->decon2;
+	u32 v;
+
+	writel(0, d2 + DECON_INTERRUPT_ENABLE);
+	s9p_rmw(d2, DECON_DATA_PATH_CONTROL_0, DECON_WIN_EN(DP_WIN), 0);
+	s9p_rmw(d2, DECON_GLOBAL_CONTROL, DECON_GC_EN | DECON_GC_EN_F, 0);
+	writel(DECON_SHADOW_REQ_GLOBAL | DECON_SHADOW_REQ_WIN(DP_WIN),
+	       d2 + DECON_SHADOW_REG_UPDATE_REQ);
+	if (readl_poll_timeout(d2 + DECON_GLOBAL_CONTROL, v, !(v & DECON_GC_RUN_STATUS),
+			       100, 100000))
+		drm_err(&priv->drm, "DECON2 did not stop (%08x)\n", v);
+	s9p_rmw(priv->decon, DECON_DP_CONNECTION_CONTROL, DECON_SEL_DP0_MASK, priv->dp_saved_270);
+	s9p_dp_g1_deinit(priv);
+	writel(readl(d2 + DECON_GLOBAL_CONTROL) | DECON_GC_SRESET, d2 + DECON_GLOBAL_CONTROL);
+	if (readl_poll_timeout(d2 + DECON_GLOBAL_CONTROL, v, !(v & DECON_GC_SRESET), 10, 20000))
+		drm_err(&priv->drm, "DECON2 reset did not clear (%08x)\n", v);
+	writel(DECON_FRAME_DONE_INT_PEND | DECON_FRAME_START_INT_PEND | DECON_EXTRA_INT_PEND,
+	       d2 + DECON_INTERRUPT_PENDING);
+}
+
+static int s9p_dp_check(struct drm_simple_display_pipe *pipe,
+			struct drm_plane_state *plane_state,
+			struct drm_crtc_state *crtc_state)
+{
+	struct drm_framebuffer *fb = plane_state->fb;
+	int ret;
+
+	ret = drm_atomic_helper_check_plane_state(plane_state, crtc_state,
+						  DRM_PLANE_NO_SCALING, DRM_PLANE_NO_SCALING,
+						  false, false);
+	if (ret || !fb || !plane_state->visible)
+		return ret;
+
+	/* a full-screen window; IDMA's stride, height and offset fields */
+	if (drm_rect_width(&plane_state->dst) != crtc_state->mode.hdisplay ||
+	    drm_rect_height(&plane_state->dst) != crtc_state->mode.vdisplay ||
+	    fb->pitches[0] % 4 || fb->pitches[0] / 4 > 0xffff || fb->height > 0x3fff ||
+	    (plane_state->src.x1 >> 16) > 0x1fff || (plane_state->src.y1 >> 16) > 0x1fff)
+		return -EINVAL;
+	return 0;
+}
+
+/* under event_lock: hand back the held flip event */
+static void s9p_dp_complete_event(struct s9p_decon *priv)
+{
+	struct drm_crtc *crtc = &priv->dp_pipe.crtc;
+
+	drm_crtc_send_vblank_event(crtc, priv->dp_event);
+	drm_crtc_vblank_put(crtc);
+	priv->dp_event = NULL;
+}
+
+/*
+ * The flip is done when DECON2 has taken the shadow registers, not at the
+ * next frame start: a client told at the frame start that saw an update
+ * written just after a latch would draw into the buffer still scanned out.
+ */
+static void s9p_dp_send_event(struct s9p_decon *priv, struct drm_crtc *crtc, bool armed)
+{
+	struct drm_pending_vblank_event *event = crtc->state->event;
+	unsigned long flags;
+
+	if (!event)
+		return;
+	crtc->state->event = NULL;
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (armed && !priv->dp_event && drm_crtc_vblank_get(crtc) == 0)
+		priv->dp_event = event;
+	else
+		drm_crtc_send_vblank_event(crtc, event);
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+
+/* dp_lock held: the DP stream and its LH channel first, then DECON2 (downstream's order) */
+static int s9p_dp_start(struct s9p_decon *priv, const struct drm_display_mode *mode,
+			struct drm_plane_state *plane_state)
+{
+	int ret;
+
+	ret = s9dp_stream_on(priv->dp_bridge, mode);
+	if (ret)
+		return ret;
+	ret = s9p_dp_decon2_start(priv, mode, plane_state);
+	if (ret) {
+		s9p_dp_decon2_stop(priv);
+		s9dp_stream_off(priv->dp_bridge);
+		return ret;
+	}
+	priv->dp_running = true;
+	return 0;
+}
+
+/* dp_lock held: vblank off, the held flip handed back, DECON2 and the link stopped */
+static void s9p_dp_stop(struct s9p_decon *priv)
+{
+	unsigned long flags;
+
+	drm_crtc_vblank_off(&priv->dp_pipe.crtc);
+	spin_lock_irqsave(&priv->drm.event_lock, flags);
+	if (priv->dp_event)
+		s9p_dp_complete_event(priv);
+	spin_unlock_irqrestore(&priv->drm.event_lock, flags);
+	if (!priv->dp_running)
+		return;
+	s9p_dp_decon2_stop(priv);
+	s9dp_stream_off(priv->dp_bridge);
+	priv->dp_running = false;
+}
+
+static void s9p_dp_enable(struct drm_simple_display_pipe *pipe,
+			  struct drm_crtc_state *crtc_state,
+			  struct drm_plane_state *plane_state)
+{
+	struct s9p_decon *priv = dp_pipe_to_priv(pipe);
+	const struct drm_display_mode *mode = &crtc_state->adjusted_mode;
+
+	guard(mutex)(&priv->dp_lock);
+	if (!priv->dp_bridge || !plane_state->fb || s9p_dp_start(priv, mode, plane_state))
+		return;
+	drm_info(&priv->drm, "DisplayPort: %s@%d\n", mode->name, drm_mode_vrefresh(mode));
+	drm_crtc_vblank_on(&pipe->crtc);
+}
+
+static void s9p_dp_disable(struct drm_simple_display_pipe *pipe)
+{
+	struct s9p_decon *priv = dp_pipe_to_priv(pipe);
+
+	guard(mutex)(&priv->dp_lock);
+	s9p_dp_stop(priv);
+}
+
+static void s9p_dp_update(struct drm_simple_display_pipe *pipe,
+			  struct drm_plane_state *old_state)
+{
+	struct s9p_decon *priv = dp_pipe_to_priv(pipe);
+	struct drm_plane_state *state = pipe->plane.state;
+	u32 val;
+
+	guard(mutex)(&priv->dp_lock);
+	if (priv->dp_running && state->fb && state->visible) {
+		if (readl_poll_timeout(priv->decon2 + DECON_SHADOW_REG_UPDATE_REQ, val,
+				       !val, 100, 50000))
+			drm_warn_once(&priv->drm, "DECON2 shadow update stuck: 0x%08x\n", val);
+		s9p_dp_set_fb(priv, state);
+		writel(DECON_SHADOW_REQ_GLOBAL | DECON_SHADOW_REQ_WIN(DP_WIN),
+		       priv->decon2 + DECON_SHADOW_REG_UPDATE_REQ);
+	}
+	s9p_dp_send_event(priv, &pipe->crtc, priv->dp_running);
+}
+
+static int s9p_dp_enable_vblank(struct drm_simple_display_pipe *pipe)
+{
+	return 0;	/* the frame start is on whenever DECON2 runs */
+}
+
+static void s9p_dp_disable_vblank(struct drm_simple_display_pipe *pipe)
+{
+}
+
+static const struct drm_simple_display_pipe_funcs s9p_dp_pipe_funcs = {
+	.check = s9p_dp_check,
+	.update = s9p_dp_update,
+	.enable = s9p_dp_enable,
+	.disable = s9p_dp_disable,
+	.enable_vblank = s9p_dp_enable_vblank,
+	.disable_vblank = s9p_dp_disable_vblank,
+};
+
+static irqreturn_t s9p_dp_irq(int irq, void *data)
+{
+	struct s9p_decon *priv = data;
+	u32 pend = readl(priv->decon2 + DECON_INTERRUPT_PENDING) &
+		   (DECON_FRAME_START_INT_PEND | DECON_FRAME_DONE_INT_PEND | DECON_EXTRA_INT_PEND);
+	u32 ext;
+
+	if (!pend)
+		return IRQ_NONE;
+	writel(pend, priv->decon2 + DECON_INTERRUPT_PENDING);
+	if (!(pend & DECON_FRAME_START_INT_PEND))
+		return IRQ_HANDLED;
+	ext = readl(priv->decon2 + DECON_EXTRA_INTERRUPT_PENDING) &
+	      (DECON_EXTRA_RES_CONFLICT | DECON_EXTRA_TIME_OUT);
+	if (ext) {
+		writel(ext, priv->decon2 + DECON_EXTRA_INTERRUPT_PENDING);
+		dev_warn_ratelimited(priv->drm.dev, "DECON2:%s%s\n",
+				     ext & DECON_EXTRA_RES_CONFLICT ? " resource conflict" : "",
+				     ext & DECON_EXTRA_TIME_OUT ? " time-out" : "");
+	}
+	drm_crtc_handle_vblank(&priv->dp_pipe.crtc);
+	spin_lock(&priv->drm.event_lock);
+	if (priv->dp_event && !(readl(priv->decon2 + DECON_SHADOW_REG_UPDATE_REQ) &
+				(DECON_SHADOW_REQ_GLOBAL | DECON_SHADOW_REQ_WIN(DP_WIN))))
+		s9p_dp_complete_event(priv);
+	spin_unlock(&priv->drm.event_lock);
+	return IRQ_HANDLED;
+}
+
+/*
+ * s9p-dp has bound: the bridge and its connector join the DP pipe, once.
+ * Until then the encoder has no connector, so no commit can reach it.
+ */
+static void s9p_dp_attach_work(struct work_struct *work)
+{
+	struct s9p_decon *priv = container_of(work, struct s9p_decon, dp_attach_work);
+	struct drm_device *drm = &priv->drm;
+	struct drm_encoder *encoder = &priv->dp_pipe.encoder;
+	struct drm_connector *connector;
+	struct drm_bridge *bridge;
+	int ret;
+
+	if (READ_ONCE(priv->dp_bridge))
+		return;
+	bridge = of_drm_find_and_get_bridge(priv->dp_np);
+	if (!bridge)
+		return;
+
+	mutex_lock(&drm->mode_config.mutex);
+	ret = drm_bridge_attach(encoder, bridge, NULL, DRM_BRIDGE_ATTACH_NO_CONNECTOR);
+	if (ret)
+		goto err;
+	connector = drm_bridge_connector_init(drm, encoder);
+	if (IS_ERR(connector)) {
+		ret = PTR_ERR(connector);
+		goto err;
+	}
+	ret = drm_connector_attach_encoder(connector, encoder);
+	if (ret)
+		goto err;
+	if (connector->funcs->reset)
+		connector->funcs->reset(connector);
+	WRITE_ONCE(priv->dp_bridge, bridge);
+	mutex_unlock(&drm->mode_config.mutex);
+
+	ret = drm_connector_register(connector);
+	if (ret)
+		drm_warn(drm, "DisplayPort connector not registered: %d\n", ret);
+	if (connector->helper_private && connector->helper_private->enable_hpd)
+		connector->helper_private->enable_hpd(connector);
+	drm_info(drm, "DisplayPort: %s on DECON2\n", connector->name);
+	drm_kms_helper_hotplug_event(drm);
+	return;
+
+err:
+	mutex_unlock(&drm->mode_config.mutex);
+	drm_err(drm, "DisplayPort bridge not attached: %d\n", ret);
+	drm_bridge_put(bridge);
+}
+
+static int s9p_dp_bus_event(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct s9p_decon *priv = container_of(nb, struct s9p_decon, dp_bus_nb);
+	struct device *dev = data;
+
+	if (action == BUS_NOTIFY_BOUND_DRIVER && dev->of_node == priv->dp_np)
+		schedule_work(&priv->dp_attach_work);
+	return NOTIFY_DONE;
+}
+
+static void s9p_dp_cleanup(void *data)
+{
+	struct s9p_decon *priv = data;
+
+	bus_unregister_notifier(&platform_bus_type, &priv->dp_bus_nb);
+	cancel_work_sync(&priv->dp_attach_work);
+	of_node_put(priv->dp_np);
+}
+
+/* the DP pipe, if the DP controller is in the DT and DECON2's blocks are open */
+static int s9p_dp_init(struct s9p_decon *priv, struct platform_device *pdev)
+{
+	struct drm_device *drm = &priv->drm;
+	struct device *dev = &pdev->dev;
+	struct device_node *np;
+	struct resource *res;
+	u32 v;
+	int irq, ret;
+
+	np = of_find_compatible_node(NULL, NULL, "samsung,exynos9810-dp");
+	if (!np || !of_device_is_available(np)) {
+		of_node_put(np);
+		return 0;
+	}
+	of_node_put(np);	/* found again below, once the pipe is there */
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 2);
+	irq = platform_get_irq_optional(pdev, 3);
+	if (!res || irq < 0) {
+		dev_info(dev, "DisplayPort: no DECON2 region or interrupt in the DT\n");
+		return 0;
+	}
+	if (priv->chan == DP_DMA_CHAN) {
+		dev_warn(dev, "DisplayPort: the panel scans out on G1\n");
+		return 0;
+	}
+	if (s9p_dp_check_gates(dev))
+		return 0;
+	v = readl(priv->decon + DECON_CLOCK_CONTROL_0);
+	if (!(v & DECON_CC_TE_QACTIVE_PLL_ON)) {
+		dev_warn(dev, "DisplayPort: DECON0 CLOCK_CONTROL_0 %08x\n", v);
+		return 0;
+	}
+	v = readl(priv->decon + DECON_DATA_PATH_CONTROL_0);
+	if (v & (DECON_WIN_EN(DP_WIN) | DECON_WIN_MAPCOLOR_EN(DP_WIN))) {
+		dev_warn(dev, "DisplayPort: window %d is DECON0's (%08x)\n", DP_WIN, v);
+		return 0;
+	}
+	/* window 4 blends as the panel's window does (read once) */
+	priv->dp_win_ctl0 = readl(priv->decon + DECON_WIN_CONTROL_0(priv->win)) & ~DECON_WIN_SRESET;
+	priv->dp_win_ctl1 = readl(priv->decon + DECON_WIN_CONTROL_1(priv->win));
+
+	priv->decon2 = devm_ioremap_resource(dev, res);
+	if (IS_ERR(priv->decon2))
+		return PTR_ERR(priv->decon2);
+	priv->dp_dpp = devm_ioremap(dev, DPP_G1_PHYS, 0x1000);
+	if (!priv->dp_dpp)
+		return -ENOMEM;
+	priv->dp_dma = s9p_chan_regs(priv, DP_DMA_CHAN);
+	v = readl(priv->decon2 + DECON_GLOBAL_CONTROL);
+	if (v & (DECON_GC_RUN_STATUS | DECON_GC_EN | DECON_GC_EN_F)) {
+		dev_warn(dev, "DisplayPort: DECON2 already running (%08x)\n", v);
+		return 0;
+	}
+
+	ret = devm_mutex_init(dev, &priv->dp_lock);
+	if (ret)
+		return ret;
+	ret = drm_simple_display_pipe_init(drm, &priv->dp_pipe, &s9p_dp_pipe_funcs,
+					   s9p_dp_formats, ARRAY_SIZE(s9p_dp_formats),
+					   NULL, NULL);
+	if (ret)
+		return ret;
+	ret = devm_request_irq(dev, irq, s9p_dp_irq, 0, "s9p-decon-dp", priv);
+	if (ret)
+		return ret;
+
+	priv->dp_np = of_find_compatible_node(NULL, NULL, "samsung,exynos9810-dp");
+	INIT_WORK(&priv->dp_attach_work, s9p_dp_attach_work);
+	priv->dp_bus_nb.notifier_call = s9p_dp_bus_event;
+	ret = devm_add_action_or_reset(dev, s9p_dp_cleanup, priv);
+	if (ret)
+		return ret;
+	priv->dp_pipe_ok = true;
+	return 0;
+}
+
+/* after drm_dev_register(): s9p-dp binding from now on, or bound already */
+static void s9p_dp_start_attach(struct s9p_decon *priv)
+{
+	int ret;
+
+	if (!priv->dp_pipe_ok)
+		return;
+	ret = bus_register_notifier(&platform_bus_type, &priv->dp_bus_nb);
+	if (ret)
+		drm_warn(&priv->drm, "DisplayPort: no bus notifier (%d), only a bound bridge\n", ret);
+	schedule_work(&priv->dp_attach_work);
+}
+#else
+static int s9p_dp_init(struct s9p_decon *priv, struct platform_device *pdev)
+{
+	return 0;
+}
+
+static void s9p_dp_start_attach(struct s9p_decon *priv)
+{
+}
+#endif
 
 /* ------------------------------------------------------------- drm device */
 
@@ -2044,14 +2684,29 @@ static int s9p_decon_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_config;
 
+	/* the second output; the panel works without it */
+	ret = s9p_dp_init(priv, pdev);
+	if (ret)
+		drm_warn(drm, "no DisplayPort output: %d\n", ret);
+	if (priv->dp_pipe_ok) {
+		/* the panel's pipe keeps to its own size; the DP's goes to 4096x2160 */
+		drm->mode_config.min_width = 640;
+		drm->mode_config.min_height = 480;
+		drm->mode_config.max_width = max(priv->width, 4096u);
+		drm->mode_config.max_height = max(priv->height, 2160u);
+	}
+
 	drm_mode_config_reset(drm);
-	ret = drm_vblank_init(drm, 1);
+	ret = drm_vblank_init(drm, drm->mode_config.num_crtc);
 	if (ret)
 		goto err_config;
+	if (priv->dp_pipe_ok)
+		drm_crtc_vblank_reset(&priv->dp_pipe.crtc);	/* DECON2 starts off */
 
 	ret = drm_dev_register(drm, 0);
 	if (ret)
 		goto err_config;
+	s9p_dp_start_attach(priv);
 
 	s9p_panel_bl_probe(priv, &pdev->dev);
 	s9p_alpm_host_add(priv, &pdev->dev);

@@ -30,6 +30,12 @@
  * battery temperature zones and the charger chip's own thermistor limit. A
  * board can also have the driver route D+/D- (the Galaxy S9, whose boot chain
  * leaves the switches open) as the stock kernel does.
+ *
+ * The driver also enters the DisplayPort alternate mode a dock or a USB-C to
+ * HDMI adapter offers (dp_altmode, on by default), and passes its state
+ * (configured, the pin assignment's lane count, HPD and IRQ_HPD) to the
+ * DisplayPort controller's driver through a notifier
+ * (<linux/usb/max77705-dp.h>).
  */
 
 #include <linux/bitfield.h>
@@ -41,13 +47,17 @@
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/thermal.h>
 #include <linux/unaligned.h>
+#include <linux/usb/max77705-dp.h>
 #include <linux/usb/pd.h>
+#include <linux/usb/pd_vdo.h>
 #include <linux/usb/role.h>
+#include <linux/usb/typec_dp.h>
 #include <linux/workqueue.h>
 
 #define MAX77705_USBC_HW_REV		0x00
@@ -57,8 +67,22 @@
 #define MAX77705_USBC_OPCODE_W		0x21
 #define MAX77705_USBC_OPCODE_END	0x41
 #define MAX77705_USBC_OPCODE_R		0x51
+#define MAX77705_USBC_VDM_INT_M		0x11
 
 #define UIC_INT_APCMDRESI		BIT(7)
+
+/* PD_INT (0x04) and VDM_INT (0x05), stock max77705-irq.c:102-115 */
+#define PD_INT_DP_ATTENTION		BIT(4)
+#define PD_INT_DP_CONFIGURE		BIT(3)
+#define PD_INT_DP_STATUS		BIT(2)
+#define PD_INT_DP			(PD_INT_DP_ATTENTION | PD_INT_DP_CONFIGURE | PD_INT_DP_STATUS)
+#define VDM_INT_DISCOVER_ID		BIT(0)
+#define VDM_INT_DISCOVER_SVIDS		BIT(1)
+#define VDM_INT_DISCOVER_MODES		BIT(2)
+#define VDM_INT_ENTER_MODE		BIT(3)
+#define VDM_INT_ALL			GENMASK(3, 0)
+/* VDM_INT_M as stock leaves it once the alternate mode is started (usbc.c:1099-1103) */
+#define VDM_INT_M_DP			0xf0
 
 /* offsets in the status block read from 0x06 */
 #define ST_BC		(0x08 - MAX77705_USBC_STATUS1)
@@ -80,6 +104,9 @@ enum { CCI_NOT_UFP, CCI_DEFAULT, CCI_1_5A, CCI_3_0A };
 #define OP_CONTROL1_WRITE		0x06
 #define OP_CURRENT_SRCCAP		0x30
 #define OP_SRCCAP_REQUEST		0x32
+#define OP_SET_VDM_REQ			0x48
+#define OP_GET_VDM_RESP			0x4b
+#define OP_SET_ALTMODE			0x55
 #define OP_DATA_MAX			32
 #define MAX_SRC_PDOS			7
 
@@ -88,6 +115,44 @@ enum { CCI_NOT_UFP, CCI_DEFAULT, CCI_1_5A, CCI_3_0A };
 #define EVENT_MS			20	/* an event came in during an update */
 #define TEMP_POLL_MS			30000
 #define TEMP_WAIT_MS			60000	/* for the battery's thermal zone to register */
+#define DP_FIND_MS			100	/* polled: while an alt mode exchange runs */
+#define DP_EXCHANGE_MS			10000	/* ... for up to this long after its last step */
+
+/*
+ * SET_ALTERNATEMODE: Source_Capabilities (bit 0) and VDMs (bit 1). Without
+ * it the firmware never completes a source attach for an Rd partner (an
+ * adapter with no charger of its own), as on the Galaxy S10e.
+ */
+#define ALTMODE_SRC_VDM			0x03
+
+/* GET_VDM_RESP selectors, stock max77705.h:589-596 */
+#define VDM_ID_IDENTITY			0x01
+#define VDM_ID_SVIDS			0x02
+#define VDM_ID_MODES			0x03
+#define VDM_ID_ENTER			0x04
+#define VDM_ID_ATTENTION		0x06
+#define VDM_ID_DP_STATUS		0x10
+#define VDM_ID_DP_CONFIGURE		0x11
+
+/*
+ * A GET_VDM_RESP answer after the opcode: the selector, the PD message
+ * header (2 bytes), the VDM header, then the VDOs.
+ */
+#define VDM_RESP_LEN			30
+#define VDM_RESP_HDR			3
+#define VDM_RESP_VDO			7
+
+/*
+ * SET_VDM_REQ data: the VDO count (bits 2:0) and stock's command type ACK
+ * (1, bits 4:3), then the VDM header and the VDOs, little endian.
+ */
+#define VDM_REQ_BYTE(n)			((n) | (1 << 3))
+#define VDM_HDR(svid, pos, cmd)		(((u32)(svid) << 16) | BIT(15) | ((pos) << 8) | (cmd))
+#define VDM_REQ_IDENTITY		VDM_HDR(USB_SID_PD, 0, CMD_DISCOVER_IDENT)
+#define VDM_REQ_ENTER_DP		VDM_HDR(USB_TYPEC_DP_SID, 1, CMD_ENTER_MODE)
+#define VDM_REQ_DP_CONFIG		VDM_HDR(USB_TYPEC_DP_SID, 1, 0x11)
+/* Configure: UFP_U as UFP_D, DP signalling; the pin assignment in bits 15:8 */
+#define DP_CONF_UFP_D			(DP_CONF_UFP_U_AS_UFP_D | BIT(2))
 
 /*
  * CONTROL1 (OP_CONTROL1_WRITE): COMP2SW (D+) [5:3], COMN1SW (D-) [2:0]; 001
@@ -169,6 +234,22 @@ struct max77705_usbc {
 	unsigned long role_until;	/* jiffies: stop waiting for the role switch */
 	enum usb_role role;		/* what the switch was given, USB_ROLE_NONE before */
 	char why[48];
+	u8 ccstat, pd1;			/* CCStat and PD_STATUS1 at the last update */
+
+	/* DisplayPort alternate mode (dp_altmode) */
+	bool dp_init;			/* SET_ALTERNATEMODE sent for this partner (and VDM_INT unmasked) */
+	bool dp_said;			/* "alt mode on" logged once */
+	bool dp_attached;		/* a partner at the last look */
+	int dp_vdm_mask;		/* VDM_INT_M before setup, if setup changed it; else -1 */
+	u8 dp_pd, dp_vdm;		/* PD_INT DP and VDM_INT bits not handled yet */
+	unsigned long dp_until;		/* jiffies: polled fast up to here */
+	bool dp_discover_sent;		/* Discover Identity asked for, as a DFP sink */
+	bool dp_svid;			/* the partner lists the DisplayPort SVID */
+	bool dp_entered;
+	bool dp_configured;
+	bool dp_hpd;
+	u8 dp_pins;			/* the partner's UFP_D pin assignments, BIT(DP_PIN_ASSIGN_x) */
+	u8 dp_pin;			/* the one asked for in Configure */
 
 	/* the board's limits: the S20 FE's stock values unless the DT names them */
 	int cc_5v_ua, cc_hv_ua;
@@ -199,6 +280,23 @@ struct max77705_usbc {
 
 static char *max77705_usbc_supplied_to[] = { "max77705-charger" };
 
+static bool dp_altmode = true;
+module_param(dp_altmode, bool, 0644);
+MODULE_PARM_DESC(dp_altmode, "DisplayPort: enter the alt mode a dock or adapter offers");
+
+/*
+ * VDM_INT unmasked as stock does: needed with the interrupt. Polled, the
+ * bits are read either way (if the MCU latches masked ones), and a masked
+ * VDM_INT leaves the MAX77705's interrupt line alone.
+ */
+static bool dp_unmask_vdm;
+module_param(dp_unmask_vdm, bool, 0644);
+MODULE_PARM_DESC(dp_unmask_vdm, "DisplayPort: unmask VDM_INT even when polled (read at setup)");
+
+static bool dp_four_lanes;
+module_param(dp_four_lanes, bool, 0644);
+MODULE_PARM_DESC(dp_four_lanes, "DisplayPort: pin C or E (4 lanes) before D (2 lanes and USB 3)");
+
 static char *battery_zone = "battery-thermal";
 module_param(battery_zone, charp, 0444);
 MODULE_PARM_DESC(battery_zone, "thermal zone of the battery thermistor (else the battery's TEMP)");
@@ -219,9 +317,14 @@ static int max77705_usbc_read_ints(struct max77705_usbc *u, u8 *ints)
 
 	lockdep_assert_held(&u->lock);
 	ret = regmap_bulk_read(u->regmap, MAX77705_USBC_UIC_INT, ints, 4);
-	if (!ret && ((ints[0] & ~UIC_INT_APCMDRESI) | ints[1] | ints[2] | ints[3]))
+	if (ret)
+		return ret;
+	if ((ints[0] & ~UIC_INT_APCMDRESI) | ints[1] | ints[2] | ints[3])
 		u->event = true;
-	return ret;
+	/* what the alternate mode waits for, kept until it has looked */
+	u->dp_pd |= ints[2] & PD_INT_DP;
+	u->dp_vdm |= ints[3] & VDM_INT_ALL;
+	return 0;
 }
 
 /*
@@ -680,6 +783,367 @@ static void max77705_usbc_set_role(struct max77705_usbc *u, bool host)
 	dev_info(u->dev, "USB data role: %s\n", usb_role_string(role));
 }
 
+/*
+ * DisplayPort alternate mode, as on the Galaxy S10e (stock
+ * max77705_alternate.c). As a DFP sink (a dock with its own charger that
+ * gave up the host role) the firmware does not start discovery, and the
+ * driver sends Discover Identity; otherwise the firmware runs it. Discover
+ * SVIDs and Discover Modes follow in the firmware, which raises VDM_INT as
+ * each answer arrives; the driver reads them with GET_VDM_RESP, sends Enter
+ * Mode and, once the partner reports a connected UFP_D, Configure. Status
+ * Update and Attention carry HPD.
+ */
+static BLOCKING_NOTIFIER_HEAD(max77705_dp_chain);
+static unsigned long max77705_dp_state;
+
+int max77705_dp_register_notifier(struct notifier_block *nb)
+{
+	int ret = blocking_notifier_chain_register(&max77705_dp_chain, nb);
+
+	if (!ret)
+		nb->notifier_call(nb, READ_ONCE(max77705_dp_state), NULL);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(max77705_dp_register_notifier);
+
+void max77705_dp_unregister_notifier(struct notifier_block *nb)
+{
+	blocking_notifier_chain_unregister(&max77705_dp_chain, nb);
+}
+EXPORT_SYMBOL_GPL(max77705_dp_unregister_notifier);
+
+static bool max77705_usbc_dp_four(u8 pin)
+{
+	return pin & (BIT(DP_PIN_ASSIGN_C) | BIT(DP_PIN_ASSIGN_E));
+}
+
+static void max77705_usbc_dp_notify(struct max77705_usbc *u, bool irq)
+{
+	unsigned long state = (u->dp_configured ? MAX77705_DP_CONFIGURED : 0) |
+			      (u->dp_hpd ? MAX77705_DP_HPD : 0) |
+			      (max77705_usbc_dp_four(u->dp_pin) ? MAX77705_DP_FOUR_LANES : 0);
+
+	if (state == max77705_dp_state && !irq)
+		return;
+	WRITE_ONCE(max77705_dp_state, state);
+	/* the DP driver's callback only queues its work */
+	blocking_notifier_call_chain(&max77705_dp_chain,
+				     state | (irq ? MAX77705_DP_HPD_IRQ : 0), NULL);
+}
+
+static void max77705_usbc_dp_reset(struct max77705_usbc *u)
+{
+	if (u->dp_svid)
+		dev_info(u->dev, "DisplayPort: partner gone\n");
+	u->dp_pd = 0;
+	u->dp_vdm = 0;
+	u->dp_discover_sent = false;
+	u->dp_svid = false;
+	u->dp_entered = false;
+	u->dp_configured = false;
+	u->dp_hpd = false;
+	u->dp_pins = 0;
+	u->dp_pin = 0;
+	max77705_usbc_dp_notify(u, false);
+}
+
+static int max77705_usbc_vdm_req(struct max77705_usbc *u, u32 hdr, int nr_vdo, u32 vdo)
+{
+	u8 buf[9], resp[9];
+	int ret;
+
+	buf[0] = VDM_REQ_BYTE(1 + nr_vdo);
+	put_unaligned_le32(hdr, &buf[1]);
+	if (nr_vdo)
+		put_unaligned_le32(vdo, &buf[5]);
+	ret = max77705_usbc_opcode(u, OP_SET_VDM_REQ, buf, 5 + 4 * nr_vdo, resp, 8);
+	if (ret)
+		dev_warn(u->dev, "VDM request %08x: %d\n", hdr, ret);
+	u->dp_until = jiffies + msecs_to_jiffies(DP_EXCHANGE_MS);
+	return ret;
+}
+
+/* the selector's answer in r[0..VDM_RESP_LEN-1], r[0] = the selector */
+static int max77705_usbc_get_vdm(struct max77705_usbc *u, u8 id, u8 *r)
+{
+	u8 buf[VDM_RESP_LEN + 1];
+	int ret;
+
+	ret = max77705_usbc_opcode(u, OP_GET_VDM_RESP, &id, 1, buf, VDM_RESP_LEN);
+	if (ret)
+		return ret;
+	memcpy(r, &buf[1], VDM_RESP_LEN);
+	dev_dbg(u->dev, "VDM %02x: %*ph\n", id, VDM_RESP_LEN, r);
+	if (r[0] != id)
+		return -EIO;
+	/* the firmware passes the partner's NAKs on too (alternate.c:703-706) */
+	if (PD_VDO_CMDT(get_unaligned_le32(&r[VDM_RESP_HDR])) == CMDT_RSP_NAK) {
+		dev_info(u->dev, "VDM %02x: NAK\n", id);
+		return -EAGAIN;
+	}
+	return 0;
+}
+
+static u32 max77705_vdo(const u8 *r, int i)
+{
+	return get_unaligned_le32(&r[VDM_RESP_VDO + 4 * i]);
+}
+
+/*
+ * Four lanes (C, E) take the SuperSpeed pair too, and a dock's USB 3 falls
+ * back to USB 2. D keeps that pair for USB 3 and gives the DisplayPort two
+ * lanes: at HBR2 that is still 3840x2160 at 30 Hz or 2560x1440 at 60 Hz, and
+ * many HDMI hubs' converters take no more than two lanes anyway. So D comes
+ * first wherever a partner offers it, unless dp_four_lanes is set.
+ */
+static u8 max77705_usbc_dp_pick_pin(u8 pins)
+{
+	static const u8 four[] = { DP_PIN_ASSIGN_C, DP_PIN_ASSIGN_E, DP_PIN_ASSIGN_D };
+	static const u8 two[] = { DP_PIN_ASSIGN_D, DP_PIN_ASSIGN_C, DP_PIN_ASSIGN_E };
+	const u8 *order = READ_ONCE(dp_four_lanes) ? four : two;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(four); i++)
+		if (pins & BIT(order[i]))
+			return BIT(order[i]);
+	return 0;
+}
+
+static void max77705_usbc_dp_status(struct max77705_usbc *u, u32 status, const char *what)
+{
+	bool hpd = status & DP_STATUS_HPD_STATE;
+
+	if (!u->dp_svid)
+		return;
+	dev_dbg(u->dev, "DisplayPort %s %08x\n", what, status);
+
+	if ((status & DP_STATUS_CON_UFP_D) && !u->dp_pin) {
+		u->dp_pin = max77705_usbc_dp_pick_pin(u->dp_pins);
+		if (!u->dp_pin) {
+			dev_warn(u->dev, "DisplayPort: no usable pin assignment in %02x\n",
+				 u->dp_pins);
+			return;
+		}
+		dev_info(u->dev, "DisplayPort: configuring pin assignment %c%s\n",
+			 'A' + __ffs(u->dp_pin),
+			 status & DP_STATUS_PREFER_MULTI_FUNC ? " (partner prefers USB 3 too)" : "");
+		max77705_usbc_vdm_req(u, VDM_REQ_DP_CONFIG, 1, DP_CONF_UFP_D | (u->dp_pin << 8));
+	}
+
+	if (hpd != u->dp_hpd || (status & DP_STATUS_IRQ_HPD)) {
+		dev_info(u->dev, "DisplayPort: HPD %s%s\n", hpd ? "high" : "low",
+			 (status & DP_STATUS_IRQ_HPD) ? " (IRQ)" : "");
+		u->dp_hpd = hpd;
+		max77705_usbc_dp_notify(u, status & DP_STATUS_IRQ_HPD);
+	}
+}
+
+static void max77705_usbc_vdm(struct max77705_usbc *u, u8 id)
+{
+	u8 r[VDM_RESP_LEN];
+	u32 cap;
+	int i;
+
+	if (max77705_usbc_get_vdm(u, id, r))
+		return;
+
+	switch (id) {
+	case VDM_ID_IDENTITY:
+		dev_info(u->dev, "partner identity %04x:%04x\n", max77705_vdo(r, 0) & 0xffff,
+			 max77705_vdo(r, 2) >> 16);
+		break;
+	case VDM_ID_SVIDS:
+		/* SVIDs two to a VDO, high half first, up to a zero */
+		for (i = 0; i < 2 * 5 && !u->dp_svid; i++) {
+			u16 svid = max77705_vdo(r, i / 2) >> (i & 1 ? 0 : 16);
+
+			if (!svid)
+				break;
+			u->dp_svid = svid == USB_TYPEC_DP_SID;
+		}
+		dev_info(u->dev, "partner SVIDs %*ph: DisplayPort %s\n", 8, &r[VDM_RESP_VDO],
+			 u->dp_svid ? "yes" : "no");
+		break;
+	case VDM_ID_MODES:
+		if (!u->dp_svid ||
+		    PD_VDO_VID(get_unaligned_le32(&r[VDM_RESP_HDR])) != USB_TYPEC_DP_SID)
+			break;
+		cap = max77705_vdo(r, 0);
+		/* the partner's UFP_D pins, as typec/altmodes/displayport.c reads them */
+		if (cap & DP_CAP_UFP_D)
+			u->dp_pins = DP_CAP_PIN_ASSIGN_UFP_D(cap);
+		dev_info(u->dev, "DisplayPort mode %08x: pin assignments %02x\n", cap, u->dp_pins);
+		if (u->dp_pins && !u->dp_entered)
+			max77705_usbc_vdm_req(u, VDM_REQ_ENTER_DP, 0, 0);
+		break;
+	case VDM_ID_ENTER:
+		if (PD_VDO_VID(get_unaligned_le32(&r[VDM_RESP_HDR])) != USB_TYPEC_DP_SID)
+			break;
+		u->dp_entered = true;
+		dev_info(u->dev, "DisplayPort mode entered\n");
+		break;
+	case VDM_ID_DP_STATUS:
+		max77705_usbc_dp_status(u, max77705_vdo(r, 0), "status");
+		break;
+	case VDM_ID_ATTENTION:
+		max77705_usbc_dp_status(u, max77705_vdo(r, 0), "attention");
+		break;
+	case VDM_ID_DP_CONFIGURE:
+		if (!u->dp_pin)
+			break;
+		u->dp_configured = true;
+		dev_info(u->dev, "DisplayPort configured, pin assignment %c, %d lanes\n",
+			 'A' + __ffs(u->dp_pin), max77705_usbc_dp_four(u->dp_pin) ? 4 : 2);
+		max77705_usbc_dp_notify(u, false);
+		break;
+	}
+}
+
+/* in the order the exchange runs, as alternate.c:870-921 reads them */
+static void max77705_usbc_vdm_events(struct max77705_usbc *u, u8 vdm, u8 pd)
+{
+	if (vdm & VDM_INT_DISCOVER_ID)
+		max77705_usbc_vdm(u, VDM_ID_IDENTITY);
+	if (vdm & VDM_INT_DISCOVER_SVIDS)
+		max77705_usbc_vdm(u, VDM_ID_SVIDS);
+	if (vdm & VDM_INT_DISCOVER_MODES)
+		max77705_usbc_vdm(u, VDM_ID_MODES);
+	if (vdm & VDM_INT_ENTER_MODE)
+		max77705_usbc_vdm(u, VDM_ID_ENTER);
+	if (pd & PD_INT_DP_STATUS)
+		max77705_usbc_vdm(u, VDM_ID_DP_STATUS);
+	if (pd & PD_INT_DP_CONFIGURE)
+		max77705_usbc_vdm(u, VDM_ID_DP_CONFIGURE);
+	if (pd & PD_INT_DP_ATTENTION)
+		max77705_usbc_vdm(u, VDM_ID_ATTENTION);
+}
+
+/* once dp_altmode is set: the firmware's alternate mode, and the VDM interrupts on */
+static int max77705_usbc_dp_setup(struct max77705_usbc *u)
+{
+	bool unmask = u->irq > 0 || READ_ONCE(dp_unmask_vdm);
+	u8 mode = ALTMODE_SRC_VDM, resp[2];
+	unsigned int old;
+	int ret;
+
+	ret = regmap_read(u->regmap, MAX77705_USBC_VDM_INT_M, &old);
+	if (!ret && unmask && old != VDM_INT_M_DP) {
+		ret = regmap_write(u->regmap, MAX77705_USBC_VDM_INT_M, VDM_INT_M_DP);
+		if (!ret && u->dp_vdm_mask < 0)
+			u->dp_vdm_mask = old;
+	}
+	if (!ret)
+		ret = max77705_usbc_opcode(u, OP_SET_ALTMODE, &mode, 1, resp, 1);
+	if (ret) {
+		dev_warn_ratelimited(u->dev, "DisplayPort alt mode setup: %d\n", ret);
+		return ret;
+	}
+	u->dp_init = true;
+	if (!u->dp_said || (unmask && old != VDM_INT_M_DP))
+		dev_info(u->dev, "DisplayPort alt mode on (VDM_INT_M %#04x%s)\n", old,
+			 unmask && old != VDM_INT_M_DP ? ", now unmasked" : "");
+	u->dp_said = true;
+	return 0;
+}
+
+/* dp_altmode cleared: VDM_INT_M back as setup found it */
+static void max77705_usbc_dp_off(struct max77705_usbc *u)
+{
+	if (u->dp_svid || u->dp_pins || u->dp_discover_sent)
+		max77705_usbc_dp_reset(u);
+	u->dp_pd = 0;
+	u->dp_vdm = 0;
+	if (!u->dp_init)
+		return;
+	u->dp_init = false;
+	if (u->dp_vdm_mask >= 0 &&
+	    !regmap_write(u->regmap, MAX77705_USBC_VDM_INT_M, u->dp_vdm_mask)) {
+		dev_info(u->dev, "DisplayPort alt mode off: VDM_INT_M %#04x again\n",
+			 u->dp_vdm_mask);
+		u->dp_vdm_mask = -1;
+	}
+}
+
+/* Each update, with the CC state it read: the alternate mode's next step. */
+static void max77705_usbc_dp(struct max77705_usbc *u)
+{
+	bool attached = u->ccstat == CCSTAT_SINK || u->ccstat == CCSTAT_SOURCE;
+	bool event = u->event;
+	u8 ints[4], vdm, pd;
+	int i;
+
+	if (!READ_ONCE(dp_altmode)) {
+		/* off again: forget the partner; the firmware keeps what it entered */
+		max77705_usbc_dp_off(u);
+		return;
+	}
+	/*
+	 * A new partner: SET_ALTERNATEMODE again (and VDM_INT unmasked again, which an MCU reset would have masked).
+	 * The firmware does not keep it from one partner to the next: sent at boot with a PC on the port, a hub
+	 * plugged in later had no answer to Discover Identity until it was sent again.
+	 */
+	if (attached && !u->dp_attached)
+		u->dp_init = false;
+	u->dp_attached = attached;
+	if (!u->dp_init && max77705_usbc_dp_setup(u))
+		return;
+	/*
+	 * Polled: the DP and VDM bits since the last look (an opcode may have
+	 * read some). The others are levels the update reads anyway: they do
+	 * not make the next update come sooner.
+	 */
+	if (u->irq <= 0) {
+		if (max77705_usbc_read_ints(u, ints))
+			return;
+		u->event = event;
+	}
+	if (!attached) {
+		if (u->dp_svid || u->dp_discover_sent || u->dp_pins)
+			max77705_usbc_dp_reset(u);
+		u->dp_pd = 0;
+		u->dp_vdm = 0;
+		return;
+	}
+
+	/* as a DFP sink the firmware does not start discovery (pd.c:1328-1331) */
+	if (u->ccstat == CCSTAT_SINK && (u->pd1 & PD1_PSRDY) && (u->pd1 & PD1_DFP) &&
+	    !u->dp_discover_sent && !u->dp_entered) {
+		/*
+		 * And again once the contract is up, the order that always worked: the one sent at the attach may
+		 * have gone before the source's capabilities, or before a power role swap.
+		 */
+		if (max77705_usbc_dp_setup(u))
+			return;
+		u->dp_discover_sent = true;
+		max77705_usbc_vdm_req(u, VDM_REQ_IDENTITY, 0, 0);
+	}
+
+	/* the answers to these raise more bits: a few rounds, the rest next time */
+	for (i = 0; i < 4 && (u->dp_pd || u->dp_vdm); i++) {
+		vdm = u->dp_vdm;
+		pd = u->dp_pd;
+		u->dp_vdm = 0;
+		u->dp_pd = 0;
+		u->dp_until = jiffies + msecs_to_jiffies(DP_EXCHANGE_MS);
+		max77705_usbc_vdm_events(u, vdm, pd);
+	}
+}
+
+/*
+ * Polled: the next look soon while an exchange runs, 0 = no hurry. Once
+ * configured, HPD changes wait for the next poll: the DisplayPort driver
+ * watches the link itself.
+ */
+static unsigned long max77705_usbc_dp_next(struct max77705_usbc *u)
+{
+	if (!READ_ONCE(dp_altmode) || u->irq > 0 || u->dp_configured || !u->dp_attached)
+		return 0;
+	if ((u->dp_discover_sent || u->dp_svid || u->dp_pd || u->dp_vdm) &&
+	    time_before(jiffies, u->dp_until))
+		return DP_FIND_MS;
+	return 0;
+}
+
 static void max77705_usbc_update(struct max77705_usbc *u)
 {
 	bool online, was_online = u->online;
@@ -698,6 +1162,8 @@ static void max77705_usbc_update(struct max77705_usbc *u)
 	chgtyp = FIELD_GET(BC_CHGTYP, st[ST_BC]);
 	cci = FIELD_GET(CC0_ISTAT, st[ST_CC0]);
 	ccstat = FIELD_GET(CC0_STAT, st[ST_CC0]);
+	u->ccstat = ccstat;
+	u->pd1 = st[ST_PD1];
 
 	/* VBUS from a source; as a source ourselves we are not supplied */
 	online = (st[ST_BC] & BC_VBUSDET) && ccstat != CCSTAT_SOURCE;
@@ -826,7 +1292,10 @@ static void max77705_usbc_work(struct work_struct *work)
 	mutex_lock(&u->lock);
 	u->event = false;
 	max77705_usbc_update(u);
+	max77705_usbc_dp(u);
 	next = u->irq > 0 ? (u->online ? TEMP_POLL_MS : 0) : POLL_MS;
+	if (max77705_usbc_dp_next(u))
+		next = min_t(unsigned long, next ?: POLL_MS, max77705_usbc_dp_next(u));
 	/*
 	 * The USB controller's role switch, not registered yet; or D+/D-,
 	 * which USB data needs on each plug, interrupt or not.
@@ -1057,6 +1526,7 @@ static int max77705_usbc_probe(struct i2c_client *client)
 	u->zone = BAT_NORMAL;
 	u->ilim_ua = -1;
 	u->cc_ua = -1;
+	u->dp_vdm_mask = -1;
 	ret = devm_mutex_init(dev, &u->lock);
 	if (ret)
 		return ret;
