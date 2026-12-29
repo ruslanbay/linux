@@ -463,10 +463,11 @@ static void panfrost_job_handle_err(struct panfrost_device *pfdev,
 			job_read(pfdev, JS_HEAD_LO(js)),
 			job_read(pfdev, JS_TAIL_LO(js)));
 	} else {
-		dev_err(pfdev->base.dev, "js fault, js=%d, status=%s, head=0x%x, tail=0x%x",
+		dev_err(pfdev->base.dev, "js fault, js=%d, status=%s, head=0x%x, tail=0x%x, jc=0x%llx, req=0x%x, from %s[%d]",
 			js, exception_name,
 			job_read(pfdev, JS_HEAD_LO(js)),
-			job_read(pfdev, JS_TAIL_LO(js)));
+			job_read(pfdev, JS_TAIL_LO(js)),
+			job->jc, job->requirements, job->comm, job->tgid);
 	}
 
 	if (js_status == DRM_PANFROST_EXCEPTION_STOPPED) {

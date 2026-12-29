@@ -6,6 +6,7 @@
 
 #include <uapi/drm/panfrost_drm.h>
 #include <drm/gpu_scheduler.h>
+#include <linux/sched.h>
 
 struct panfrost_device;
 struct panfrost_gem_object;
@@ -38,6 +39,10 @@ struct panfrost_job {
 	bool is_profiled;
 	ktime_t start_time;
 	u64 start_cycles;
+
+	/* starlte bring-up: who submitted it, for the fault message */
+	char comm[TASK_COMM_LEN];
+	pid_t tgid;
 };
 
 struct panfrost_js_ctx {

@@ -489,16 +489,6 @@ panfrost_gem_create(struct drm_device *dev, size_t size, u32 flags)
 	if (IS_ERR(shmem))
 		return ERR_CAST(shmem);
 
-	/*
-	 * S9P_GEM_DMA32 (SheroAbi's galaxy-s9plus-mainline-linux patch_tree.py,
-	 * GPL-2.0): below 4 GB, so the Exynos 9810's DECON, whose scanout
-	 * address register is 32 bits wide, can scan the buffer out directly.
-	 * The S9 has half its RAM above 4 GB; the GPU's 40-bit MMU does not care.
-	 */
-	mapping_set_gfp_mask(shmem->base.filp->f_mapping,
-			     (mapping_gfp_mask(shmem->base.filp->f_mapping)
-			      & ~__GFP_HIGHMEM) | __GFP_DMA32);
-
 	bo = to_panfrost_bo(&shmem->base);
 	bo->noexec = !!(flags & PANFROST_BO_NOEXEC);
 	bo->is_heap = !!(flags & PANFROST_BO_HEAP);
