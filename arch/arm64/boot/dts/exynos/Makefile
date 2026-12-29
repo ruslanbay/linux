@@ -22,3 +22,6 @@ dtb-$(CONFIG_ARCH_EXYNOS) += \
 	exynos990-x1slte.dtb		\
 	exynosautov9-sadk.dtb		\
 	exynosautov920-sadk.dtb
+
+# Galaxy S9 bring-up: labels for run-time overlays (audio, modem, camera)
+DTC_FLAGS_exynos9810-starlte += -@

@@ -1469,6 +1469,14 @@ config REGULATOR_S2MPS11
 	 Buck converters including Dual-Phase Buck converter, Buck-Boost
 	 converter, various LDOs.
 
+config REGULATOR_S9P_ACPM_LDO
+	tristate "Galaxy S9 S2MPS18 LDOs switched through ACPM"
+	depends on S9P_ACPM
+	help
+	  A fixed-voltage LDO of the Samsung Galaxy S9's S2MPS18 PMIC that
+	  a consumer turns on and off, through the APM firmware: the audio
+	  codec's 1.2 V rail.
+
 config REGULATOR_S5M8767
 	tristate "Samsung S5M8767A voltage regulator"
 	depends on MFD_SEC_CORE || COMPILE_TEST

@@ -10,6 +10,7 @@
 #include "exynos9810.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/sound/madera.h>
 #include <dt-bindings/thermal/thermal.h>
 
 / {
@@ -984,6 +985,7 @@
 		};
 	};
 };
+
 /*
  * Each cluster's cpufreq policy is a cooling device. The capacities are
  * Samsung's own, from the stock DT's energy costs: an A55 at 1794 MHz 198,
@@ -1029,3 +1031,228 @@
 	capacity-dmips-mhz = <1024>;
 };
 
+/*
+ * Sound: the A-Box's UAIF1 to two MAX98512 amplifiers (the earpiece and the
+ * loudspeaker), its UAIF0 to the CS47L93 codec (the headset jack and the
+ * three microphones). Both control buses are bit-banged for now, on the
+ * stock buses' pins: the amps' hsi2c@108C0000 (gpp4-4 SCL, gpp4-5 SDA) and
+ * the codec's USI01 SPI (gpp0-4 SCK, gpp0-5 MOSI, gpp0-6 MISO, gpp0-7 CS).
+ * The codec's LDO33 (1.8 V) and LDO34 (1.2 V) are on from the bootloader
+ * and nothing turns them off, so fixed regulators stand for them.
+ */
+&{/} {
+	i2c-amp {
+		compatible = "i2c-gpio";
+		sda-gpios = <&gpp4 5 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&gpp4 4 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* the earpiece, stock "Receiver Left" */
+		amp_top: amplifier@39 {
+			compatible = "maxim,max98512";
+			reg = <0x39>;
+			#sound-dai-cells = <0>;
+			sound-name-prefix = "Top";
+		};
+
+		/* the loudspeaker */
+		amp_bottom: amplifier@3a {
+			compatible = "maxim,max98512";
+			reg = <0x3a>;
+			#sound-dai-cells = <0>;
+			sound-name-prefix = "Bottom";
+		};
+	};
+
+	vdd_codec_1v8: regulator-codec-1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "codec_1v8_ldo33";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	vdd_codec_1v2: regulator-codec-1v2 {
+		compatible = "regulator-fixed";
+		regulator-name = "codec_1v2_ldo34";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	spi-codec {
+		compatible = "spi-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		sck-gpios = <&gpp0 4 GPIO_ACTIVE_HIGH>;
+		mosi-gpios = <&gpp0 5 GPIO_ACTIVE_HIGH>;
+		miso-gpios = <&gpp0 6 GPIO_ACTIVE_HIGH>;
+		cs-gpios = <&gpp0 7 GPIO_ACTIVE_LOW>;
+		num-chipselects = <1>;
+
+		codec: codec@0 {
+			compatible = "cirrus,cs47l93";
+			reg = <0>;
+			spi-max-frequency = <5000000>;
+
+			interrupt-parent = <&gpa2>;
+			interrupts = <2 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			#sound-dai-cells = <1>;
+
+			reset-gpios = <&gpg1 0 GPIO_ACTIVE_LOW>;
+
+			AVDD-supply = <&vdd_codec_1v8>;
+			DBVDD1-supply = <&vdd_codec_1v8>;
+			CPVDD1-supply = <&vdd_codec_1v8>;
+			CPVDD2-supply = <&vdd_codec_1v2>;
+			DCVDD-supply = <&vdd_codec_1v2>;
+
+			/*
+			 * The stock DT's, but as mainline reads them: IN1 and
+			 * IN2's A pins are digital there (an "INn Mode" mux
+			 * here, not an inmode), their B pins as stock. IN3/4
+			 * are digital only.
+			 */
+			cirrus,inmode = <MADERA_INMODE_DIFF MADERA_INMODE_DIFF
+					 MADERA_INMODE_DIFF MADERA_INMODE_DIFF
+					 MADERA_INMODE_DIFF MADERA_INMODE_DIFF
+					 MADERA_INMODE_SE MADERA_INMODE_SE>;
+			cirrus,dmic-ref = <MADERA_DMIC_REF_MICVDD
+					   MADERA_DMIC_REF_MICBIAS1
+					   MADERA_DMIC_REF_MICBIAS1
+					   MADERA_DMIC_REF_MICBIAS1>;
+			cirrus,out-mono = <0 0 1 0 0 0>;
+
+			pinctrl-names = "default";
+			pinctrl-0 = <&codec_defaults>;
+
+			codec_defaults: pin-settings {
+				aif1 {
+					groups = "aif1";
+					function = "aif1";
+					bias-bus-hold;
+				};
+
+				aif3 {
+					groups = "aif3";
+					function = "aif3";
+					bias-bus-hold;
+				};
+			};
+
+			micvdd {
+				regulator-min-microvolt = <3000000>;
+				regulator-max-microvolt = <3000000>;
+			};
+		};
+	};
+
+	sound {
+		compatible = "samsung,starlte-audio";
+		model = "Galaxy S9";
+		samsung,pmu-syscon = <&pmu_system_controller>;
+		audio-routing = "Earpiece", "Top SPK",
+				"Speaker", "Bottom SPK",
+				"Headphone", "HPOUT2L",
+				"Headphone", "HPOUT2R",
+				/* IN3: a DMIC on the IN1AR pins, IN4 on IN2AR */
+				"IN1ARP", "Main Mic",
+				"Main Mic", "MICBIAS1A",
+				"IN2ARP", "Sub Mic",
+				"Sub Mic", "MICBIAS1B",
+				"IN1BLP", "Headset Mic",
+				"Headset Mic", "MICBIAS2A";
+
+		speaker-dai-link {
+			cpu {
+				sound-dai = <&abox 1>;
+			};
+			codec {
+				sound-dai = <&amp_top>, <&amp_bottom>;
+			};
+		};
+
+		codec-dai-link {
+			cpu {
+				sound-dai = <&abox 0>;
+			};
+			codec {
+				sound-dai = <&codec 0>;
+			};
+		};
+	};
+};
+
+&soc {
+	abox: audio-controller@17c50000 {
+		compatible = "samsung,exynos9810-abox";
+		reg = <0x17c50000 0x10000>, <0x17c10000 0x1000>,
+		      <0x17c00000 0x8000>;
+		reg-names = "sfr", "sysreg", "cmu";
+		#sound-dai-cells = <1>;
+		samsung,pmu-syscon = <&pmu_system_controller>;
+		/* no CMU_AUD clock driver yet: the A-Box driver sets PLL_AUD up */
+		samsung,cmu-bringup;
+		pinctrl-names = "default";
+		pinctrl-0 = <&aud_i2s1_bus>, <&aud_i2s0_bus>, <&aud_codec_mclk>;
+	};
+};
+
+/*
+ * Pin groups for the audio (the stock DT's aud-*-bus and spi2-* values). The
+ * A-Box takes the I2S0/I2S1 buses and the codec's master clock; the others
+ * are still unused.
+ */
+&pinctrl_aud {
+	aud_codec_mclk: aud-codec-mclk-pins {
+		samsung,pins = "gpb0-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+
+	aud_i2s0_bus: aud-i2s0-bus-pins {
+		samsung,pins = "gpb0-1", "gpb0-2", "gpb0-3", "gpb0-4";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+
+	aud_i2s1_bus: aud-i2s1-bus-pins {
+		samsung,pins = "gpb1-0", "gpb1-1", "gpb1-2", "gpb1-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+
+	aud_i2s2_bus: aud-i2s2-bus-pins {
+		samsung,pins = "gpb1-4", "gpb1-5", "gpb1-6", "gpb1-7";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+
+	aud_i2s3_bus: aud-i2s3-bus-pins {
+		samsung,pins = "gpb2-0", "gpb2-1", "gpb2-2", "gpb2-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+};
+
+&pinctrl_peric0 {
+	spi2_bus: spi2-bus-pins {
+		samsung,pins = "gpp0-6", "gpp0-5", "gpp0-4";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+
+	spi2_cs: spi2-cs-pins {
+		samsung,pins = "gpp0-7";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+	};
+};

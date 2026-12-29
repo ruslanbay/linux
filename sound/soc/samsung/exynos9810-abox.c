@@ -48,6 +48,7 @@
 #include <linux/hrtimer.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/math64.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -73,6 +74,7 @@
 #define ABOX_SPUS_SBANK_RDMA(x)		(0x0220 + 4 * (x))
 #define ABOX_SPUS_SBANK_ASRC(x)		(0x0240 + 4 * (x))
 #define ABOX_SPUM_CTRL0			0x0300	/* per NSRC: ASRC, OUT */
+#define ABOX_SPUM_SBANK_NSRC(x)		(0x0328 + 4 * (x))	/* S10 kernel name */
 #define ABOX_SPUM_CTRL3			0x030c	/* SIFM flush */
 #define ABOX_UAIF_CTRL0(x)		(0x0500 + 0x10 * (x))
 #define ABOX_UAIF_CTRL1(x)		(0x0504 + 0x10 * (x))
@@ -156,7 +158,7 @@
 #define DMA_CTRL0_BURST_LEN		GENMASK(22, 19)
 #define DMA_STATUS_PROGRESS		BIT(31)
 #define DMA_STATUS_OFFSET		GENMASK(28, 16)	/* << 4 = bytes */
-#define DMA_STATUS_CNT			GENMASK(12, 0)
+#define DMA_STATUS_CNT			GENMASK(12, 0)	/* in the period, << 4 = bytes */
 
 #define ABOX_VOL_0DB			0x800000
 
@@ -343,12 +345,25 @@ static int abox_cmu_init(struct abox *abox)
 		return 0;
 	}
 
-	if ((con0 & CMU_PLL_ENABLE) && (con0 & CMU_PLL_MUX_SEL) &&
-	    FIELD_GET(CMU_PLL_M, con0) == AUD_PLL_M &&
-	    FIELD_GET(CMU_PLL_P, con0) == AUD_PLL_P &&
-	    FIELD_GET(CMU_PLL_S, con0) == AUD_PLL_S &&
-	    FIELD_GET(CMU_PLL_K, con3) == AUD_PLL_K)
-		goto pll_done;
+	/*
+	 * A bootloader may already run PLL_AUD at the same rate with other
+	 * P/M/S/K values (the Galaxy S9's: P 2, M 91, K -16898): keep it.
+	 */
+	if ((con0 & CMU_PLL_ENABLE) && (con0 & CMU_PLL_STABLE) &&
+	    (con0 & CMU_PLL_MUX_SEL) && FIELD_GET(CMU_PLL_P, con0)) {
+		s64 num = (s64)FIELD_GET(CMU_PLL_M, con0) * 65536 +
+			  (s16)FIELD_GET(CMU_PLL_K, con3);
+		u64 rate = div_u64(26000000ULL * num,
+				   (65536U * FIELD_GET(CMU_PLL_P, con0)) <<
+				   FIELD_GET(CMU_PLL_S, con0));
+
+		if (num > 0 && rate > AUD_PLL_RATE - 1000 &&
+		    rate < AUD_PLL_RATE + 1000) {
+			dev_info(abox->dev, "CMU_AUD: PLL_AUD already at %llu Hz\n",
+				 rate);
+			goto pll_done;
+		}
+	}
 
 	/*
 	 * The AUD bus dividers hang off PLL_AUD: put them at the CMUCAL boot
@@ -549,6 +564,14 @@ static void abox_route_capture(struct abox *abox, unsigned int uaif)
 		    ABOX_ROUTE_NSRC_UAIF(uaif) << (4 * uaif));
 	abox_update(abox, ABOX_SPUM_CTRL0,
 		    ABOX_SPUM_ASRC(uaif) | ABOX_SPUM_OUT(uaif), 0);
+	/*
+	 * NSRCn's sample bank reads 0 after the Galaxy S9's boot; with it 0,
+	 * WDMA says PROGRESS but writes nothing and UAIF STATUS says
+	 * ERROR_OF_MIC. Give it the size of an RDMA's.
+	 */
+	writel(FIELD_PREP(ABOX_SBANK_STR, uaif * DIV_ROUND_UP(sbank_size, 128)) |
+	       FIELD_PREP(ABOX_SBANK_SIZE, sbank_size / 16),
+	       abox->sfr + ABOX_SPUM_SBANK_NSRC(uaif));
 	writel(BIT(uaif), abox->sfr + ABOX_SPUM_CTRL3);
 }
 
@@ -687,9 +710,15 @@ static snd_pcm_uframes_t abox_pcm_pointer(struct snd_soc_component *component,
 	if (!(status & DMA_STATUS_PROGRESS) || !dma->period_bytes)
 		return 0;
 
-	/* abox_rdma_pointer() in the downstream driver */
+	/*
+	 * abox_rdma_pointer() in the downstream driver, but CNT counts 16 byte
+	 * words: on the Galaxy S9 it runs 0..255 through a 4096 byte period.
+	 * Taken as bytes, the position stood still for a period and then
+	 * jumped, and PipeWire's rate matching, misled, played the sound at
+	 * a wrong pitch and broke it up.
+	 */
 	offset = FIELD_GET(DMA_STATUS_OFFSET, status) << 4;
-	count = FIELD_GET(DMA_STATUS_CNT, status);
+	count = FIELD_GET(DMA_STATUS_CNT, status) << 4;
 	while ((offset % dma->period_bytes) && buffer_bytes >= 0) {
 		buffer_bytes -= dma->period_bytes;
 		if ((buffer_bytes & offset) == offset)
@@ -926,6 +955,8 @@ static const struct {
 	{ "SPUS_SBANK_RDMA1", ABOX_SPUS_SBANK_RDMA(1) },
 	{ "SPUS_SBANK_ASRC0", ABOX_SPUS_SBANK_ASRC(0) },
 	{ "SPUM_CTRL0", ABOX_SPUM_CTRL0 },
+	{ "SPUM_SBANK_NSRC0", ABOX_SPUM_SBANK_NSRC(0) },
+	{ "SPUM_SBANK_NSRC1", ABOX_SPUM_SBANK_NSRC(1) },
 	{ "UAIF0_CTRL0", ABOX_UAIF_CTRL0(0) },
 	{ "UAIF0_CTRL1", ABOX_UAIF_CTRL1(0) },
 	{ "UAIF0_STATUS", ABOX_UAIF_STATUS(0) },

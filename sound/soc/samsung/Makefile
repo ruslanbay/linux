@@ -31,6 +31,7 @@ snd-soc-exynos990-abox-y := exynos990-abox.o
 snd-soc-r8s-audio-y := r8s_audio.o
 snd-soc-exynos990-vts-slif-y := exynos990-vts-slif.o
 snd-soc-exynos9810-abox-y := exynos9810-abox.o
+snd-soc-starlte-audio-y := starlte_audio.o
 
 obj-$(CONFIG_SND_SOC_SAMSUNG_SMDK_WM8994) += snd-soc-smdk-wm8994.o
 obj-$(CONFIG_SND_SOC_SNOW) += snd-soc-snow.o
@@ -50,3 +51,4 @@ obj-$(CONFIG_SND_SOC_SAMSUNG_EXYNOS990_ABOX) += snd-soc-exynos990-abox.o
 obj-$(CONFIG_SND_SOC_SAMSUNG_R8S_AUDIO) += snd-soc-r8s-audio.o
 obj-$(CONFIG_SND_SOC_SAMSUNG_EXYNOS990_VTS_SLIF) += snd-soc-exynos990-vts-slif.o
 obj-$(CONFIG_SND_SOC_SAMSUNG_EXYNOS9810_ABOX) += snd-soc-exynos9810-abox.o
+obj-$(CONFIG_SND_SOC_SAMSUNG_STARLTE_AUDIO) += snd-soc-starlte-audio.o
