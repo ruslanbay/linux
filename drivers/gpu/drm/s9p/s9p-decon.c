@@ -52,9 +52,11 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/sysfs.h>
 #include <linux/unaligned.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic.h>
@@ -388,6 +390,17 @@ struct s9p_decon {
 	bool command_mode;		/* stock DT psr_mode=2: TE-driven */
 	bool hw_trigger;		/* stock DT trig_mode=0 */
 	bool enabled;
+	/*
+	 * A flip's event that waits for its flip to latch (s9p_decon_pipe_update),
+	 * with the vblank reference that keeps the frame-start interrupt on;
+	 * under event_lock. flip_event_late hands it back should no latch come.
+	 */
+	struct drm_pending_vblank_event *flip_event;
+	struct delayed_work flip_event_late;
+	/* in system sleep, DECON at rest (s9p_decon_suspend_noirq); under
+	 * cmd_lock. The trigger and the interrupts as they were before. */
+	bool sleeping;
+	u32 sleep_trig_ctrl, sleep_int_en;
 	u32 inherited_trig_ctrl;
 	u32 inherited_path0;
 	u32 inherited_path1;
@@ -473,11 +486,90 @@ static int s9p_wait_shadow_idle(struct s9p_decon *priv)
 				  SHADOW_POLL_US, SHADOW_TIMEOUT_US);
 }
 
+/*
+ * A flip's event tells the compositor that the previous framebuffer is free,
+ * and the atomic helper cleans that framebuffer up once the event is out. So
+ * the event goes out only once DECON has latched the new address, as in
+ * mainline's Exynos 5433 DECON (exynos5433_drm_decon.c), whose event waits
+ * for the frame counter to show a frame sent after the update. A flip that
+ * has not latched by the end of s9p_decon_flip()'s wait keeps its event here,
+ * and the frame-start interrupt of the TE that latches it sends it.
+ */
+#define S9P_FLIP_EVENT_LATE_MS	250
+
+/* under event_lock: the held event out, its vblank reference back */
+static void s9p_flip_event_send(struct s9p_decon *priv)
+{
+	struct drm_crtc *crtc = &priv->pipe.crtc;
+
+	drm_crtc_send_vblank_event(crtc, priv->flip_event);
+	drm_crtc_vblank_put(crtc);
+	priv->flip_event = NULL;
+}
+
+/* under event_lock: the held event out once its flip has latched */
+static void s9p_flip_event_check(struct s9p_decon *priv)
+{
+	if (priv->flip_event &&
+	    !(readl_relaxed(priv->decon + DECON_SHADOW_REG_UPDATE_REQ) &
+	      s9p_shadow_mask(priv)))
+		s9p_flip_event_send(priv);
+}
+
+/*
+ * No latch in S9P_FLIP_EVENT_LATE_MS (the TE gone): the event goes out all
+ * the same, as before this hold, rather than freeze the compositor for the
+ * atomic helper's 10 s flip_done timeout.
+ */
+static void s9p_flip_event_late_work(struct work_struct *work)
+{
+	struct s9p_decon *priv = container_of(to_delayed_work(work),
+					      struct s9p_decon, flip_event_late);
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->drm.event_lock, flags);
+	if (priv->flip_event) {
+		dev_warn_ratelimited(priv->drm.dev,
+				     "flip not latched after %d ms: its event sent unlatched\n",
+				     S9P_FLIP_EVENT_LATE_MS);
+		s9p_flip_event_send(priv);
+	}
+	spin_unlock_irqrestore(&priv->drm.event_lock, flags);
+}
+
+/*
+ * The commit's event, held until its flip latches. Takes over the caller's
+ * vblank reference and returns true if it holds the event; false if there is
+ * nothing to hold or the flip has latched meanwhile (the caller sends it).
+ */
+static bool s9p_flip_event_hold(struct s9p_decon *priv, struct drm_crtc *crtc)
+{
+	guard(spinlock_irqsave)(&crtc->dev->event_lock);
+	if (!crtc->state->event)
+		return false;
+	/* one held at a time: an older one (after a 10 s flip_done timeout)
+	 * goes out now */
+	if (priv->flip_event)
+		s9p_flip_event_send(priv);
+	if (!(readl_relaxed(priv->decon + DECON_SHADOW_REG_UPDATE_REQ) &
+	      s9p_shadow_mask(priv)))
+		return false;
+	priv->flip_event = crtc->state->event;
+	crtc->state->event = NULL;
+	mod_delayed_work(system_wq, &priv->flip_event_late,
+			 msecs_to_jiffies(S9P_FLIP_EVENT_LATE_MS));
+	return true;
+}
+
 static void s9p_hw_trigger_unmask(struct s9p_decon *priv)
 {
 	u32 v;
 
 	if (!priv->command_mode || !priv->hw_trigger)
+		return;
+	/* in system sleep the trigger stays masked: s9p_decon_resume_noirq()
+	 * puts it back */
+	if (priv->sleeping)
 		return;
 
 	/* read-modify-write: the inherited bits (incl. uniLoader's 0x1281
@@ -530,6 +622,9 @@ static irqreturn_t s9p_decon_irq(int irq, void *data)
 		writel_relaxed(DECON_FRAME_START_INT_PEND,
 			       priv->decon + DECON_INTERRUPT_PENDING);
 		drm_crtc_handle_vblank(&priv->pipe.crtc);
+		spin_lock(&priv->drm.event_lock);
+		s9p_flip_event_check(priv);
+		spin_unlock(&priv->drm.event_lock);
 	}
 	if (pend & DECON_FRAME_DONE_INT_PEND)
 		writel_relaxed(DECON_FRAME_DONE_INT_PEND,
@@ -1590,6 +1685,11 @@ static void s9p_decon_pipe_disable(struct drm_simple_display_pipe *pipe)
 	 * a vblank that will now never arrive.
 	 */
 	drm_crtc_vblank_off(&pipe->crtc);
+	/* a flip's event still held: no latch is coming now */
+	scoped_guard(spinlock_irqsave, &priv->drm.event_lock) {
+		if (priv->flip_event)
+			s9p_flip_event_send(priv);
+	}
 	mutex_lock(&priv->cmd_lock);
 	/* the wake is to come up in the normal mode */
 	if (priv->lpm_nits && s9p_panel_seq_exit_alpm(priv))
@@ -1609,11 +1709,15 @@ static void s9p_decon_pipe_disable(struct drm_simple_display_pipe *pipe)
  */
 static int s9p_decon_flip(struct s9p_decon *priv, struct drm_framebuffer *fb)
 {
-	if (s9p_wait_shadow_idle(priv)) {
-		drm_err(&priv->drm,
-			"previous shadow update stuck, skipping flip\n");
-		return -EBUSY;
-	}
+	/*
+	 * A request still pending latches whatever address is programmed at
+	 * the next TE, so this flip replaces it. Skipping the flip instead
+	 * left DECON on the previous commit's framebuffer, which the helper
+	 * then cleaned up as no longer scanned out.
+	 */
+	if (s9p_wait_shadow_idle(priv))
+		dev_warn_ratelimited(priv->drm.dev,
+				     "previous shadow update still pending: this flip replaces it\n");
 	s9p_decon_fetch_width(priv, fb);
 	s9p_decon_program_address(priv, drm_fb_dma_get_gem_obj(fb, 0)->dma_addr);
 	/*
@@ -1629,8 +1733,8 @@ static int s9p_decon_flip(struct s9p_decon *priv, struct drm_framebuffer *fb)
 	 * followed by the correct one.
 	 */
 	if (s9p_wait_shadow_idle(priv)) {
-		drm_err_ratelimited(&priv->drm,
-				    "flip did not latch within 50 ms\n");
+		dev_warn_ratelimited(priv->drm.dev,
+				     "flip did not latch within 50 ms: its event waits for the latch\n");
 		return -ETIMEDOUT;
 	}
 	return 0;
@@ -1670,8 +1774,10 @@ static void s9p_crtc_send_event_now(struct drm_crtc *crtc,
  * then misses every other TE, and the panel shows 30 frames a second
  * (starlte, 12-23). The vblank reference held across the flip keeps the
  * frame-start interrupt on, so the latching TE is counted and the event
- * carries its time. A flip that failed has said so already; its event goes
- * out all the same, so that the compositor is not left waiting.
+ * carries its time. A flip that has not latched within s9p_decon_flip()'s
+ * wait keeps its event, and that reference, until the frame-start interrupt
+ * sees the latch (s9p_flip_event_hold()): the event frees the previous
+ * framebuffer, which DECON still reads until then.
  */
 static void s9p_decon_pipe_update(struct drm_simple_display_pipe *pipe,
 				  struct drm_plane_state *old_state)
@@ -1693,6 +1799,9 @@ static void s9p_decon_pipe_update(struct drm_simple_display_pipe *pipe,
 		mutex_unlock(&priv->cmd_lock);
 		if (!ret && have_vblank)
 			s9p_wait_vblank_after(crtc, count);
+		else if (ret == -ETIMEDOUT && have_vblank &&
+			 s9p_flip_event_hold(priv, crtc))
+			return;
 	}
 	s9p_crtc_send_event_now(crtc, crtc->state);
 	if (have_vblank)
@@ -2486,6 +2595,8 @@ static int s9p_decon_probe(struct platform_device *pdev)
 	if (IS_ERR(priv))
 		return PTR_ERR(priv);
 	drm = &priv->drm;
+	platform_set_drvdata(pdev, priv);
+	INIT_DELAYED_WORK(&priv->flip_event_late, s9p_flip_event_late_work);
 	ret = devm_mutex_init(&pdev->dev, &priv->cmd_lock);
 	if (ret)
 		return ret;
@@ -2726,11 +2837,114 @@ static const struct of_device_id s9p_decon_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, s9p_decon_of_match);
 
+/* --------------------------------------------------------- system sleep */
+
+/*
+ * Stock never makes the SYS_SLEEP call with DECON running. Its blank and
+ * doze-suspend paths (_decon_disable) stop DECON first (decon_reg_stop: the
+ * trigger disabled, a per-frame off, the wait for RUN_STATUS to drop), stop
+ * the DPPs, and runtime PM then powers the DPU domain off. This driver keeps
+ * the bootloader's pipeline running, and in command mode it leaves the
+ * hardware trigger unmasked after a flip (and after a panel command, also
+ * on the blanking path), so DECON fetches and sends a whole frame at every
+ * TE edge, 60 times a second. A frame in flight when cpu0 makes the call
+ * hangs the firmware: in the real root's sleep hangs of 12-26, DECON's
+ * frame-start and frame-done lines had latched pending after the
+ * interrupts were masked, every time.
+ *
+ * So, as late as a device can: the last flip's shadow update latched, the
+ * trigger masked (stock's DECON_TRIG_DISABLE), the frame in flight finished
+ * (GLOBAL_CONTROL's IDLE_STATUS), the fetch channel and its DPP idle
+ * (stock's dpp_reg_wait_idle_status: IDMA_ENABLE's and DPP_ENABLE's
+ * OP_STATUS), DECON's interrupts off and their pending bits cleared. A flip
+ * that is still in flight after this leaves the trigger alone (sleeping).
+ * The panel keeps the last frame in its own memory; resume puts the trigger
+ * and the interrupts back as they were, and the next TE edge sends the same
+ * buffer again.
+ */
+#define S9P_OP_STATUS			BIT(2)	/* IDMA_ENABLE, DPP_ENABLE */
+#define S9P_SLEEP_IDLE_TIMEOUT_US	20000
+
+static int s9p_decon_suspend_noirq(struct device *dev)
+{
+	struct s9p_decon *priv = dev_get_drvdata(dev);
+	void __iomem *ch = s9p_chan_regs(priv, priv->chan);
+	u32 gc, dma, dpp = 0, pend, v;
+	int idle, dma_idle, dpp_idle = 0;
+
+	if (priv->dp_running)
+		dev_warn(dev, "system sleep: the DisplayPort output is still running\n");
+
+	mutex_lock(&priv->cmd_lock);
+	priv->sleep_trig_ctrl = readl_relaxed(priv->decon + DECON_HW_SW_TRIG_CONTROL);
+	priv->sleep_int_en = readl_relaxed(priv->decon + DECON_INTERRUPT_ENABLE);
+	pend = readl_relaxed(priv->decon + DECON_INTERRUPT_PENDING);
+
+	/* the shadow wait, the trigger masked and the wait for IDLE_STATUS */
+	s9p_cmd_window_open(priv);
+	priv->sleeping = true;
+	idle = readl_poll_timeout(priv->decon + DECON_GLOBAL_CONTROL, gc,
+				  gc & DECON_GLOBAL_IDLE_STATUS, 10,
+				  S9P_SLEEP_IDLE_TIMEOUT_US);
+	dma_idle = readl_poll_timeout(ch + IDMA_ENABLE, dma,
+				      !(dma & S9P_OP_STATUS), 10,
+				      S9P_SLEEP_IDLE_TIMEOUT_US);
+	if (priv->dpp_ch0 && priv->chan == 0)
+		dpp_idle = readl_poll_timeout(priv->dpp_ch0 + DPP_ENABLE, dpp,
+					      !(dpp & S9P_OP_STATUS), 10,
+					      S9P_SLEEP_IDLE_TIMEOUT_US);
+
+	v = priv->sleep_int_en & ~(DECON_INT_EN | DECON_FRAME_START_INT_EN);
+	writel_relaxed(v, priv->decon + DECON_INTERRUPT_ENABLE);
+	writel_relaxed(readl_relaxed(priv->decon + DECON_EXTRA_INTERRUPT_PENDING),
+		       priv->decon + DECON_EXTRA_INTERRUPT_PENDING);
+	writel_relaxed(DECON_FRAME_START_INT_PEND | DECON_FRAME_DONE_INT_PEND |
+		       DECON_EXTRA_INT_PEND,
+		       priv->decon + DECON_INTERRUPT_PENDING);
+	mutex_unlock(&priv->cmd_lock);
+
+	if (idle || dma_idle || dpp_idle)
+		dev_warn(dev, "system sleep: DECON not at rest: GLOBAL_CONTROL %08x, IDMA %08x, DPP %08x\n",
+			 gc, dma, dpp);
+	dev_info(dev, "system sleep: DECON at rest: trigger %08x -> %08x, interrupts %08x -> %08x, pending was %08x, GLOBAL_CONTROL %08x, IDMA %08x, DPP %08x\n",
+		 priv->sleep_trig_ctrl,
+		 readl_relaxed(priv->decon + DECON_HW_SW_TRIG_CONTROL),
+		 priv->sleep_int_en,
+		 readl_relaxed(priv->decon + DECON_INTERRUPT_ENABLE),
+		 pend, gc, dma, dpp);
+	return 0;
+}
+
+static int s9p_decon_resume_noirq(struct device *dev)
+{
+	struct s9p_decon *priv = dev_get_drvdata(dev);
+
+	mutex_lock(&priv->cmd_lock);
+	writel_relaxed(DECON_FRAME_START_INT_PEND | DECON_FRAME_DONE_INT_PEND |
+		       DECON_EXTRA_INT_PEND,
+		       priv->decon + DECON_INTERRUPT_PENDING);
+	writel_relaxed(priv->sleep_int_en, priv->decon + DECON_INTERRUPT_ENABLE);
+	writel_relaxed(priv->sleep_trig_ctrl,
+		       priv->decon + DECON_HW_SW_TRIG_CONTROL);
+	priv->sleeping = false;
+	mutex_unlock(&priv->cmd_lock);
+	dev_info(dev, "system sleep: DECON back: trigger %08x, interrupts %08x\n",
+		 readl_relaxed(priv->decon + DECON_HW_SW_TRIG_CONTROL),
+		 readl_relaxed(priv->decon + DECON_INTERRUPT_ENABLE));
+	return 0;
+}
+
+static const struct dev_pm_ops s9p_decon_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(s9p_decon_suspend_noirq,
+				  s9p_decon_resume_noirq)
+};
+
 static struct platform_driver s9p_decon_driver = {
 	.probe = s9p_decon_probe,
 	.driver = {
 		.name = "s9p-decon",
 		.of_match_table = s9p_decon_of_match,
+		.pm = pm_sleep_ptr(&s9p_decon_pm_ops),
 	},
 };
 /* after simpledrm (a device_initcall) has bound, so the eviction above
