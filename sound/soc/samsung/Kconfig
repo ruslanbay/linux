@@ -175,4 +175,14 @@ config SND_SOC_SAMSUNG_R8S_AUDIO
 	  Say Y if you want to add support for the earpiece and loudspeaker
 	  amps of the Samsung Galaxy S20 FE (r8s).
 
+config SND_SOC_SAMSUNG_EXYNOS9810_ABOX
+	tristate "Exynos9810 A-Box audio subsystem (firmware-less)"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on HAS_DMA && ARM64
+	select MFD_SYSCON
+	help
+	  Say Y or M to drive the Exynos9810 A-Box UAIF I2S ports with its
+	  RDMA/WDMA engines directly from Linux, without the Calliope DSP
+	  firmware. Effects, offload and the voice DSP are not supported.
+
 endif #SND_SOC_SAMSUNG
