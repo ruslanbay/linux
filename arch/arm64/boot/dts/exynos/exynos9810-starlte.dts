@@ -95,6 +95,17 @@
 				     <0x10402018>,	/* GATE_CLK_PERIC0_USI03_USI (touch) */
 				     <0x1a2420bc>,	/* GATE_CLKCMU_PERIC0_IP (CMU top) */
 				     <0x104020dc>,	/* USI03_USI IPCLK port */
+				     <0x1420201c>,	/* ADC_CMGP PCLK_S1 gate */
+				     <0x1a2420c0>,	/* GATE_CLKCMU_PERIC1_BUS (CMU top) */
+				     <0x1a2420c4>,	/* GATE_CLKCMU_PERIC1_IP (CMU top) */
+				     <0x10802048>,	/* GATE_CLK_PERIC1_USI10_USI (S2MPB02) */
+				     <0x10802114>,	/* USI10_USI IPCLK port */
+				     <0x10802118>,	/* USI10_USI PCLK port */
+				     <0x10402044>,	/* PWM PCLK_S0 gate (the vibrator) */
+				     <0x10802050>,	/* GATE_CLK_PERIC1_USI_I2C (the expander) */
+				     <0x108020a8>,	/* RSTNSYNC_CLK_PERIC1_USI10_I2C */
+				     <0x1080210c>,	/* USI10_I2C IPCLK port */
+				     <0x10802110>,	/* USI10_I2C PCLK port */
 				     <0x104020e0>;	/* USI03_USI PCLK port */
 		/*
 		 * Cluster 1's watchdog, armed first thing (the S9+ port's way): the
@@ -113,10 +124,30 @@
 				    <0x14212030 0x4>,	/* CMGP USI03 SW_CONF: I2C */
 				    <0x143600c4 0x0>,	/* USI_CMGP03 USI_CON: reset off */
 				    <0x1041101c 0x4>,	/* PERIC0 USI03 SW_CONF: I2C (touch) */
-				    <0x104b00c4 0x0>;	/* USI03 USI_CON: reset off */
+				    <0x104b00c4 0x0>,	/* USI03 USI_CON: reset off */
+				    <0x1081103c 0x4>,	/* PERIC1 USI10 SW_CONF: I2C (S2MPB02) */
+				    <0x109200c4 0x0>,	/* USI10 USI_CON: reset off */
+				    <0x109300c4 0x0>;	/* USI10_I2C USI_CON: reset off (the expander) */
 		s9p,or-registers = <0x143600c8 0x2>,	/* USI_CMGP03 USI_OPTION: CLKREQ_ON */
-				   <0x104b00c8 0x2>;	/* USI03 USI_OPTION: CLKREQ_ON */
+				   <0x104b00c8 0x2>,	/* USI03 USI_OPTION: CLKREQ_ON */
+				   <0x109200c8 0x2>,	/* USI10 USI_OPTION: CLKREQ_ON */
+				   <0x109300c8 0x2>;	/* USI10_I2C USI_OPTION: CLKREQ_ON */
 		s9p,pll-enable = <0x1a240220>;		/* PLL_CON0_PLL_SHARED2 */
+	};
+
+	/*
+	 * The vibrator's supply: stock's motor-boost-en (gpg1-7), which stock
+	 * holds high while awake and low in sleep. S-Boot leaves it high.
+	 */
+	vdd_motor: regulator-vdd-motor {
+		compatible = "regulator-fixed";
+		regulator-name = "VDD_MOTOR_3P3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpg1 7 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&motor_boost_en>;
+		pinctrl-names = "default";
 	};
 
 	/* the UFS clocks S-Boot leaves running (it loaded the boot image over UFS) */
@@ -192,6 +223,13 @@
 		clock-frequency = <200000000>;
 	};
 
+	/* PERIC1 USI10's rate: PERIC1_IP 200 MHz through DIV_CLK_PERIC1_USI10 = 3 */
+	hsi2c_clk_usi10: clock-hsi2c-usi10 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <50000000>;
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 
@@ -217,10 +255,13 @@
 			gpios = <&gpa0 3 GPIO_ACTIVE_LOW>;
 		};
 
-		/* In stock firmware used for assistant. Map it as a camera button for now */
+		/*
+		 * Bixby, Samsung's assistant key on stock. KEY_APPSELECT, as the
+		 * Galaxy S10e's: VibeOS's side key (Camera by default).
+		 */
 		wink-key {
-			label = "Camera";
-			linux,code = <KEY_CAMERA>;
+			label = "Bixby";
+			linux,code = <KEY_APPSELECT>;
 			gpios = <&gpa0 6 GPIO_ACTIVE_LOW>;
 		};
 	};
@@ -414,6 +455,22 @@
 		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
 		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
 	};
+
+	/* the vibrator's PWM (stock vib-pwm: TOUT1), as S-Boot leaves it */
+	vib_pwm: vib-pwm-pins {
+		samsung,pins = "gpp3-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	/* the motor boost's enable (stock motor-boost-en): off in sleep */
+	motor_boost_en: motor-boost-en-pins {
+		samsung,pins = "gpg1-7";
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_OUT0>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
 };
 
 &pinctrl_alive {
@@ -560,6 +617,148 @@
 			compatible = "samsung,s9p-max77705-muic";
 			reg = <0x25>;
 		};
+
+			/*
+			 * The linear vibrator, driven at PWM / 128 (MCONFIG 0x82 at
+			 * rest, as stock's haptic,reg2). Stock's period is 48828 ns,
+			 * 160 Hz at the motor (haptic,period's first, default,
+			 * frequency), but S-Boot leaves the PWM ticking at 1 MHz
+			 * (prescaler 25): 49 us (159.4 Hz) is the nearest step, where
+			 * 48828 ns would be cut to 48 us (162.8 Hz).
+			 */
+			haptic {
+				compatible = "maxim,max77705-haptic";
+				haptic-supply = <&vdd_motor>;
+				pwms = <&pwm 1 49000 0>;
+			};
+	/*
+	 * PERIC1 USI10 as HSI2C (stock hsi2c@10920000, SPI 436, 100 kHz): the
+	 * S2MPB02 camera PMIC. Its regulators are stock's nodes for the rails
+	 * the cameras use (stock's names and voltages); BUCK1 (the S2MPB03's
+	 * input) and the buck-boost are on from boot as stock keeps them. The
+	 * others (stock's LDO9 and VDD_GRIP LDO17, on from the bootloader, the
+	 * OIS, HRM and proximity LED rails) have no node, so nothing changes
+	 * them. Its flash LED cell is the torch (white:flash).
+	 */
+	hsi2c_24: i2c@10920000 {
+		compatible = "samsung,exynosautov9-hsi2c";
+		reg = <0x10920000 0x1000>;
+		interrupts = <GIC_SPI 436 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		clocks = <&hsi2c_clk_usi10>, <&hsi2c_clk_usi10>;
+		clock-names = "hsi2c", "hsi2c_pclk";
+		clock-frequency = <100000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&hsi2c24_bus>;
+
+		s2mpb02: pmic@59 {
+			compatible = "samsung,s2mpb02";
+			reg = <0x59>;
+
+			regulators {
+				buck1 {
+					regulator-name = "VDD_EXT_1P3_PB03";
+					regulator-min-microvolt = <1300000>;
+					regulator-max-microvolt = <1300000>;
+					regulator-always-on;
+					regulator-boot-on;
+				};
+
+				cam_vdd_ext_pb02: buck2 {
+					regulator-name = "VDD_EXT_1P3_PB02";
+					regulator-min-microvolt = <1300000>;
+					regulator-max-microvolt = <1300000>;
+				};
+
+				bb1 {
+					regulator-name = "VREG_BOOST_BYP";
+					regulator-min-microvolt = <2600000>;
+					regulator-max-microvolt = <4000000>;
+					regulator-always-on;
+					regulator-boot-on;
+				};
+
+				/* stock allows 1.0-1.05 V; its front power-on asks 1.05 V */
+				cam_vddd_vt: ldo5 {
+					regulator-name = "VDDD_1.05V_VT";
+					regulator-min-microvolt = <1050000>;
+					regulator-max-microvolt = <1050000>;
+				};
+
+				cam_vddio_vt: ldo6 {
+					regulator-name = "VDDIO_1.8V_VT";
+					regulator-min-microvolt = <1800000>;
+					regulator-max-microvolt = <1800000>;
+				};
+
+				cam_vdda_vt: ldo13 {
+					regulator-name = "VDDA_2.8V_VT";
+					regulator-min-microvolt = <2800000>;
+					regulator-max-microvolt = <2800000>;
+				};
+
+				cam_vddaf_cam: ldo14 {
+					regulator-name = "VDDAF_COMMON_CAM";
+					regulator-min-microvolt = <3300000>;
+					regulator-max-microvolt = <3300000>;
+				};
+
+				cam_vddaf_vt: ldo16 {
+					regulator-name = "VDDAF_2.8V_VT";
+					regulator-min-microvolt = <2800000>;
+					regulator-max-microvolt = <2800000>;
+				};
+			};
+		};
+	};
+
+	/*
+	 * PERIC1 USI10_I2C (stock hsi2c@10930000, SPI 437, 100 kHz from stock's
+	 * 200 MHz default-clk, gpp6-2/3): the PCAL6524 GPIO expander, stock's
+	 * pcal6524@22. Its lines as stock uses them: 1 the USB-C SBU switch's
+	 * polarity and 4 its enable (low: on), both the DisplayPort AUX's;
+	 * 6 the fingerprint sensor, 7 BT_EN, 8 wpc_en, 9 and 11 NFC. Stock
+	 * initialises all 24 as inputs; whatever a boot left them at stays, as
+	 * the driver's probe only clears the polarity inversion (already 0).
+	 */
+	hsi2c_25: i2c@10930000 {
+		compatible = "samsung,exynosautov9-hsi2c";
+		reg = <0x10930000 0x1000>;
+		interrupts = <GIC_SPI 437 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		clocks = <&hsi2c_clk_stub>, <&hsi2c_clk_stub>;
+		clock-names = "hsi2c", "hsi2c_pclk";
+		clock-frequency = <100000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&hsi2c25_bus>;
+
+		expander: gpio@22 {
+			compatible = "nxp,pcal6524";
+			reg = <0x22>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			reset-gpios = <&gpg3 6 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	};
+
+	/*
+	 * The PWM timers (stock pwm@10510000), counted at OSCCLK as stock's
+	 * pwm_sclk. Only TOUT1, the vibrator's, is an output. Its PCLK gate
+	 * is opened by the clock-gates node.
+	 */
+	pwm: pwm@10510000 {
+		compatible = "samsung,s3c6400-pwm";
+		reg = <0x10510000 0x1000>;
+		clocks = <&oscclk>;
+		clock-names = "timers";
+		#pwm-cells = <3>;
+		samsung,pwm-outputs = <1>;
+		pinctrl-0 = <&vib_pwm>;
+		pinctrl-names = "default";
 	};
 };
 
@@ -1317,5 +1516,98 @@
 		samsung,pins = "gpp0-7";
 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
 		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+	};
+};
+
+
+/*
+ * Inert pin groups for the camera bring-up, the stock DT's values: the
+ * camera I2C buses (hsi2c0/1 = I2C_CAM0/1 at 0x10860000/0x10870000, hsi2c21
+ * = USI08_I2C, hsi2c22 = USI09, hsi2c24 = USI10 with the S2MPB02, hsi2c34 =
+ * CMGP USI00 with the S2MPB03) and the sensors' master clocks (CIS_CLK0 on
+ * gpc1-4 for the rear camera, CIS_CLK1 on gpc1-5 for the front one; stock
+ * fimc_is_mclk*_fn while a sensor is on, fimc_is_mclk*_out, output pulled
+ * down, while it is off). Samsung pinctrl builds its functions from the DT
+ * at probe, so an overlay cannot add them later. Nothing uses them until
+ * the camera overlay does.
+ */
+&pinctrl_peric1 {
+	hsi2c0_bus: hsi2c0-bus-pins {
+		samsung,pins = "gpc0-0", "gpc0-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	hsi2c1_bus: hsi2c1-bus-pins {
+		samsung,pins = "gpc0-2", "gpc0-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	hsi2c21_bus: hsi2c21-bus-pins {
+		samsung,pins = "gpp5-2", "gpp5-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_3>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	hsi2c22_bus: hsi2c22-bus-pins {
+		samsung,pins = "gpp5-4", "gpp5-5";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	hsi2c24_bus: hsi2c24-bus-pins {
+		samsung,pins = "gpp6-0", "gpp6-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	hsi2c25_bus: hsi2c25-bus-pins {
+		samsung,pins = "gpp6-2", "gpp6-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_3>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	cis_clk0_on: cis-clk0-on-pins {
+		samsung,pins = "gpc1-4";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	cis_clk0_off: cis-clk0-off-pins {
+		samsung,pins = "gpc1-4";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	cis_clk1_on: cis-clk1-on-pins {
+		samsung,pins = "gpc1-5";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	cis_clk1_off: cis-clk1-off-pins {
+		samsung,pins = "gpc1-5";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+};
+
+&pinctrl_cmgp {
+	hsi2c34_bus: hsi2c34-bus-pins {
+		samsung,pins = "gpm0-0", "gpm1-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
 	};
 };

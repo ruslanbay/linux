@@ -114,6 +114,18 @@ config LEDS_RT8515
 	  To compile this driver as a module, choose M here: the module
 	  will be called leds-rt8515.
 
+config LEDS_S2MPB02_FLASH
+	tristate "Samsung S2MPB02 camera PMIC flash/torch LED"
+	depends on LEDS_CLASS_FLASH
+	depends on REGULATOR_S2MPB02
+	help
+	  The flash LED of the Samsung S2MPB02 camera PMIC (Exynos 9810 and
+	  9820 phones): torch through the LED's brightness, flash through
+	  its flash_strobe.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called leds-s2mpb02.
+
 config LEDS_S2M_FLASH
 	tristate "Samsung S2M series PMICs flash/torch LED support"
 	depends on LEDS_CLASS
