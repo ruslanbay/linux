@@ -63,6 +63,7 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_bridge_connector.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_drv.h>
 #include <linux/delay.h>
@@ -415,6 +416,14 @@ struct s9p_decon {
 	ktime_t panel_on;		/* the last sleep-out */
 	struct faux_device *dsi_faux;	/* the DSI host's device */
 	struct mipi_dsi_host dsi_host;	/* the home of the `lpm` file */
+	/*
+	 * Night Light, the panel's mDNIe night mode (s9p_night_*): the level
+	 * the CRTC's GAMMA_LUT asks for, set by the commit that changes it, and
+	 * the level last sent, under cmd_lock; S9P_NIGHT_OFF for none.
+	 */
+	struct work_struct night_work;
+	int night_want;
+	int night_applied;
 	/*
 	 * Held for every flip and every panel command, and while the pipe
 	 * goes up or down: a command wants the frame trigger off (see
@@ -939,6 +948,361 @@ static int s9p_panel_do_seq(struct s9p_decon *priv,
 	return ret;
 }
 
+/* --------------------------------------------------- night light (mDNIe) */
+
+/*
+ * Night Light. DECON0 has no gamma table to tint the picture with (stock's
+ * dpu_9810 has no DQE gamma), so the tint is the panel's: the S6E3HA8's
+ * mDNIe in night mode, stock's blue light filter (panel/mdnie.c, its
+ * night_mode file). The bytes are stock's for this panel, star_a3_s0, from
+ * s6e3ha8_star_a3_s0_panel_mdnie.h (star_a3_s1's tables are the same), sent
+ * as stock's set-mdnie-seq (star_a3_s0_mdnie_cmdtbl) sends them: behind the
+ * level-2 key, the mDNIe's three registers DFh, DEh and DDh, each one DCS
+ * long write of its whole length (S6E3HA8_MDNIE_0/1/2_REG and _LEN in
+ * s6e3ha8.h).
+ *
+ *  - A level is star_a3_s0_mdnie_night_table with that level's row of
+ *    star_a3_s0_night_mode_table over DFh's SCR, from byte 31
+ *    (S6E3HA8_NIGHT_MODE_OFS), as init_mdnie_night_mode_table() in
+ *    s6e3ha8.c puts it there.
+ *  - Off is star_a3_s0_mdnie_bypass_table, which is the night table with
+ *    the identity SCR and the mDNIe's processing off: DDh's fourth byte is
+ *    00h where the night table has F0h, and nothing else differs. Until
+ *    night light is first on nothing is sent, and the panel stays as S-Boot
+ *    left it.
+ *  - DDh's transition byte (S6E3HA8_TRANS_MODE_OFS) is the table's, FFh,
+ *    the panel fading over to the new colours, except in the first write
+ *    after the panel comes on: stock's mdnie_enable() makes that one with
+ *    trans_mode off, star_a3_s0_trans_mode_table[TRANS_OFF], 00h.
+ *
+ * Stock's mdnie_current_state() picks the night table over its scenario
+ * tables and its HBM table, and under bypass, the accessibility modes, the
+ * colour lens, HDR and HMD, none of which this driver has. The night table
+ * is a whole mDNIe state of its own: no scenario or mode in it, and no
+ * coordinate-tuned white (scr_white_mode none in night mode). In doze stock
+ * keeps it (night mode is not among the modes it turns to bypass in ALPM),
+ * and the low power mode here writes none of these registers, so a level
+ * stays through the always-on display. The mDNIe and the brightness (AOR,
+ * B1h, latched by F7h) are separate registers: stock writes them in no
+ * particular order, each under the panel's op_lock, as cmd_lock keeps them
+ * apart here.
+ */
+#define S9P_MDNIE_0_REG			0xdf	/* S6E3HA8_MDNIE_0_REG */
+#define S9P_MDNIE_0_LEN			55
+#define S9P_MDNIE_1_REG			0xde
+#define S9P_MDNIE_1_OFS			S9P_MDNIE_0_LEN
+#define S9P_MDNIE_1_LEN			187
+#define S9P_MDNIE_2_REG			0xdd
+#define S9P_MDNIE_2_OFS			(S9P_MDNIE_1_OFS + S9P_MDNIE_1_LEN)
+#define S9P_MDNIE_2_LEN			19
+#define S9P_MDNIE_LEN			(S9P_MDNIE_2_OFS + S9P_MDNIE_2_LEN)
+#define S9P_NIGHT_MODE_OFS		31	/* in DFh: S6E3HA8_SCR_CR_OFS */
+#define S9P_NIGHT_MODE_LEN		24
+#define S9P_TRANS_MODE_OFS		16	/* in DDh */
+#define S9P_TRANS_OFF			0x00	/* trans_mode_table[TRANS_OFF] */
+
+/* star_a3_s0_mdnie_night_table */
+static const u8 s9p_mdnie_night_table[S9P_MDNIE_LEN] = {
+	/* DFh */
+	0x00, 0x6a, 0x9a, 0x25, 0x1a, 0x16, 0x2a, 0x00,
+	0x37, 0x5a, 0x00, 0x4e, 0xc5, 0x00, 0x5d, 0x17,
+	0x00, 0x30, 0xc3, 0xff, 0x00, 0x00, 0xff, 0xff,
+	0x00, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00,
+	0xff, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0x00,
+	0xff, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0x00,
+	0xff, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00,
+	/* DEh */
+	0x00, 0x40, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x30, 0x01,
+	0x00, 0x70, 0x01, 0x34, 0x01, 0x40, 0x66, 0x03,
+	0x01, 0x55, 0x00, 0x08, 0x08, 0x10, 0x20, 0x40,
+	0x60, 0x00, 0x40, 0x00, 0x50, 0x00, 0x60, 0x00,
+	0x70, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00,
+	0x00, 0x20, 0x40, 0x60, 0x01, 0x40, 0x01, 0x80,
+	0x01, 0x80, 0x01, 0x80, 0x02, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x03, 0xb6,
+	0x23, 0x24, 0x00, 0x72, 0x01, 0x00, 0x0d, 0x00,
+	0x04, 0x07, 0x40, 0x00, 0x6e, 0x82, 0xe6, 0xff,
+	0x00, 0xff, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00,
+	0x14, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x00,
+	0x00, 0x28, 0x3c, 0x04, 0x0f, 0x01, 0x00, 0x00,
+	0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40,
+	0x48, 0x50, 0x58, 0x60, 0x68, 0x70, 0x78, 0x80,
+	0x88, 0x90, 0x98, 0xa0, 0xa8, 0xb0, 0xb8, 0xc0,
+	0xc8, 0xd0, 0xd8, 0xe0, 0xe8, 0xf0, 0xf8, 0x01,
+	0x00, 0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30,
+	0x38, 0x40, 0x48, 0x50, 0x58, 0x60, 0x68, 0x70,
+	0x78, 0x80, 0x88, 0x90, 0x98, 0xa0, 0xa8, 0xb0,
+	0xb8, 0xc0, 0xc8, 0xd0, 0xd8, 0xe0, 0xe8, 0xf0,
+	0xf8, 0x01, 0x00,
+	/* DDh */
+	0x01, 0x00, 0x07, 0xf0, 0x7f, 0x7f, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0xff, 0x04, 0x01,
+};
+
+/* star_a3_s0_mdnie_bypass_table */
+static const u8 s9p_mdnie_bypass_table[S9P_MDNIE_LEN] = {
+	/* DFh */
+	0x00, 0x6a, 0x9a, 0x25, 0x1a, 0x16, 0x2a, 0x00,
+	0x37, 0x5a, 0x00, 0x4e, 0xc5, 0x00, 0x5d, 0x17,
+	0x00, 0x30, 0xc3, 0xff, 0x00, 0x00, 0xff, 0xff,
+	0x00, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00,
+	0xff, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0x00,
+	0xff, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0x00,
+	0xff, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00,
+	/* DEh */
+	0x00, 0x40, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x30, 0x01,
+	0x00, 0x70, 0x01, 0x34, 0x01, 0x40, 0x66, 0x03,
+	0x01, 0x55, 0x00, 0x08, 0x08, 0x10, 0x20, 0x40,
+	0x60, 0x00, 0x40, 0x00, 0x50, 0x00, 0x60, 0x00,
+	0x70, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00,
+	0x00, 0x20, 0x40, 0x60, 0x01, 0x40, 0x01, 0x80,
+	0x01, 0x80, 0x01, 0x80, 0x02, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x03, 0xb6,
+	0x23, 0x24, 0x00, 0x72, 0x01, 0x00, 0x0d, 0x00,
+	0x04, 0x07, 0x40, 0x00, 0x6e, 0x82, 0xe6, 0xff,
+	0x00, 0xff, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00,
+	0x14, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x00,
+	0x00, 0x28, 0x3c, 0x04, 0x0f, 0x01, 0x00, 0x00,
+	0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40,
+	0x48, 0x50, 0x58, 0x60, 0x68, 0x70, 0x78, 0x80,
+	0x88, 0x90, 0x98, 0xa0, 0xa8, 0xb0, 0xb8, 0xc0,
+	0xc8, 0xd0, 0xd8, 0xe0, 0xe8, 0xf0, 0xf8, 0x01,
+	0x00, 0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30,
+	0x38, 0x40, 0x48, 0x50, 0x58, 0x60, 0x68, 0x70,
+	0x78, 0x80, 0x88, 0x90, 0x98, 0xa0, 0xa8, 0xb0,
+	0xb8, 0xc0, 0xc8, 0xd0, 0xd8, 0xe0, 0xe8, 0xf0,
+	0xf8, 0x01, 0x00,
+	/* DDh */
+	0x01, 0x00, 0x07, 0x00, 0x7f, 0x7f, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0xff, 0x04, 0x01,
+};
+
+/*
+ * star_a3_s0_night_mode_table, 6500 K to 2500 K (NIGHT_LEVEL_6500K to _2500K
+ * in stock's mdnie.h; its last row, 7000 K "Game_Mode", is not used): the
+ * SCR's eight corners as DFh holds them from S6E3HA8_SCR_CR_OFS, in pairs,
+ * cyan and red, magenta and green, yellow and blue, white and black, each
+ * pair a channel at a time (Cr Rr Cg Rg Cb Rb ..., white's red, green and
+ * blue at S6E3HA8_SCR_WR/WG/WB_OFS). Red stays at FFh; green and blue go
+ * down with the kelvin.
+ */
+static const u8 s9p_night_mode_table[][S9P_NIGHT_MODE_LEN] = {
+	/* 6500 K */
+	{ 0x00, 0xff, 0xf7, 0x00, 0xef, 0x00, 0xff, 0x00, 0x00, 0xf7, 0xef, 0x00,
+	  0xff, 0x00, 0xf7, 0x00, 0x00, 0xef, 0xff, 0x00, 0xf7, 0x00, 0xef, 0x00 },
+	/* 6100 K */
+	{ 0x00, 0xff, 0xf8, 0x00, 0xea, 0x00, 0xff, 0x00, 0x00, 0xf8, 0xea, 0x00,
+	  0xff, 0x00, 0xf8, 0x00, 0x00, 0xea, 0xff, 0x00, 0xf8, 0x00, 0xea, 0x00 },
+	/* 5700 K */
+	{ 0x00, 0xff, 0xf5, 0x00, 0xe2, 0x00, 0xff, 0x00, 0x00, 0xf5, 0xe2, 0x00,
+	  0xff, 0x00, 0xf5, 0x00, 0x00, 0xe2, 0xff, 0x00, 0xf5, 0x00, 0xe2, 0x00 },
+	/* 5300 K */
+	{ 0x00, 0xff, 0xf2, 0x00, 0xda, 0x00, 0xff, 0x00, 0x00, 0xf2, 0xda, 0x00,
+	  0xff, 0x00, 0xf2, 0x00, 0x00, 0xda, 0xff, 0x00, 0xf2, 0x00, 0xda, 0x00 },
+	/* 4900 K */
+	{ 0x00, 0xff, 0xee, 0x00, 0xd0, 0x00, 0xff, 0x00, 0x00, 0xee, 0xd0, 0x00,
+	  0xff, 0x00, 0xee, 0x00, 0x00, 0xd0, 0xff, 0x00, 0xee, 0x00, 0xd0, 0x00 },
+	/* 4500 K */
+	{ 0x00, 0xff, 0xea, 0x00, 0xc5, 0x00, 0xff, 0x00, 0x00, 0xea, 0xc5, 0x00,
+	  0xff, 0x00, 0xea, 0x00, 0x00, 0xc5, 0xff, 0x00, 0xea, 0x00, 0xc5, 0x00 },
+	/* 4100 K */
+	{ 0x00, 0xff, 0xe5, 0x00, 0xb7, 0x00, 0xff, 0x00, 0x00, 0xe5, 0xb7, 0x00,
+	  0xff, 0x00, 0xe5, 0x00, 0x00, 0xb7, 0xff, 0x00, 0xe5, 0x00, 0xb7, 0x00 },
+	/* 3700 K */
+	{ 0x00, 0xff, 0xde, 0x00, 0xa5, 0x00, 0xff, 0x00, 0x00, 0xde, 0xa5, 0x00,
+	  0xff, 0x00, 0xde, 0x00, 0x00, 0xa5, 0xff, 0x00, 0xde, 0x00, 0xa5, 0x00 },
+	/* 3300 K */
+	{ 0x00, 0xff, 0xd8, 0x00, 0x93, 0x00, 0xff, 0x00, 0x00, 0xd8, 0x93, 0x00,
+	  0xff, 0x00, 0xd8, 0x00, 0x00, 0x93, 0xff, 0x00, 0xd8, 0x00, 0x93, 0x00 },
+	/* 2900 K */
+	{ 0x00, 0xff, 0xcf, 0x00, 0x7f, 0x00, 0xff, 0x00, 0x00, 0xcf, 0x7f, 0x00,
+	  0xff, 0x00, 0xcf, 0x00, 0x00, 0x7f, 0xff, 0x00, 0xcf, 0x00, 0x7f, 0x00 },
+	/* 2500 K */
+	{ 0x00, 0xff, 0xc3, 0x00, 0x6a, 0x00, 0xff, 0x00, 0x00, 0xc3, 0x6a, 0x00,
+	  0xff, 0x00, 0xc3, 0x00, 0x00, 0x6a, 0xff, 0x00, 0xc3, 0x00, 0x6a, 0x00 },
+};
+
+/*
+ * The level from the CRTC's GAMMA_LUT, which is there only for this. mutter's
+ * night light LUT (generate_gamma_lut() in meta-color-profile.c, used
+ * without a colour profile) is a straight ramp whose last entry is 0xffff
+ * times the blackbody white of the temperature gsd-color asks for, from
+ * colord's Planckian table (cd_color_get_blackbody_rgb_full() with
+ * CD_COLOR_BLACKBODY_FLAG_USE_PLANCKIAN): below 6500 K red at full, green
+ * and blue lower the warmer it is, blue the most. The blue of that white,
+ * against its red, gives the temperature back, and the level is stock's
+ * whose kelvin is nearest, a tie going to the cooler of the two. The bounds
+ * are the blue mutter makes for the kelvins halfway between two levels:
+ * colord's 0.9778 at 6300 K, 0.9778 * 0xffff = 0xfa50, and so on. Only the
+ * white is used, as the panel has no curve to take.
+ *
+ * A white with its blue at full -- mutter's identity at 6500 K, no LUT at all,
+ * or a white cooler than 6500 K, with red down -- is night light off.
+ */
+#define S9P_GAMMA_LUT_SIZE		256
+#define S9P_NIGHT_OFF			(-1)
+
+static const struct {
+	u16 kelvin;
+	u16 blue;	/* the least blue, against red, that asks for it */
+} s9p_night_level[] = {
+	{ 6500, 0xfa50 },	/* from 6300 K */
+	{ 6100, 0xee5b },	/* 5900 K */
+	{ 5700, 0xe19b },	/* 5500 K */
+	{ 5300, 0xd411 },	/* 5100 K */
+	{ 4900, 0xc4e9 },	/* 4700 K */
+	{ 4500, 0xb3e9 },	/* 4300 K */
+	{ 4100, 0xa0fe },	/* 3900 K */
+	{ 3700, 0x8be0 },	/* 3500 K */
+	{ 3300, 0x7425 },	/* 3100 K */
+	{ 2900, 0x590f },	/* 2700 K */
+	{ 2500, 0 },		/* below 2700 K */
+};
+static_assert(ARRAY_SIZE(s9p_night_level) == ARRAY_SIZE(s9p_night_mode_table));
+
+static int s9p_night_level_from_lut(const struct drm_property_blob *blob)
+{
+	const struct drm_color_lut *white;
+	unsigned int i;
+	u32 blue;
+
+	if (!blob || !drm_color_lut_size(blob))
+		return S9P_NIGHT_OFF;
+	white = (const struct drm_color_lut *)blob->data +
+		drm_color_lut_size(blob) - 1;
+	if (!white->red)
+		return S9P_NIGHT_OFF;
+	blue = min_t(u32, (u32)white->blue * 0xffff / white->red, 0xffff);
+	if (blue == 0xffff)
+		return S9P_NIGHT_OFF;
+	for (i = 0; i < ARRAY_SIZE(s9p_night_level) - 1; i++)
+		if (blue >= s9p_night_level[i].blue)
+			break;
+	return i;
+}
+
+static unsigned int s9p_night_kelvin(int level)
+{
+	return level == S9P_NIGHT_OFF ? 0 : s9p_night_level[level].kelvin;
+}
+
+/*
+ * set-mdnie-seq with @level, or with the bypass table for S9P_NIGHT_OFF,
+ * between frames. @trans: stock's trans_mode, off only for the first write
+ * after the panel came on. Called with cmd_lock held, the pipe up or coming
+ * up.
+ */
+static int s9p_night_apply(struct s9p_decon *priv, int level, bool trans)
+{
+	const u8 *tbl = level == S9P_NIGHT_OFF ? s9p_mdnie_bypass_table :
+						 s9p_mdnie_night_table;
+	u8 mdnie0[1 + S9P_MDNIE_0_LEN];
+	u8 mdnie1[1 + S9P_MDNIE_1_LEN];
+	u8 mdnie2[1 + S9P_MDNIE_2_LEN];
+	const struct s9p_step seq[] = {
+		S9P_KEYINFO(2, true),
+		S9P_PKTINFO(mdnie0),
+		S9P_PKTINFO(mdnie1),
+		S9P_PKTINFO(mdnie2),
+		S9P_KEYINFO(2, false),
+	};
+	int ret;
+
+	mdnie0[0] = S9P_MDNIE_0_REG;
+	memcpy(mdnie0 + 1, tbl, S9P_MDNIE_0_LEN);
+	if (level != S9P_NIGHT_OFF)
+		memcpy(mdnie0 + 1 + S9P_NIGHT_MODE_OFS,
+		       s9p_night_mode_table[level], S9P_NIGHT_MODE_LEN);
+	mdnie1[0] = S9P_MDNIE_1_REG;
+	memcpy(mdnie1 + 1, tbl + S9P_MDNIE_1_OFS, S9P_MDNIE_1_LEN);
+	mdnie2[0] = S9P_MDNIE_2_REG;
+	memcpy(mdnie2 + 1, tbl + S9P_MDNIE_2_OFS, S9P_MDNIE_2_LEN);
+	if (!trans)
+		mdnie2[1 + S9P_TRANS_MODE_OFS] = S9P_TRANS_OFF;
+
+	ret = s9p_panel_do_seq(priv, seq, ARRAY_SIZE(seq));
+	if (ret) {
+		dev_err_ratelimited(priv->drm.dev,
+				    "night light: %u K not sent (%d)\n",
+				    s9p_night_kelvin(level), ret);
+		return ret;
+	}
+	WRITE_ONCE(priv->night_applied, level);
+	dev_dbg(priv->drm.dev, "night light: %u K%s\n",
+		s9p_night_kelvin(level), trans ? "" : ", no transition");
+	return 0;
+}
+
+/*
+ * A commit's level goes out from a work item, so that the commit never waits
+ * for the panel: the item takes cmd_lock as a backlight write does, and a
+ * flip waits for it no longer than for one of those. Blanked, it is left to
+ * the pipe's enable (s9p_night_panel_up()); the item sits on the freezable
+ * workqueue, so it does not run in system sleep.
+ */
+static void s9p_night_work(struct work_struct *work)
+{
+	struct s9p_decon *priv = container_of(work, struct s9p_decon,
+					      night_work);
+	int level;
+
+	guard(mutex)(&priv->cmd_lock);
+	level = READ_ONCE(priv->night_want);
+	if (!priv->enabled || priv->sleeping || !s9p_panel_dcs ||
+	    level == priv->night_applied)
+		return;
+	s9p_night_apply(priv, level, true);
+}
+
+/*
+ * From the commit, first thing: the panel CRTC's level, if its GAMMA_LUT
+ * changed, for night_work. A pipe's enable in the same commit sends it
+ * itself, and night_work then finds it sent.
+ */
+static void s9p_night_commit(struct s9p_decon *priv,
+			     struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *crtc_state =
+		drm_atomic_get_new_crtc_state(state, &priv->pipe.crtc);
+
+	if (!crtc_state || !crtc_state->color_mgmt_changed)
+		return;
+	WRITE_ONCE(priv->night_want,
+		   s9p_night_level_from_lut(crtc_state->gamma_lut));
+	queue_work(system_freezable_wq, &priv->night_work);
+}
+
+/*
+ * The pipe's enable, after the sleep-out and before display-on, as stock's
+ * panel_display_on() runs mdnie_enable() before its display-on sequence: the
+ * level asked for, with no transition, whether or not the sleep-out kept the
+ * panel's last one. Off goes out only if the panel was last sent a level.
+ * Called from s9p_panel_up(), with cmd_lock held.
+ */
+static void s9p_night_panel_up(struct s9p_decon *priv)
+{
+	int level = READ_ONCE(priv->night_want);
+
+	if (level == S9P_NIGHT_OFF && priv->night_applied == S9P_NIGHT_OFF)
+		return;
+	s9p_night_apply(priv, level, false);
+}
+
+static void s9p_night_cancel(void *data)
+{
+	struct s9p_decon *priv = data;
+
+	cancel_work_sync(&priv->night_work);
+}
+
+/* ------------------------------------------------------ panel off and on */
+
 /*
  * The blanking path's DCS commands. They go out with the frame trigger as it
  * is, as the base driver sent them; panel_dcs off leaves the panel alone.
@@ -989,7 +1353,8 @@ static const struct s9p_step s9p_fhd_after_sleep_out[] = {
 };
 
 /*
- * Panel up: the reverse, with the boost converter's settling time.
+ * Panel up: the reverse, with the boost converter's settling time, and night
+ * light's level before display-on (s9p_night_panel_up()).
  * Called with cmd_lock held.
  */
 static void s9p_panel_up(struct s9p_decon *priv)
@@ -1014,6 +1379,7 @@ static void s9p_panel_up(struct s9p_decon *priv)
 			s9p_do_seq(priv, s9p_fhd_after_sleep_out,
 				   ARRAY_SIZE(s9p_fhd_after_sleep_out));
 	}
+	s9p_night_panel_up(priv);
 	s9p_do_seq(priv, display_on, ARRAY_SIZE(display_on));
 	priv->panel_on = ktime_get();
 }
@@ -1511,14 +1877,31 @@ static ssize_t s9p_sleep_ok_attr_show(struct device *dev,
 	return sysfs_emit(buf, "1\n");
 }
 
+/*
+ * night: the night light level the panel was last sent (s9p_night_apply()),
+ * in kelvin, 0 for none or off. Read only: the level is the CRTC's
+ * GAMMA_LUT's.
+ */
+static ssize_t s9p_night_attr_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct s9p_decon *priv = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n",
+			  s9p_night_kelvin(READ_ONCE(priv->night_applied)));
+}
+
 static struct device_attribute s9p_attr_lpm =
 	__ATTR(lpm, 0644, s9p_lpm_attr_show, s9p_lpm_attr_store);
 static struct device_attribute s9p_attr_sleep_ok =
 	__ATTR(sleep_ok, 0444, s9p_sleep_ok_attr_show, NULL);
+static struct device_attribute s9p_attr_night =
+	__ATTR(night, 0444, s9p_night_attr_show, NULL);
 
 static struct attribute *s9p_alpm_dev_attrs[] = {
 	&s9p_attr_lpm.attr,
 	&s9p_attr_sleep_ok.attr,
+	&s9p_attr_night.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(s9p_alpm_dev);
@@ -2515,7 +2898,9 @@ static void s9p_dp_start_attach(struct s9p_decon *priv)
  * and the flip's event is sent then (s9p_decon_pipe_update()).
  *
  * A commit that changes the CRTC but not its plane never reaches the flip,
- * so an event it carries is sent here, once everything is enabled.
+ * so an event it carries is sent here, once everything is enabled. A new
+ * GAMMA_LUT on the panel's CRTC is night light's, handed on first
+ * (s9p_night_commit()).
  */
 static void s9p_atomic_commit_tail(struct drm_atomic_commit *state)
 {
@@ -2524,6 +2909,7 @@ static void s9p_atomic_commit_tail(struct drm_atomic_commit *state)
 	struct drm_crtc *crtc;
 	int i;
 
+	s9p_night_commit(to_s9p_decon(drm), state);
 	drm_atomic_helper_commit_modeset_disables(drm, state);
 	drm_atomic_helper_commit_planes(drm, state, 0);
 	drm_atomic_helper_commit_modeset_enables(drm, state);
@@ -2598,6 +2984,13 @@ static int s9p_decon_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, priv);
 	INIT_DELAYED_WORK(&priv->flip_event_late, s9p_flip_event_late_work);
 	ret = devm_mutex_init(&pdev->dev, &priv->cmd_lock);
+	if (ret)
+		return ret;
+	priv->night_want = S9P_NIGHT_OFF;
+	priv->night_applied = S9P_NIGHT_OFF;
+	INIT_WORK(&priv->night_work, s9p_night_work);
+	/* after the mutex, so that the item is gone before cmd_lock is */
+	ret = devm_add_action_or_reset(&pdev->dev, s9p_night_cancel, priv);
 	if (ret)
 		return ret;
 
@@ -2794,6 +3187,15 @@ static int s9p_decon_probe(struct platform_device *pdev)
 					   &priv->connector);
 	if (ret)
 		goto err_config;
+	/*
+	 * Night light's GAMMA_LUT, for the panel's mDNIe (s9p_night_*): only
+	 * with DSIM0 to send it. No legacy gamma size, so that neither the
+	 * legacy gamma ioctl nor fbdev's colour map sets it, and no CTM, which
+	 * mutter uses only without a GAMMA_LUT.
+	 */
+	if (priv->dsim)
+		drm_crtc_enable_color_mgmt(&priv->pipe.crtc, 0, false,
+					   S9P_GAMMA_LUT_SIZE);
 
 	/* the second output; the panel works without it */
 	ret = s9p_dp_init(priv, pdev);
