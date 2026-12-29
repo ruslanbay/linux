@@ -295,12 +295,22 @@
 		 * contiguous and below 4 GB (DECON's fetch address register is
 		 * 32 bits wide), and room for several 16.3 MiB 1440x2960 frames
 		 * (the default 160 MiB is what made the S9+'s compositor copy
-		 * every frame through the CPU). The S9's free stretch between
-		 * fbcopy and rkp (0xaf800000), as on the S9+.
+		 * every frame through the CPU).
+		 *
+		 * Placed by memblock, not at a fixed address. The S9+ port's
+		 * 0x98000000 is where U-Boot puts this kernel (0xa0000000 up):
+		 * a fixed reusable region is reserved without an overlap check,
+		 * and the CMA pool then handed the kernel image's own pages out
+		 * as free memory (12-23: clear_page() oopsed on the kernel's
+		 * read-only alias at 0xa3c00000 while the wallpaper picker
+		 * filled shmem). Below 4 GB no free stretch holds 320 MiB; the
+		 * largest, 0xcd043000-0xe0000000 above the boot framebuffer,
+		 * holds 288.
 		 */
 		display_cma: linux,cma {
 			compatible = "shared-dma-pool";
-			reg = <0x0 0x98000000 0x14000000>;	/* 320 MiB */
+			size = <0x12000000>;			/* 288 MiB */
+			alloc-ranges = <0x0 0x80000000 0x80000000>;
 			reusable;
 			linux,cma-default;
 		};
