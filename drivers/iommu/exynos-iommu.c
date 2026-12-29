@@ -1515,9 +1515,22 @@ static int exynos_iommu_of_xlate(struct device *dev,
 	return 0;
 }
 
+/*
+ * A master whose node has "samsung,iommu-identity-default" starts out in the
+ * identity domain: its DMA bypasses the SysMMU unless its driver attaches a
+ * paging domain of its own, and bypasses it again once that is detached.
+ */
+static int exynos_iommu_def_domain_type(struct device *dev)
+{
+	if (of_property_read_bool(dev->of_node, "samsung,iommu-identity-default"))
+		return IOMMU_DOMAIN_IDENTITY;
+	return 0;
+}
+
 static const struct iommu_ops exynos_iommu_ops = {
 	.identity_domain = &exynos_identity_domain,
 	.release_domain = &exynos_identity_domain,
+	.def_domain_type = exynos_iommu_def_domain_type,
 	.domain_alloc_paging = exynos_iommu_domain_alloc_paging,
 	.device_group = generic_device_group,
 	.probe_device = exynos_iommu_probe_device,

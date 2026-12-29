@@ -38,11 +38,15 @@
  * "samsung,cmu-bringup" property. This is to be replaced by a CMU_AUD clock
  * driver.
  *
- * Firmware mode (bring-up, only with the DT's iommus and memory-region): the
- * A-Box goes behind a SysMMU_AUD domain of its own with the stock IOVAs, the
- * direct-mode buffers included, and debugfs exynos9810-abox/firmware can boot
- * the Calliope firmware, talk to it through the SRAM mailbox and start the
- * voice firmware (VSS) for a call. See "Calliope firmware mode" below.
+ * Firmware mode (bring-up, only with the DT's iommus and memory-region):
+ * debugfs exynos9810-abox/firmware can boot the Calliope firmware, talk to it
+ * through the SRAM mailbox, start the voice firmware (VSS) and route a
+ * handset call through it to the earpiece amp and from the codec's mics.
+ * Only for that is the A-Box put behind a SysMMU_AUD domain of its own, with
+ * the stock IOVAs; the rest of the time SysMMU_AUD is bypassed (the DT's
+ * samsung,iommu-identity-default) and media uses the DMA API's physical
+ * addresses, as without iommus. While Calliope runs, the card's streams are
+ * keep-alive streams. See "Calliope firmware mode" below.
  */
 
 #include <linux/arm-smccc.h>
@@ -87,16 +91,21 @@
 #define ABOX_VERSION			0x0004
 #define ABOX_SYSPOWER_CTRL		0x0010
 #define ABOX_SYSPOWER_STATUS		0x0014
+#define ABOX_SYSTEM_CONFIG0		0x0020	/* then REMAP_MASK, REMAP_ADDR */
+#define ABOX_DYN_CLOCK_OFF		0x0030
 #define ABOX_QCHANNEL_DISABLE		0x0038
 #define ABOX_ROUTE_CTRL0		0x0040	/* UAIFn SPK source, 4 bits each */
 #define ABOX_ROUTE_CTRL1		0x0044	/* NSRCn source, 4 bits each */
 #define ABOX_SPUS_CTRL0			0x0200	/* per RDMA: IN, OUT, ASRC */
 #define ABOX_SPUS_CTRL1			0x0204
+#define ABOX_SPUS_CTRL2			0x0208	/* MIXP flush */
 #define ABOX_SPUS_CTRL3			0x020c	/* SIFS flush */
 #define ABOX_SPUS_SBANK_RDMA(x)		(0x0220 + 4 * (x))
 #define ABOX_SPUS_SBANK_ASRC(x)		(0x0240 + 4 * (x))
+#define ABOX_SPUS_SIFS_CNT0		0x0280	/* SIFS0 [15:0], SIFS1 [31:16] */
 #define ABOX_SPUM_CTRL0			0x0300	/* per NSRC: ASRC, OUT */
 #define ABOX_SPUM_SBANK_NSRC(x)		(0x0328 + 4 * (x))	/* S10 kernel name */
+#define ABOX_SPUM_SBANK_BASE		0x0320	/* RSRC0/1, NSRC0-3, ... */
 #define ABOX_SPUM_CTRL3			0x030c	/* SIFM flush */
 #define ABOX_UAIF_CTRL0(x)		(0x0500 + 0x10 * (x))
 #define ABOX_UAIF_CTRL1(x)		(0x0504 + 0x10 * (x))
@@ -126,8 +135,13 @@
 #define ABOX_SPUS_OUT_SIFS2		2
 #define ABOX_SPUS_IN(x)			BIT(4 * (x) + 3)	/* 0: RDMA */
 /* SPUS_CTRL1 */
+#define ABOX_SPUS_MIXP_FORMAT		GENMASK(4, 0)	/* SIFS0's mixer */
 #define ABOX_SIFS_OUT1_SEL		GENMASK(18, 16)
 #define ABOX_SIFS_OUT2_SEL		GENMASK(21, 19)
+/* SPUS_CTRL2 */
+#define ABOX_SPUS_MIXP_FLUSH		BIT(0)
+/* SPUS_SIFS_CNT0 */
+#define ABOX_SIFS0_CNT			GENMASK(15, 0)
 /* SPUS_CTRL3 */
 #define ABOX_SPUS_SIFS1_FLUSH		BIT(0)
 #define ABOX_SPUS_SIFS2_FLUSH		BIT(1)
@@ -138,6 +152,9 @@
 /* SPUM_CTRL0, FUNC_CHAIN_NSRC: bit 4n+4 ASRC, bit 4n+7 OUT (0: WDMA) */
 #define ABOX_SPUM_ASRC(x)		BIT(4 * (x) + 4)
 #define ABOX_SPUM_OUT(x)		BIT(4 * (x) + 7)
+#define ABOX_SPUM_RSRC_ASRC		BIT(0)
+/* SPUM_CTRL3: SIFMn flush, bit n */
+#define ABOX_SPUM_SIFM_FLUSH(x)		BIT(x)
 
 /* UAIF_CTRL0 */
 #define ABOX_UAIF_DATA_MODE		BIT(4)
@@ -207,6 +224,7 @@
 #define CMU_PLL_S			GENMASK(2, 0)
 #define CMU_PLL_K			GENMASK(15, 0)
 #define CMU_DIV_RATIO			GENMASK(8, 0)
+#define CMU_DIV_BUS_RATIO		GENMASK(3, 0)	/* ztOS sifs_pace */
 #define CMU_DIV_BUSY			BIT(16)
 #define CMU_GATE_MANUAL			BIT(20)
 #define CMU_GATE_CG_VAL			BIT(21)
@@ -221,6 +239,8 @@
 #define AUDIF_RATE			24576000UL	/* AUDIF_RATE_HZ */
 
 /* PMU (0x14060000), abox.c in the downstream kernel */
+#define PMU_AUD_CONFIGURATION		0x4000	/* flexpmu_cal aud_on/aud_off */
+#define PMU_AUD_LOCAL_PWR		GENMASK(3, 0)
 #define PMU_AUD_STATUS			0x4004	/* flexpmu_cal aud_status */
 #define PMU_AUD_STATUS_ON		GENMASK(3, 0)
 #define PMU_ABOX_CPU_STATUS		0x4160
@@ -240,6 +260,16 @@
 /* ---- Calliope firmware mode ---------------------------------------------- */
 #define ABOX_CPU_PC			0x2c3c	/* stock abox.h */
 #define SYSREG_ABOX_MISC_CON		0x032c
+/*
+ * The secure monitor's save and restore of the AUD block's TZPC around a
+ * power-down (stock exynos-el3_mon.c exynos_pd_tz_save/_restore, its
+ * SMC_CMD_PREAPRE_PD_ONOFF; the TZPC is the stock DT pd-aud need_smc,
+ * 0x17c10204, in SYSREG_AUD; ztOS snd-zrn-abox.c SMC_PD_ONOFF, AUD_TZPC).
+ */
+#define ABOX_SMC_PD_ONOFF		0x82000410
+#define ABOX_PD_SAVE			0	/* EXYNOS_GET_IN_PD_DOWN */
+#define ABOX_PD_RESTORE			1	/* EXYNOS_WAKEUP_PD_DOWN */
+#define SYSREG_AUD_TZPC			0x0204
 
 /* A-Box SRAM (0x17d00000): the old mailbox (stock DT ipc_*_offset) */
 #define ABOX_SRAM_SIZE			0x31000
@@ -281,11 +311,27 @@
 #define IPC_SYSTEM			1
 #define IPC_PCMPLAYBACK			2
 #define IPC_PCMCAPTURE			3
+#define IPC_ABOX_CONFIG			0xa
+#define SET_MIXER_SAMPLE_RATE		1	/* param1 the rate */
+#define SET_MIXER_FORMAT		0x10	/* param1 width, param2 channels */
 #define ABOX_SUSPEND			1
 #define ABOX_RESUME			2
 #define ABOX_BOOT_DONE			3
 #define ABOX_CHANGE_GEAR		4
 #define ABOX_CHANGED_GEAR		9
+
+/*
+ * Gears (stock abox.h, abox.c): 1 the fastest (ABOX_CPU_GEAR_MAX), 12 a
+ * request let go (ABOX_CPU_GEAR_MIN). Each requester has an id, the lowest
+ * gear among them wins, and gear n is pm_qos_aud[n - 1] of the stock DT
+ * (abox node): 1180000, 800000, 590000, 394000 kHz, then 0, no request.
+ * The AP asks for gear 1 under its own id (stock DEFAULT_CPU_GEAR_ID) from
+ * before Calliope runs until it has been resumed and set up.
+ */
+#define ABOX_CPU_GEAR_MAX		1
+#define ABOX_CPU_GEAR_MIN		12
+#define ABOX_GEAR_ID_AP			0xab0cdefa
+#define ABOX_GEAR_REQS			16
 #define ABOX_SET_MODE			0x50
 #define ABOX_SET_TYPE			0x60
 #define ABOX_START_VSS			0xa0
@@ -309,6 +355,10 @@
 #define IOVA_VSS_FIRMWARE		0xa0000000
 #define IOVA_VSS_PARAMETER		0xa1000000
 #define ABOX_CHIPID_PAGE		0x10000000	/* mapped 1:1, read-only */
+
+/* SysMMU_AUD (0x17e00000), exynos-iommu.c: REG_MMU_CTRL, CTRL_ENABLE */
+#define SYSMMU_MMU_CTRL			0x000
+#define SYSMMU_CTRL_ENABLE		0x5
 #define DRAM_FIRMWARE_SIZE		(SZ_16M + SZ_2M)
 #define IVA_FIRMWARE_SIZE		SZ_512K
 
@@ -327,9 +377,46 @@
 #define ABOX_CALL_PERIOD_BYTES		(480 * 4)
 #define ABOX_CALL_PERIODS		4
 
+/*
+ * The handset call's ports (stock incall_nb-handset and route-cp-tx):
+ * SIFS0 out on UAIF1 to the amps, the mics from the codec on UAIF0 into
+ * NSRC1, whose SIFM1 feeds WDMA2. Both ports as stock's DAI links have them
+ * (star_madera.c UAIF0/UAIF1: I2S, NB_NF, the A-Box the clock provider) at
+ * stock's UAIF defaults (mixer_paths_r08.xml: 16 bit, 2 channels, 48 kHz).
+ */
+#define ABOX_CALL_UAIF_CODEC		0
+#define ABOX_CALL_UAIF_AMPS		1
+#define ABOX_CALL_NSRC			1
+#define ABOX_CALL_FMT			(SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF | \
+					 SND_SOC_DAIFMT_BP_FP)
+
+/*
+ * SPUS_CTRL0 at stock's mixer defaults (mixer_paths_r08.xml, "Initial Mixer
+ * control configurations": SPUS ASRC0-7 On, OUT0-5 SIFS0, OUT6 SIFS2, OUT7
+ * SIFS1, every input its RDMA): 3 a chain, 5 for chain 6, 1 for chain 7.
+ * The value ztOS writes at DSP start (spus_ctrl0, snd-zrn-abox.c).
+ */
+#define ABOX_SPUS_CTRL0_FW		0x15333333
+/*
+ * SPUM_CTRL0's, the same list: SPUM ASRC0-3 On (stock abox.c: RSRC's and
+ * NSRC0-2's converters; NSRC3's has no control) and SIFM0-3 to WDMA.
+ */
+#define ABOX_SPUM_CTRL0_FW_MASK		(ABOX_SPUM_RSRC_ASRC | \
+					 ABOX_SPUM_ASRC(0) | ABOX_SPUM_ASRC(1) | \
+					 ABOX_SPUM_ASRC(2) | \
+					 ABOX_SPUM_OUT(0) | ABOX_SPUM_OUT(1) | \
+					 ABOX_SPUM_OUT(2) | ABOX_SPUM_OUT(3))
+#define ABOX_SPUM_CTRL0_FW		(ABOX_SPUM_RSRC_ASRC | \
+					 ABOX_SPUM_ASRC(0) | ABOX_SPUM_ASRC(1) | \
+					 ABOX_SPUM_ASRC(2))
+
 #define ABOX_NUM_UAIF			4
 #define ABOX_NUM_RDMA			8
 #define ABOX_NUM_WDMA			5
+
+/* what abox_fw_save() keeps: SFRs below this, and each DMA's 0x00-0x20 */
+#define ABOX_FW_SAVE_END		0x0540
+#define ABOX_DMA_SAVE_WORDS		9
 
 #define ABOX_RATES	(SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 | \
 			 SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000 | \
@@ -365,6 +452,30 @@ static unsigned int fw_cpu_hz;
 module_param(fw_cpu_hz, uint, 0644);
 MODULE_PARM_DESC(fw_cpu_hz, "Firmware mode: Calliope clock told in CHANGED_GEAR, Hz (0: read from CMU_AUD)");
 
+/*
+ * Stock sets a SIFS's count only when the SIFS feeds an NSRC (abox.c
+ * abox_sifs_hw_params), so not for a handset call, where SIFS0 goes out on
+ * UAIF1. ztOS found its firmware-played media, through the converters into
+ * SIFS0, 2.8-3.75 times too fast until SIFS0 was paced (sifs_pace). If the
+ * call's downlink runs fast, this paces SIFS0 for the call with stock's
+ * formula (abox_sifsx_cnt_val).
+ */
+static bool call_sifs_pace;
+module_param(call_sifs_pace, bool, 0644);
+MODULE_PARM_DESC(call_sifs_pace, "Firmware mode: pace SIFS0 during a call (default 0, as stock)");
+
+/*
+ * Calliope boots once per power-up of the AUD block: after a stop the next
+ * boot hung ("no BOOT_DONE", PC 0x2266) until the block had lost power, as
+ * ztOS found (aud_power_cycle, dsp_recover); stock's runtime PM powers the
+ * block off whenever the A-Box is idle. With this set, stop powers the block
+ * off and on (abox_aud_power_cycle()), or failing that the next boot does.
+ * Off: a second boot is refused.
+ */
+static bool aud_power_cycle;
+module_param(aud_power_cycle, bool, 0644);
+MODULE_PARM_DESC(aud_power_cycle, "Firmware mode: power the AUD block off and on after Calliope, so that it can boot again (default 0: one boot per power-up)");
+
 struct abox_dma {
 	struct abox *abox;
 	void __iomem *base;
@@ -375,12 +486,14 @@ struct abox_dma {
 	ktime_t period_time;
 	size_t period_bytes;
 	size_t buffer_bytes;
-	/* with the driver's own SysMMU domain: a fixed buffer in abox_rmem */
+	/* the call's DMAs (firmware mode): a fixed buffer in abox_rmem */
 	void *buf;
 	phys_addr_t buf_phys;
 	size_t buf_size;
 	u32 iova;
-	struct snd_dma_buffer dmab;
+	/* a keep-alive stream: Calliope owns the A-Box, nothing is programmed */
+	bool passive;
+	size_t sw_pos;			/* its position, moved by the timer */
 };
 
 enum abox_fw_state {
@@ -410,7 +523,15 @@ struct abox_fw {
 	bool vss_started;		/* once per boot */
 	bool in_call;
 	bool gear_ok;			/* CHANGE_GEAR answered from now on */
-	bool gear_pending;		/* asked before BOOT_DONE */
+	bool call_routed;		/* the call's routing set, saved below */
+	bool aud_used;			/* let go since the AUD block powered up */
+	bool sfr_saved;			/* the A-Box as before the boot, below */
+	u32 sfr_save[ABOX_FW_SAVE_END / 4];
+	u32 dma_save[ABOX_NUM_RDMA + ABOX_NUM_WDMA][ABOX_DMA_SAVE_WORDS];
+	struct {
+		u32 route0, route1, qch, sifs_cnt0;
+		u32 uaif_ctrl0[2], uaif_ctrl1[2];
+	} call_save;			/* UAIF0, UAIF1 */
 	int last_err;
 	u32 version;
 	void __iomem *cmu;		/* CMU_AUD, read for the Calliope clock */
@@ -418,6 +539,14 @@ struct abox_fw {
 	struct mutex tx_lock;		/* the TX mailbox */
 	struct completion boot_done;
 	struct work_struct gear_work;
+	struct clk *aud_clk;		/* the APM's dvfs_aud, or NULL */
+	struct mutex gear_lock;		/* the level set */
+	spinlock_t gear_req_lock;	/* gear_reqs */
+	struct {
+		u32 id, gear;
+	} gear_reqs[ABOX_GEAR_REQS];
+	atomic_t gear_unanswered;	/* requests not yet answered */
+	u32 gear_khz;			/* the level asked of the APM (0: none) */
 	spinlock_t rx_lock;		/* rx_log */
 	u32 rx_log[ABOX_RX_LOG][ABOX_RX_WORDS];
 	unsigned int rx_head;
@@ -435,6 +564,7 @@ struct abox {
 	struct device *dev;
 	void __iomem *sfr;
 	void __iomem *sysreg;
+	phys_addr_t sysreg_phys;
 	void __iomem *cmu;
 	struct regmap *pmu;
 	struct clk_bulk_data *clks;
@@ -443,12 +573,20 @@ struct abox {
 	spinlock_t lock;		/* read-modify-write of shared SFRs */
 	unsigned int fmt[ABOX_NUM_UAIF];
 	unsigned int active;		/* streams running */
+	unsigned int keepalive;		/* keep-alive streams open */
 	bool tone;			/* the "tone" self test runs */
 	struct abox_dma rdma[ABOX_NUM_RDMA];
 	struct abox_dma wdma[ABOX_NUM_WDMA];
 
 	/* SysMMU_AUD: NULL keeps the DMA API's default domain (or none) */
 	struct device *sysmmu;		/* held runtime-active while bound */
+	void __iomem *sysmmu_ctrl;	/* its MMU_CTRL, only read */
+
+	/* the AUD block's power cycle (aud_power_cycle) */
+	struct pinctrl *pinctrl;
+	struct pinctrl_state *pins_default, *pins_sleep;
+	bool aud_dead;			/* it did not come back: left alone */
+	unsigned int aud_cycles;
 	struct iommu_domain *domain;
 	bool attached;
 	struct abox_map maps[ABOX_NUM_MAPS];
@@ -670,6 +808,9 @@ static enum hrtimer_restart abox_dma_timer(struct hrtimer *t)
 {
 	struct abox_dma *dma = container_of(t, struct abox_dma, timer);
 
+	if (dma->passive && dma->buffer_bytes)
+		WRITE_ONCE(dma->sw_pos, (dma->sw_pos + dma->period_bytes) %
+					dma->buffer_bytes);
 	snd_pcm_period_elapsed(dma->substream);
 	hrtimer_forward_now(t, dma->period_time);
 	return HRTIMER_RESTART;
@@ -693,43 +834,98 @@ static const struct snd_pcm_hardware abox_pcm_hw = {
 	.periods_max = 64,
 };
 
+/*
+ * Keep-alive streams: while Calliope runs it owns the A-Box, the DMAs
+ * included, and a call's audio never passes through ALSA. A stream opened
+ * then on either PCM only powers its DAI links (DAPM: the amps, the codec's
+ * AIF1 and mics) as on the S10e: nothing in the A-Box is programmed for it,
+ * its position comes from the timer, what it plays goes nowhere and what it
+ * captures is silence. Such
+ * streams are held to the call's format, so that the codec and the amps are
+ * set up for the ports the call drives. Calliope only boots with no stream
+ * open, and a stream that outlives a "stop" stays a keep-alive stream: no
+ * direct-mode stream opens until it has closed.
+ */
+static void abox_pcm_unclaim(struct abox *abox, struct abox_dma *dma)
+{
+	unsigned long flags;
+
+	if (!dma->passive)
+		return;
+	spin_lock_irqsave(&abox->lock, flags);
+	abox->keepalive--;
+	spin_unlock_irqrestore(&abox->lock, flags);
+	dma->passive = false;
+}
+
 static int abox_pcm_open(struct snd_soc_component *component,
 			 struct snd_pcm_substream *substream)
 {
 	struct abox *abox = snd_soc_component_get_drvdata(component);
 	struct abox_dma *dma = abox_stream_dma(abox, substream);
 	struct snd_pcm_runtime *runtime = substream->runtime;
-	int ret;
+	unsigned long flags;
+	int ret = 0;
 
 	if (dma->substream)
 		return -EBUSY;
+
+	spin_lock_irqsave(&abox->lock, flags);
+	switch (abox->fw.state) {
+	case ABOX_FW_OFF:
+		if (abox->keepalive)
+			ret = -EBUSY;
+		break;
+	case ABOX_FW_RUNNING:
+		/* never on one of the call's DMAs (UAIF1 capture is WDMA2) */
+		if (dma == &abox->rdma[ABOX_CALL_RDMA] ||
+		    dma == &abox->wdma[ABOX_CALL_WDMA]) {
+			ret = -EBUSY;
+			break;
+		}
+		abox->keepalive++;
+		dma->passive = true;
+		break;
+	default:
+		ret = -EBUSY;	/* booting, or the core not confirmed off */
+		break;
+	}
+	spin_unlock_irqrestore(&abox->lock, flags);
+	if (ret)
+		return ret;
 
 	snd_soc_set_runtime_hwparams(substream, &abox_pcm_hw);
 	ret = snd_pcm_hw_constraint_step(runtime, 0,
 					 SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 16);
 	if (ret)
-		return ret;
+		goto err;
 	ret = snd_pcm_hw_constraint_step(runtime, 0,
 					 SNDRV_PCM_HW_PARAM_BUFFER_BYTES, 16);
 	if (ret)
-		return ret;
+		goto err;
 	ret = snd_pcm_hw_constraint_integer(runtime,
 					    SNDRV_PCM_HW_PARAM_PERIODS);
 	if (ret < 0)
-		return ret;
-	/* under the driver's own domain the buffer is the DMA's fixed one */
-	if (abox->domain) {
-		if (!dma->buf)
-			return -ENXIO;
-		ret = snd_pcm_hw_constraint_minmax(runtime,
-						   SNDRV_PCM_HW_PARAM_BUFFER_BYTES,
-						   0, dma->buf_size);
+		goto err;
+	if (dma->passive) {
+		ret = snd_pcm_hw_constraint_single(runtime,
+						   SNDRV_PCM_HW_PARAM_RATE,
+						   ABOX_CALL_RATE);
 		if (ret < 0)
-			return ret;
+			goto err;
+		ret = snd_pcm_hw_constraint_mask64(runtime,
+						   SNDRV_PCM_HW_PARAM_FORMAT,
+						   SNDRV_PCM_FMTBIT_S16_LE);
+		if (ret < 0)
+			goto err;
 	}
 
 	dma->substream = substream;
 	return 0;
+
+err:
+	abox_pcm_unclaim(abox, dma);
+	return ret;
 }
 
 static int abox_pcm_close(struct snd_soc_component *component,
@@ -739,6 +935,7 @@ static int abox_pcm_close(struct snd_soc_component *component,
 	struct abox_dma *dma = abox_stream_dma(abox, substream);
 
 	hrtimer_cancel(&dma->timer);
+	abox_pcm_unclaim(abox, dma);
 	dma->substream = NULL;
 	return 0;
 }
@@ -853,20 +1050,13 @@ static int abox_pcm_hw_params(struct snd_soc_component *component,
 					       params_period_size(params),
 					       params_rate(params)));
 
-	/*
-	 * Under the driver's own domain the DMA API knows nothing of the
-	 * A-Box's addresses: the buffer is the DMA's piece of abox_rmem, and
-	 * the DMA gets its stock IOVA (dma_addr below).
-	 */
-	if (abox->domain) {
-		if (params_buffer_bytes(params) > dma->buf_size)
-			return -EINVAL;
-		dma->dmab.dev.type = SNDRV_DMA_TYPE_DEV_WC;
-		dma->dmab.dev.dev = abox->dev;
-		dma->dmab.area = dma->buf;
-		dma->dmab.addr = dma->iova;
-		dma->dmab.bytes = params_buffer_bytes(params);
-		snd_pcm_set_runtime_buffer(substream, &dma->dmab);
+	/* keep-alive: the DMA is left alone, the buffer silent */
+	if (dma->passive) {
+		memset(substream->runtime->dma_area, 0,
+		       params_buffer_bytes(params));
+		dma->period_bytes = params_period_bytes(params);
+		dma->buffer_bytes = params_buffer_bytes(params);
+		return 0;
 	}
 
 	return abox_dma_setup(abox, dma, uaif, substream->runtime->dma_addr,
@@ -889,6 +1079,26 @@ static int abox_pcm_trigger(struct snd_soc_component *component,
 {
 	struct abox *abox = snd_soc_component_get_drvdata(component);
 	struct abox_dma *dma = abox_stream_dma(abox, substream);
+
+	if (dma->passive) {
+		switch (cmd) {
+		case SNDRV_PCM_TRIGGER_START:
+			WRITE_ONCE(dma->sw_pos, 0);
+			fallthrough;
+		case SNDRV_PCM_TRIGGER_RESUME:
+		case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+			hrtimer_start(&dma->timer, dma->period_time,
+				      HRTIMER_MODE_REL_SOFT);
+			return 0;
+		case SNDRV_PCM_TRIGGER_STOP:
+		case SNDRV_PCM_TRIGGER_SUSPEND:
+		case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+			hrtimer_try_to_cancel(&dma->timer);
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	}
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -933,10 +1143,14 @@ static snd_pcm_uframes_t abox_pcm_pointer(struct snd_soc_component *component,
 {
 	struct abox *abox = snd_soc_component_get_drvdata(component);
 	struct abox_dma *dma = abox_stream_dma(abox, substream);
-	u32 status = readl(dma->base + DMA_STATUS);
 	ssize_t buffer_bytes = dma->buffer_bytes;
 	size_t offset, count;
+	u32 status;
 
+	if (dma->passive)
+		return bytes_to_frames(substream->runtime, READ_ONCE(dma->sw_pos));
+
+	status = readl(dma->base + DMA_STATUS);
 	if (!(status & DMA_STATUS_PROGRESS) || !dma->period_bytes)
 		return 0;
 
@@ -959,41 +1173,19 @@ static snd_pcm_uframes_t abox_pcm_pointer(struct snd_soc_component *component,
 			       (offset + count) % dma->buffer_bytes);
 }
 
+/*
+ * Media buffers from the DMA API: SysMMU_AUD is bypassed whenever a
+ * direct-mode stream can run (the driver's own domain is attached only
+ * while Calliope is booted), so these are physical addresses.
+ */
 static int abox_pcm_new(struct snd_soc_component *component,
 			struct snd_soc_pcm_runtime *rtd)
 {
 	struct abox *abox = snd_soc_component_get_drvdata(component);
 
-	if (abox->domain)
-		return 0;	/* fixed buffers, set at hw_params */
 	snd_pcm_set_managed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_DEV, abox->dev,
 				       SZ_64K, SZ_512K);
 	return 0;
-}
-
-/* the fixed-buffer ops, only with the driver's own domain */
-static int abox_pcm_hw_free(struct snd_soc_component *component,
-			    struct snd_pcm_substream *substream)
-{
-	snd_pcm_set_runtime_buffer(substream, NULL);
-	return 0;
-}
-
-static int abox_pcm_mmap(struct snd_soc_component *component,
-			 struct snd_pcm_substream *substream,
-			 struct vm_area_struct *vma)
-{
-	struct abox *abox = snd_soc_component_get_drvdata(component);
-	struct abox_dma *dma = abox_stream_dma(abox, substream);
-	unsigned long size = vma->vm_end - vma->vm_start;
-	unsigned long off = vma->vm_pgoff << PAGE_SHIFT;
-
-	if (!dma->buf || off >= dma->buf_size || size > dma->buf_size - off)
-		return -EINVAL;
-	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
-	return remap_pfn_range(vma, vma->vm_start,
-			       PHYS_PFN(dma->buf_phys + off), size,
-			       vma->vm_page_prot);
 }
 
 /* ---- UAIF DAIs ---------------------------------------------------------- */
@@ -1071,6 +1263,9 @@ static int abox_uaif_hw_params(struct snd_pcm_substream *substream,
 {
 	struct abox *abox = snd_soc_dai_get_drvdata(dai);
 
+	/* keep-alive: the port is the call's ("call" sets it up) */
+	if (abox_stream_dma(abox, substream)->passive)
+		return 0;
 	/* the other direction may already have configured the port */
 	if (snd_soc_dai_stream_active(dai, !substream->stream))
 		return 0;
@@ -1086,6 +1281,9 @@ static int abox_uaif_trigger(struct snd_pcm_substream *substream, int cmd,
 	struct abox *abox = snd_soc_dai_get_drvdata(dai);
 	u32 bit = substream->stream == SNDRV_PCM_STREAM_CAPTURE ?
 		  ABOX_UAIF_MIC_ENABLE : ABOX_UAIF_SPK_ENABLE;
+
+	if (abox_stream_dma(abox, substream)->passive)
+		return 0;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -1112,11 +1310,15 @@ static int abox_uaif_startup(struct snd_pcm_substream *substream,
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK && dai->id > 1)
 		return -EINVAL;	/* only SIFS1/SIFS2 are routed */
 
+	/* keep-alive: SYSPOWER and the clocks are Calliope's and the call's */
+	if (abox_stream_dma(abox, substream)->passive)
+		return 0;
+
 	spin_lock_irqsave(&abox->lock, flags);
 	/*
-	 * Not while Calliope is up: the firmware owns the A-Box then, and a
-	 * direct-mode stream would turn SYSPOWER (its DRAM access) off when
-	 * it ends. The routing for calls is a later step.
+	 * A direct-mode stream not while Calliope is up: the firmware owns
+	 * the A-Box then, and the stream would turn SYSPOWER (its DRAM
+	 * access) off when it ends. Opened since, it is a keep-alive stream.
 	 */
 	if (abox->fw.state != ABOX_FW_OFF) {
 		spin_unlock_irqrestore(&abox->lock, flags);
@@ -1144,6 +1346,9 @@ static void abox_uaif_shutdown(struct snd_pcm_substream *substream,
 {
 	struct abox *abox = snd_soc_dai_get_drvdata(dai);
 	unsigned long flags;
+
+	if (abox_stream_dma(abox, substream)->passive)
+		return;
 
 	if (!snd_soc_dai_active(dai))
 		abox_update(abox, ABOX_QCHANNEL_DISABLE,
@@ -1202,19 +1407,6 @@ static const struct snd_soc_component_driver abox_component = {
 	.pcm_new	= abox_pcm_new,
 };
 
-/* the same with the buffers in abox_rmem at their IOVAs (own domain) */
-static const struct snd_soc_component_driver abox_component_fixed = {
-	.name		= "exynos9810-abox",
-	.open		= abox_pcm_open,
-	.close		= abox_pcm_close,
-	.hw_params	= abox_pcm_hw_params,
-	.hw_free	= abox_pcm_hw_free,
-	.trigger	= abox_pcm_trigger,
-	.pointer	= abox_pcm_pointer,
-	.mmap		= abox_pcm_mmap,
-	.pcm_new	= abox_pcm_new,
-};
-
 /* ---- register dump for bring-up ----------------------------------------- */
 
 static const struct {
@@ -1230,6 +1422,7 @@ static const struct {
 	{ "ROUTE_CTRL1", ABOX_ROUTE_CTRL1 },
 	{ "SPUS_CTRL0", ABOX_SPUS_CTRL0 },
 	{ "SPUS_CTRL1", ABOX_SPUS_CTRL1 },
+	{ "SPUS_SIFS_CNT0", ABOX_SPUS_SIFS_CNT0 },
 	{ "SPUS_SBANK_RDMA0", ABOX_SPUS_SBANK_RDMA(0) },
 	{ "SPUS_SBANK_RDMA1", ABOX_SPUS_SBANK_RDMA(1) },
 	{ "SPUS_SBANK_ASRC0", ABOX_SPUS_SBANK_ASRC(0) },
@@ -1247,18 +1440,23 @@ static const struct {
 static ssize_t regs_show(struct device *dev, struct device_attribute *attr,
 			 char *buf)
 {
+	static const unsigned int rdmas[] = { 0, 1, ABOX_CALL_RDMA };
 	struct abox *abox = dev_get_drvdata(dev);
 	int i, n = 0;
+
+	if (READ_ONCE(abox->aud_dead))
+		return -EIO;	/* the AUD block is off */
 
 	for (i = 0; i < ARRAY_SIZE(abox_dump_regs); i++)
 		n += sysfs_emit_at(buf, n, "%-18s %08x\n", abox_dump_regs[i].name,
 				   readl(abox->sfr + abox_dump_regs[i].reg));
-	for (i = 0; i < 2; i++) {
-		void __iomem *b = abox->sfr + ABOX_RDMA_BASE(i);
+	/* RDMA0/1 (direct mode) and RDMA4 (the call's, Calliope's) */
+	for (i = 0; i < ARRAY_SIZE(rdmas); i++) {
+		void __iomem *b = abox->sfr + ABOX_RDMA_BASE(rdmas[i]);
 
 		n += sysfs_emit_at(buf, n,
-				   "RDMA%d ctrl %08x %08x buf %08x-%08x off %08x str %08x vol %08x/%08x lim %08x st %08x\n",
-				   i, readl(b), readl(b + 4), readl(b + 8),
+				   "RDMA%u ctrl %08x %08x buf %08x-%08x off %08x str %08x vol %08x/%08x lim %08x st %08x\n",
+				   rdmas[i], readl(b), readl(b + 4), readl(b + 8),
 				   readl(b + 0xc), readl(b + 0x10),
 				   readl(b + 0x14), readl(b + 0x18),
 				   readl(b + 0x1c), readl(b + 0x20),
@@ -1301,21 +1499,15 @@ static ssize_t tone_store(struct device *dev, struct device_attribute *attr,
 		return -EINVAL;
 	dma = &abox->rdma[uaif];
 	spin_lock_irqsave(&abox->lock, flags);
-	ret = dma->substream || abox->active || abox->tone ||
-	      abox->fw.state != ABOX_FW_OFF ? -EBUSY : 0;
+	ret = dma->substream || abox->active || abox->keepalive ||
+	      abox->tone || abox->fw.state != ABOX_FW_OFF ? -EBUSY : 0;
 	if (!ret)
 		abox->tone = true;
 	spin_unlock_irqrestore(&abox->lock, flags);
 	if (ret)
 		return ret;
 
-	if (abox->domain) {
-		/* the DMA API's addresses mean nothing behind our domain */
-		pcm = dma->buf;
-		addr = dma->iova;
-	} else {
-		pcm = dma_alloc_coherent(dev, frames * 4, &addr, GFP_KERNEL);
-	}
+	pcm = dma_alloc_coherent(dev, frames * 4, &addr, GFP_KERNEL);
 	if (!pcm) {
 		ret = -ENOMEM;
 		goto out;
@@ -1361,8 +1553,7 @@ static ssize_t tone_store(struct device *dev, struct device_attribute *attr,
 	writel(0, abox->sfr + ABOX_SYSPOWER_CTRL);
 	ret = 0;
 free:
-	if (!abox->domain)
-		dma_free_coherent(dev, frames * 4, pcm, addr);
+	dma_free_coherent(dev, frames * 4, pcm, addr);
 out:
 	WRITE_ONCE(abox->tone, false);
 	return ret ?: count;
@@ -1386,43 +1577,54 @@ ATTRIBUTE_GROUPS(abox);
  * resets ("No response of Abox in inCallMode").
  *
  * Calliope sees memory only through SysMMU_AUD, at the addresses the
- * firmware is linked for (stock abox.h), so the driver gives the A-Box a
+ * firmware is linked for (stock abox.h), so the driver builds the A-Box a
  * paging domain of its own at probe with these windows, and nothing else:
  *
  *   0x80000000  18 MiB   firmware DRAM    abox_rmem +0
  *   0x90000000  512 KiB  IVA              abox_rmem +0x1200000
- *   0x91000000 + n MiB   RDMAn buffer     abox_rmem, after the IVA
- *   0x92000000 + n MiB   WDMAn buffer     abox_rmem, after the IVA
+ *   0x91400000  64 KiB   RDMA4 buffer     abox_rmem +0x1280000 (the call's)
+ *   0x92200000  64 KiB   WDMA2 buffer     abox_rmem +0x1290000 (the call's)
  *   0xa0000000  7 MiB    VSS              CP carve-out (samsung,vss-window)
  *   0xa1000000  2 MiB    VSS parameters   CP carve-out (samsung,vparam-window)
  *   0x10000000  4 KiB    chip-ID page     1:1, read-only (chipid_map)
  *
- * The direct-mode streams use the same domain and their DMAs' stock IOVAs.
  * Every window is checked to lie in a reserved no-map region (or to be the
  * chip-ID page), and checked again before Calliope is let go.
+ *
+ * The domain is attached only for Calliope: at boot, with no stream open,
+ * and detached at stop once the core is confirmed off, the A-Box's
+ * registers as they were before the boot and its DMAs stopped
+ * (abox_fw_save(), abox_fw_restore()). The rest of the time the A-Box is in
+ * its default domain, the identity (samsung,iommu-identity-default):
+ * stock's SysMMU_AUD has TLB and QoS settings for the A-Box that mainline
+ * does not, and media played under the domain had static. A core not
+ * confirmed off keeps the domain, and the A-Box stays refused to media.
+ *
+ * Calliope boots once per power-up of the AUD block: a second boot hangs
+ * until the block has lost power. With aud_power_cycle, stop powers it off
+ * and on (abox_aud_power_cycle()); without, a second boot is refused.
  *
  * Nothing runs at probe beyond the domain. debugfs exynos9810-abox/firmware
  * takes "boot", "call", "hangup", "stop" (and "gear": tell the clock again),
  * and reads back the state. Boot and stop are the sequences in abox_fw_boot()
- * and abox_fw_stop(); the IPC is the old SRAM mailbox of the 9810's firmware
+ * and abox_fw_stop(), a call's in abox_fw_call() and abox_fw_hangup(). For a
+ * call userspace boots Calliope with the card's PCMs closed, then holds a
+ * playback stream on PCM 0 (the amps) and a capture stream on PCM 1 (the
+ * codec) open and running at 48 kHz S16_LE, so that DAPM powers what the
+ * call needs (see abox_pcm_open()), then says "call"; "hangup" and "stop"
+ * undo it. The IPC is the old SRAM mailbox of the 9810's firmware
  * (stock abox.c __abox_process_ipc and abox_irq_handler; the GPL-2.0 ztOS
  * driver snd-zrn-abox.c ipc_send, rx_one, abox_isr), not the 9820's queues.
  */
 
-/* the DMA buffers in abox_rmem from ABOX_RMEM_BUFS on, each at its IOVA */
+/* the call's DMA buffers in abox_rmem from ABOX_RMEM_BUFS on, at their IOVAs */
 static const struct {
 	bool capture;
 	u8 id;
 	u32 size;
 } abox_bufs[] = {
 	{ false, ABOX_CALL_RDMA, ABOX_CALL_BUF },	/* the call's downlink */
-	/* the call's uplink, and UAIF1 capture outside calls */
-	{ true, ABOX_CALL_WDMA, ABOX_CALL_BUF },
-	{ false, 0, SZ_512K },				/* UAIF0 playback */
-	{ false, 1, SZ_512K },				/* UAIF1 playback */
-	{ true, 1, SZ_512K },				/* UAIF0 capture */
-	{ true, 3, SZ_512K },				/* UAIF2 capture */
-	{ true, 4, SZ_512K },				/* UAIF3 capture */
+	{ true, ABOX_CALL_WDMA, ABOX_CALL_BUF },	/* the call's uplink */
 };
 
 static size_t abox_rmem_used(void)
@@ -1614,6 +1816,7 @@ static int abox_sysmmu_hold(struct abox *abox)
 	struct device *dev = abox->dev;
 	struct platform_device *pdev;
 	struct device_node *np;
+	struct resource *res;
 	int ret;
 
 	np = of_parse_phandle(dev->of_node, "iommus", 0);
@@ -1622,6 +1825,14 @@ static int abox_sysmmu_hold(struct abox *abox)
 	if (!pdev)
 		return dev_err_probe(dev, -ENODEV, "no SysMMU device\n");
 	abox->sysmmu = &pdev->dev;
+
+	/* its MMU_CTRL, read back before Calliope is let go (exynos-iommu's) */
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	abox->sysmmu_ctrl = res ? devm_ioremap(dev, res->start, SZ_4K) : NULL;
+	if (!abox->sysmmu_ctrl) {
+		put_device(abox->sysmmu);
+		return dev_err_probe(dev, -ENOMEM, "SysMMU registers\n");
+	}
 
 	pm_runtime_get_noresume(dev);
 	ret = pm_runtime_set_active(dev);	/* resumes the SysMMU */
@@ -1635,13 +1846,13 @@ static int abox_sysmmu_hold(struct abox *abox)
 }
 
 /*
- * The driver's own domain: abox_rmem's windows (firmware DRAM, IVA and the
- * DMA buffers), with firmware mode also VSS, its parameters and the chip-ID
- * page. All mapped before the domain is attached, so the SysMMU starts
- * translating with every window in place.
+ * The driver's own domain, built at probe and attached only for Calliope
+ * (abox_domain_attach()): abox_rmem's windows (firmware DRAM, IVA and the
+ * call's DMA buffers), VSS, its parameters and the chip-ID page. All mapped
+ * before it is ever attached, so the SysMMU starts translating with every
+ * window in place.
  */
-static int abox_domain_setup(struct abox *abox, const struct resource *rmem,
-			     bool fw)
+static int abox_domain_setup(struct abox *abox, const struct resource *rmem)
 {
 	struct device *dev = abox->dev;
 	const int rw = IOMMU_READ | IOMMU_WRITE;
@@ -1683,7 +1894,7 @@ static int abox_domain_setup(struct abox *abox, const struct resource *rmem,
 		ret = abox_map(abox, abox_bufs[i].capture ? "wdma" : "rdma",
 			       dma->iova, dma->buf_phys, dma->buf_size, rw);
 	}
-	if (!ret && fw) {
+	if (!ret) {
 		ret = abox_map(abox, "vss", IOVA_VSS_FIRMWARE, abox->vss.start,
 			       resource_size(&abox->vss), rw);
 		ret = ret ?: abox_map(abox, "vparam", IOVA_VSS_PARAMETER,
@@ -1696,20 +1907,52 @@ static int abox_domain_setup(struct abox *abox, const struct resource *rmem,
 	if (ret)
 		return ret;
 
-	ret = iommu_attach_device(abox->domain, dev);
-	if (ret)
-		return dev_err_probe(dev, ret, "SysMMU domain not attached\n");
-	abox->attached = true;
-
-	/* the same check as before each boot, once now */
-	ret = abox_fw_check_domain(abox);
-	if (ret)
-		return ret;
-
 	pa = abox->rmem_phys;
-	dev_info(dev, "SysMMU_AUD: own domain, abox_rmem %pa, %u windows%s\n",
-		 &pa, abox->num_maps, fw ? ", firmware mode" : "");
+	dev_info(dev, "SysMMU_AUD: own domain for Calliope, abox_rmem %pa, %u windows\n",
+		 &pa, abox->num_maps);
 	return 0;
+}
+
+/*
+ * Condition 2 for letting Calliope go: SysMMU_AUD's MMU_CTRL, read back,
+ * says it translates (exynos-iommu's CTRL_ENABLE), whatever the software
+ * state says.
+ */
+static int abox_fw_check_sysmmu(struct abox *abox)
+{
+	u32 ctrl = readl(abox->sysmmu_ctrl + SYSMMU_MMU_CTRL);
+
+	if (ctrl != SYSMMU_CTRL_ENABLE) {
+		dev_err(abox->dev, "SysMMU_AUD MMU_CTRL %#x, not translating (%#x)\n",
+			ctrl, SYSMMU_CTRL_ENABLE);
+		return -EIO;
+	}
+	return 0;
+}
+
+/* the driver's own domain in place of the identity, then checked */
+static int abox_domain_attach(struct abox *abox)
+{
+	int ret;
+
+	if (!abox->attached) {
+		ret = iommu_attach_device(abox->domain, abox->dev);
+		if (ret) {
+			dev_err(abox->dev, "SysMMU domain not attached: %d\n", ret);
+			return ret;
+		}
+		abox->attached = true;
+	}
+	return abox_fw_check_domain(abox);
+}
+
+/* back to the identity: only with the core confirmed off, the DMAs stopped */
+static void abox_domain_detach(struct abox *abox)
+{
+	if (!abox->attached || WARN_ON(abox->fw.core_maybe_on))
+		return;
+	iommu_detach_device(abox->domain, abox->dev);
+	abox->attached = false;
 }
 
 /* ---- IPC: the SRAM mailbox ---------------------------------------------- */
@@ -1763,6 +2006,14 @@ out:
 static int abox_ipc_system(struct abox *abox, u32 type, u32 p1, u32 p2, u32 p3)
 {
 	const u32 m[] = { IPC_SYSTEM, 0, type, p1, p2, p3 };
+
+	return abox_ipc_send(abox, m, ARRAY_SIZE(m));
+}
+
+/* stock abox_sample_rate_put_ipc / abox_sif_format_put_ipc */
+static int abox_ipc_config(struct abox *abox, u32 type, u32 p1, u32 p2)
+{
+	const u32 m[] = { IPC_ABOX_CONFIG, 0, type, p1, p2 };
 
 	return abox_ipc_send(abox, m, ARRAY_SIZE(m));
 }
@@ -1830,6 +2081,10 @@ static u32 abox_fw_told_hz(struct abox *abox)
 
 	if (hz)
 		return hz;
+	/* the level dvfs_aud runs Calliope at, once one has been set */
+	hz = abox->fw.aud_clk ? clk_get_rate(abox->fw.aud_clk) : 0;
+	if (hz)
+		return hz;
 	hz = abox_fw_cpu_rate(abox, &exact);
 	if (!exact)
 		dev_warn_once(abox->dev, "Calliope's clock is not from DIV_CLK_AUD_PLL (CPU mux %#x, HCHGEN %#x): telling %lu Hz\n",
@@ -1841,8 +2096,8 @@ static u32 abox_fw_told_hz(struct abox *abox)
 
 /*
  * CHANGED_GEAR, as ztOS gear_tell and stock abox_notify_cpu_gear: the
- * firmware asks for a gear and keeps time by the clock it is told. Nothing
- * here scales the clock (no ACPM, no DVFS): it is told what it runs at.
+ * firmware asks for a gear and keeps time by the clock it is told, the rate
+ * dvfs_aud runs at (or, without it, what CMU_AUD says).
  */
 static int abox_fw_tell_gear(struct abox *abox)
 {
@@ -1859,12 +2114,99 @@ static int abox_fw_tell_gear(struct abox *abox)
 	return ret;
 }
 
+/* one requester's gear, from any context (stock abox_request_cpu_gear) */
+static void abox_fw_gear_request(struct abox *abox, u32 id, u32 gear)
+{
+	struct abox_fw *fw = &abox->fw;
+	unsigned long flags;
+	int i, free = -1;
+
+	spin_lock_irqsave(&fw->gear_req_lock, flags);
+	for (i = 0; i < ABOX_GEAR_REQS; i++) {
+		if (fw->gear_reqs[i].id == id)
+			break;
+		if (!fw->gear_reqs[i].id && free < 0)
+			free = i;
+	}
+	if (i == ABOX_GEAR_REQS)
+		i = free;
+	if (i >= 0) {
+		fw->gear_reqs[i].id = id;
+		fw->gear_reqs[i].gear = gear;
+	}
+	spin_unlock_irqrestore(&fw->gear_req_lock, flags);
+	if (i < 0)
+		dev_err_ratelimited(abox->dev, "gear %u from %#x: no room\n",
+				    gear, id);
+}
+
+/* the level the requests want, in kHz (stock abox_change_cpu_gear) */
+static u32 abox_fw_gear_wanted(struct abox *abox)
+{
+	static const u32 khz[] = { 1180000, 800000, 590000, 394000 };
+	struct abox_fw *fw = &abox->fw;
+	u32 gear = U32_MAX;
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&fw->gear_req_lock, flags);
+	for (i = 0; i < ABOX_GEAR_REQS; i++)
+		if (fw->gear_reqs[i].id && fw->gear_reqs[i].gear < gear)
+			gear = fw->gear_reqs[i].gear;
+	spin_unlock_irqrestore(&fw->gear_req_lock, flags);
+	gear = max(gear, 1U);
+	return gear <= ARRAY_SIZE(khz) ? khz[gear - 1] : 0;
+}
+
+/*
+ * The level set through the APM (s9p-acpm's dvfs_aud, rounded up to one of
+ * the phone's fvmap levels; 0, none wanted, the lowest of them). On failure
+ * the old level stays, and is what Calliope is told.
+ */
+static void abox_fw_gear_apply(struct abox *abox)
+{
+	struct abox_fw *fw = &abox->fw;
+	u32 khz;
+	int ret;
+
+	if (!fw->aud_clk)
+		return;
+	mutex_lock(&fw->gear_lock);
+	khz = abox_fw_gear_wanted(abox);
+	if (khz != fw->gear_khz) {
+		ret = clk_set_rate(fw->aud_clk, (unsigned long)khz * 1000);
+		if (ret)
+			dev_warn_ratelimited(abox->dev, "dvfs_aud to %u kHz: %d\n",
+					     khz, ret);
+		else
+			fw->gear_khz = khz;
+	}
+	mutex_unlock(&fw->gear_lock);
+}
+
+/* every request set and then answered, once Calliope may be told */
 static void abox_fw_gear_work(struct work_struct *work)
 {
 	struct abox *abox = container_of(work, struct abox, fw.gear_work);
 
-	if (READ_ONCE(abox->fw.gear_ok))
+	abox_fw_gear_apply(abox);
+	if (!READ_ONCE(abox->fw.gear_ok))
+		return;		/* answered once it has been resumed */
+	while (atomic_add_unless(&abox->fw.gear_unanswered, -1, 0))
 		abox_fw_tell_gear(abox);
+}
+
+/* every request let go, and the level with them (stock's at disable) */
+static void abox_fw_gear_release(struct abox *abox)
+{
+	struct abox_fw *fw = &abox->fw;
+	unsigned long flags;
+
+	spin_lock_irqsave(&fw->gear_req_lock, flags);
+	memset(fw->gear_reqs, 0, sizeof(fw->gear_reqs));
+	spin_unlock_irqrestore(&fw->gear_req_lock, flags);
+	atomic_set(&fw->gear_unanswered, 0);
+	abox_fw_gear_apply(abox);
 }
 
 /* one message from the RX box (stock abox_irq_handler, ztOS rx_one) */
@@ -1896,10 +2238,9 @@ static void abox_fw_rx(struct abox *abox, const u32 *m)
 		WRITE_ONCE(fw->gear_req, m[3]);
 		WRITE_ONCE(fw->gear_id, m[4]);
 		fw->gear_asks++;
-		if (READ_ONCE(fw->gear_ok))
-			schedule_work(&fw->gear_work);
-		else
-			WRITE_ONCE(fw->gear_pending, true);
+		abox_fw_gear_request(abox, m[4], m[3]);
+		atomic_inc(&fw->gear_unanswered);
+		schedule_work(&fw->gear_work);
 		return;
 	}
 	dev_info_ratelimited(abox->dev, "Calliope: message %u/%#x %08x %08x %08x\n",
@@ -1995,43 +2336,411 @@ static int abox_fw_core_off(struct abox *abox)
 }
 
 /*
+ * The A-Box registers Calliope may change, kept from before it is let go
+ * (boot step 0) and put back once it is confirmed off: it leaves sample
+ * banks, UAIF0's mic side, an RDMA's SBANK_LIMIT and WDMA2 on an SRAM
+ * buffer behind, and media then played distorted. The system
+ * configuration, the routing, SPUS and SPUM (not their flush triggers,
+ * CTRL2/3), the sample banks, the SIFS counts, the Q-channels, the UAIFs,
+ * and every DMA's set-up registers (0x00-0x20, not its status). After a
+ * power cycle of the AUD block the same list brings direct mode's state
+ * back over the reset values. The SPUM sample banks from 0x320 are taken
+ * 16 words long, as SPUS's: only what changed is written back.
+ */
+static const struct {
+	u16 reg, words;
+} abox_fw_saved[] = {
+	{ ABOX_SYSTEM_CONFIG0, 3 },		/* and REMAP_MASK, REMAP_ADDR */
+	{ ABOX_DYN_CLOCK_OFF, 1 },
+	{ ABOX_QCHANNEL_DISABLE, 1 },
+	{ ABOX_ROUTE_CTRL0, 3 },		/* ROUTE_CTRL0-2 */
+	{ ABOX_SPUS_CTRL0, 2 },
+	{ ABOX_SPUS_SBANK_RDMA(0), 16 },	/* SBANK_RDMA0-7, SBANK_ASRC0-7 */
+	{ ABOX_SPUS_SIFS_CNT0, 2 },		/* SIFS_CNT0-1 */
+	{ ABOX_SPUM_CTRL0, 2 },
+	{ ABOX_SPUM_SBANK_BASE, 16 },
+	{ ABOX_UAIF_CTRL0(0), 2 },		/* each UAIF's CTRL0, CTRL1 */
+	{ ABOX_UAIF_CTRL0(1), 2 },
+	{ ABOX_UAIF_CTRL0(2), 2 },
+	{ ABOX_UAIF_CTRL0(3), 2 },
+};
+
+static struct abox_dma *abox_fw_dma(struct abox *abox, int i)
+{
+	return i < ABOX_NUM_RDMA ? &abox->rdma[i] : &abox->wdma[i - ABOX_NUM_RDMA];
+}
+
+static void abox_fw_save(struct abox *abox)
+{
+	struct abox_fw *fw = &abox->fw;
+	int i, j;
+
+	/* again after a core left on: the first snapshot is the one */
+	if (fw->sfr_saved)
+		return;
+	for (i = 0; i < ARRAY_SIZE(abox_fw_saved); i++)
+		for (j = 0; j < abox_fw_saved[i].words; j++) {
+			u32 reg = abox_fw_saved[i].reg + 4 * j;
+
+			fw->sfr_save[reg / 4] = readl(abox->sfr + reg);
+		}
+	for (i = 0; i < ARRAY_SIZE(fw->dma_save); i++)
+		for (j = 0; j < ABOX_DMA_SAVE_WORDS; j++)
+			fw->dma_save[i][j] = readl(abox_fw_dma(abox, i)->base + 4 * j);
+	fw->sfr_saved = true;
+}
+
+/* any DMA Calliope left enabled, stopped while still translated */
+static void abox_fw_dmas_off(struct abox *abox)
+{
+	int i;
+
+	for (i = 0; i < ABOX_NUM_RDMA + ABOX_NUM_WDMA; i++) {
+		struct abox_dma *dma = abox_fw_dma(abox, i);
+
+		if (!(readl(dma->base + DMA_CTRL0) & DMA_CTRL0_ENABLE))
+			continue;
+		dma_update(dma, DMA_CTRL0, DMA_CTRL0_ENABLE, 0);
+		if (abox_dma_wait_progress(dma, false)) {
+			/* abox_dma_barrier(): toggle enable to force it off */
+			dma_update(dma, DMA_CTRL0, DMA_CTRL0_ENABLE,
+				   DMA_CTRL0_ENABLE);
+			dma_update(dma, DMA_CTRL0, DMA_CTRL0_ENABLE, 0);
+		}
+		dev_info(abox->dev, "Calliope left %cDMA%u running: stopped\n",
+			 dma->capture ? 'W' : 'R', dma->id);
+	}
+}
+
+/* abox_fw_save()'s registers back, the DMAs first and never enabled */
+static void abox_fw_restore(struct abox *abox)
+{
+	struct abox_fw *fw = &abox->fw;
+	unsigned int changed = 0;
+	int i, j;
+
+	if (!fw->sfr_saved)
+		return;
+	for (i = 0; i < ARRAY_SIZE(fw->dma_save); i++) {
+		void __iomem *base = abox_fw_dma(abox, i)->base;
+		u32 v;
+
+		for (j = ABOX_DMA_SAVE_WORDS - 1; j >= 0; j--) {
+			v = fw->dma_save[i][j];
+			if (!j)
+				v &= ~DMA_CTRL0_ENABLE;
+			if (readl(base + 4 * j) == v)
+				continue;
+			writel(v, base + 4 * j);
+			changed++;
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(abox_fw_saved); i++)
+		for (j = 0; j < abox_fw_saved[i].words; j++) {
+			u32 reg = abox_fw_saved[i].reg + 4 * j;
+			u32 v = readl(abox->sfr + reg);
+
+			if (v == fw->sfr_save[reg / 4])
+				continue;
+			dev_dbg(abox->dev, "SFR %#06x: %08x back to %08x\n", reg,
+				v, fw->sfr_save[reg / 4]);
+			writel(fw->sfr_save[reg / 4], abox->sfr + reg);
+			changed++;
+		}
+	fw->sfr_saved = false;
+	fw->call_routed = false;	/* its registers are among these */
+	dev_info(abox->dev, "A-Box registers as before Calliope (%u put back)\n",
+		 changed);
+}
+
+/*
+ * ---- the AUD block's power cycle (aud_power_cycle) ----------------------
+ *
+ * Stock's blkpwr_aud power domain (cal-if flexpmu_cal_local_exynos9810.h
+ * aud_save/aud_off/aud_on, pmucal_local.c pmucal_local_disable/_enable),
+ * as ztOS does it (snd-zrn-abox.c aud_power_cycle, dsp_recover): CMU_AUD's
+ * and SYSREG_AUD's registers in stock's aud_save list saved, the TZPC saved
+ * through the secure monitor, the block off and on through the PMU, the TZPC
+ * restored, the registers written back in the list's order with PLL_AUD's
+ * lock awaited. Around it, as stock's abox_disable/abox_enable: the pins to
+ * their idle state and back, MISC_CON, the pads released. Before the block
+ * goes, nothing of it may be reached any more: the A-Box interrupt off
+ * (synchronously), the domain detached, so that exynos-iommu disables
+ * SysMMU_AUD and its fault interrupt stays quiet, and the A-Box GIC off.
+ * While the block is off the core is held off in the PMU again.
+ *
+ * Only with nothing running: the core confirmed off, every DMA stopped,
+ * DRAM access off, no stream open. ztOS kept its core in WFI for this and
+ * found that the block did not power down under a core held off before it:
+ * then this fails, the block reporting it is still on, and Calliope is not
+ * booted again. The A-Box's own registers are the caller's to bring back
+ * (abox_fw_restore()); the next boot attaches the domain and turns the
+ * interrupt on again.
+ */
+static const struct {
+	bool sysreg;			/* SYSREG_AUD, else CMU_AUD */
+	u16 reg;
+	u32 mask;
+} abox_aud_saved[] = {
+	{ false, 0x0000, U32_MAX },	/* PLL_LOCKTIME_PLL_AUD */
+	{ false, 0x0144, U32_MAX },	/* PLL_CON1-4_PLL_AUD */
+	{ false, 0x0168, U32_MAX },
+	{ false, 0x018c, U32_MAX },
+	{ false, 0x01b0, U32_MAX },
+	{ false, 0x1830, U32_MAX },	/* DIV_CLK_AUD_UAIF3 */
+	{ false, 0x182c, U32_MAX },	/* DIV_CLK_AUD_UAIF2 */
+	{ false, 0x1828, U32_MAX },	/* DIV_CLK_AUD_UAIF1 */
+	{ false, 0x1824, U32_MAX },	/* DIV_CLK_AUD_UAIF0 */
+	{ false, 0x1820, U32_MAX },	/* DIV_CLK_AUD_PLL */
+	{ false, 0x181c, U32_MAX },	/* DIV_CLK_AUD_DSIF */
+	{ false, 0x1818, U32_MAX },	/* DIV_CLK_AUD_DMIC */
+	{ false, 0x1814, U32_MAX },	/* DIV_CLK_AUD_CPU_PCLKDBG */
+	{ false, 0x1810, U32_MAX },	/* DIV_CLK_AUD_CPU_ATCLK */
+	{ false, 0x180c, U32_MAX },	/* DIV_CLK_AUD_CPU_ACLK */
+	{ false, 0x1808, U32_MAX },	/* DIV_CLK_AUD_BUSP */
+	{ false, 0x1804, U32_MAX },	/* DIV_CLK_AUD_BUS */
+	{ false, 0x1800, U32_MAX },	/* DIV_CLK_AUD_AUDIF */
+	{ false, 0x1014, U32_MAX },	/* MUX_HCHGEN_CLK_AUD_CPU */
+	{ false, 0x1010, U32_MAX },	/* MUX_CLK_AUD_UAIF3-0 */
+	{ false, 0x100c, U32_MAX },
+	{ false, 0x1008, U32_MAX },
+	{ false, 0x1004, U32_MAX },
+	{ false, 0x1000, U32_MAX },	/* MUX_CLK_AUD_CPU */
+	{ false, 0x0100, U32_MAX },	/* MUX_CLKCMU_AUD_CPU_USER */
+	{ false, 0x0120, U32_MAX },	/* PLL_CON0_PLL_AUD, then its lock */
+	{ false, 0x0850, U32_MAX },	/* AUD_HCHGEN_CLKMUX */
+	{ false, 0x306c, U32_MAX },	/* QCH_CON_WDT_AUD ... _ABOX_QCH_ACLK */
+	{ false, 0x3068, U32_MAX },
+	{ false, 0x3064, U32_MAX },
+	{ false, 0x3060, U32_MAX },
+	{ false, 0x305c, U32_MAX },
+	{ false, 0x3058, U32_MAX },
+	{ false, 0x3054, U32_MAX },
+	{ false, 0x3050, U32_MAX },
+	{ false, 0x304c, U32_MAX },
+	{ false, 0x3048, U32_MAX },
+	{ false, 0x3044, U32_MAX },
+	{ false, 0x3040, U32_MAX },
+	{ false, 0x303c, U32_MAX },
+	{ false, 0x3038, U32_MAX },
+	{ false, 0x3034, U32_MAX },
+	{ false, 0x3030, U32_MAX },
+	{ false, 0x302c, U32_MAX },
+	{ false, 0x3028, U32_MAX },
+	{ false, 0x3024, U32_MAX },
+	{ false, 0x3008, U32_MAX },	/* DMYQCH_CON_DMIC, _DFTMUX_AUD, _DUMMY */
+	{ false, 0x3004, U32_MAX },
+	{ false, 0x3000, U32_MAX },
+	{ false, 0x0800, GENMASK(29, 28) },	/* AUD_CMU_AUD_CONTROLLER_OPTION */
+	{ true, 0x0104, U32_MAX },	/* BUS_COMPONENT_DRCG_EN */
+	{ true, 0x0300, U32_MAX },	/* SNPS_EMA */
+};
+
+static void __iomem *abox_aud_reg(struct abox *abox, int i)
+{
+	return (abox_aud_saved[i].sysreg ? abox->sysreg : abox->cmu) +
+	       abox_aud_saved[i].reg;
+}
+
+/* the caller has DRAM access off and its DMAs stopped (abox_fw_dmas_off()) */
+static int abox_aud_power_cycle(struct abox *abox)
+{
+	unsigned long tzpc = abox->sysreg_phys + SYSREG_AUD_TZPC;
+	u32 saved[ARRAY_SIZE(abox_aud_saved)], st = 0;
+	struct arm_smccc_res res;
+	bool off;
+	int i, ret;
+
+	if (!abox->cmu || !abox->pins_sleep) {
+		dev_err(abox->dev, "no AUD power cycle without samsung,cmu-bringup and a \"sleep\" pin state\n");
+		return -ENODEV;
+	}
+	regmap_read(abox->pmu, PMU_ABOX_CPU_STATUS, &st);
+	if (abox->fw.core_maybe_on || (st & PMU_ABOX_CPU_STATUS_ON)) {
+		dev_err(abox->dev, "Calliope not confirmed off: no AUD power cycle\n");
+		return -EBUSY;
+	}
+	for (i = 0; i < ABOX_NUM_RDMA + ABOX_NUM_WDMA; i++)
+		if (readl(abox_fw_dma(abox, i)->base + DMA_STATUS) &
+		    DMA_STATUS_PROGRESS) {
+			dev_err(abox->dev, "a DMA runs: no AUD power cycle\n");
+			return -EBUSY;
+		}
+
+	for (i = 0; i < ARRAY_SIZE(abox_aud_saved); i++)
+		saved[i] = readl(abox_aud_reg(abox, i)) & abox_aud_saved[i].mask;
+
+	/* 1: the pins idle (stock abox_disable) */
+	pinctrl_select_state(abox->pinctrl, abox->pins_sleep);
+	/* 2: the A-Box interrupt off, a running handler waited for */
+	abox_fw_irq_on(abox, false);
+	/* 3: the domain detached: exynos-iommu disables SysMMU_AUD */
+	abox_domain_detach(abox);
+	/* 4: the A-Box GIC off (ztOS dsp_recover) */
+	writel(0, abox->gicd + ABOX_GICD_CTLR);
+
+	/* 5 */
+	arm_smccc_smc(ABOX_SMC_PD_ONOFF, ABOX_PD_SAVE, tzpc, 0, 0, 0, 0, 0, &res);
+	if (res.a0) {
+		/* nothing is off yet */
+		dev_err(abox->dev, "AUD TZPC not saved (%#lx): no power cycle\n",
+			res.a0);
+		ret = -EIO;
+		goto pins;
+	}
+
+	/* 6: off, the core held off meanwhile, on */
+	regmap_update_bits(abox->pmu, PMU_AUD_CONFIGURATION, PMU_AUD_LOCAL_PWR, 0);
+	off = !regmap_read_poll_timeout(abox->pmu, PMU_AUD_STATUS, st,
+					!(st & PMU_AUD_STATUS_ON), 10, 10000);
+	if (!off)
+		dev_err(abox->dev, "AUD block did not power off (status %#x)\n", st);
+	/* the core held off while the block is off: it stays off after */
+	regmap_update_bits(abox->pmu, PMU_ABOX_CPU_OPTION,
+			   PMU_ABOX_CPU_OPTION_ENABLE, 0);
+	regmap_update_bits(abox->pmu, PMU_ABOX_CPU_CONFIGURATION,
+			   PMU_ABOX_CPU_LOCAL_PWR_CFG, 0);
+
+	regmap_update_bits(abox->pmu, PMU_AUD_CONFIGURATION, PMU_AUD_LOCAL_PWR,
+			   PMU_AUD_LOCAL_PWR);
+	if (regmap_read_poll_timeout(abox->pmu, PMU_AUD_STATUS, st,
+				     (st & PMU_AUD_STATUS_ON) == PMU_AUD_STATUS_ON,
+				     10, 10000)) {
+		abox->aud_dead = true;
+		dev_crit(abox->dev, "AUD block did not power on (status %#x): the A-Box is left alone\n",
+			 st);
+		return -EIO;
+	}
+	/* 7 */
+	arm_smccc_smc(ABOX_SMC_PD_ONOFF, ABOX_PD_RESTORE, tzpc, 0, 0, 0, 0, 0,
+		      &res);
+	if (res.a0) {
+		/* without it the block may not let the AP in */
+		abox->aud_dead = true;
+		dev_crit(abox->dev, "AUD TZPC not restored (%#lx): the A-Box is left alone\n",
+			 res.a0);
+		return -EIO;
+	}
+
+	/* 8: the registers, the driver's CMU set-up, MISC_CON, the pads */
+	for (i = 0; i < ARRAY_SIZE(abox_aud_saved); i++) {
+		void __iomem *r = abox_aud_reg(abox, i);
+		u32 mask = abox_aud_saved[i].mask, v;
+
+		writel(mask == U32_MAX ? saved[i] : (readl(r) & ~mask) | saved[i],
+		       r);
+		if (!abox_aud_saved[i].sysreg &&
+		    abox_aud_saved[i].reg == CMU_PLL_CON0_PLL_AUD &&
+		    (saved[i] & CMU_PLL_ENABLE) &&
+		    readl_poll_timeout_atomic(r, v, v & CMU_PLL_STABLE, 1, 10000))
+			dev_warn(abox->dev, "PLL_AUD did not lock again\n");
+	}
+	if (abox_cmu_init(abox))
+		dev_warn(abox->dev, "CMU_AUD not set up again\n");
+	writel(1, abox->sysreg + SYSREG_ABOX_MISC_CON);
+	/* abox_pad_retention(false) */
+	regmap_update_bits(abox->pmu, PMU_PAD_RETENTION_ABOX_OPTION,
+			   PMU_PAD_RETENTION_RELEASE, PMU_PAD_RETENTION_RELEASE);
+	regmap_update_bits(abox->pmu, PMU_GPIO_MODE_ABOX_SYS_PWR_REG,
+			   PMU_GPIO_MODE_ABOX, PMU_GPIO_MODE_ABOX);
+	abox->aud_cycles++;
+	dev_info(abox->dev, "AUD block powered off and on (%u)%s\n",
+		 abox->aud_cycles, off ? "" : ", but it had not reported off");
+	ret = off ? 0 : -EIO;
+
+pins:
+	/* 9: the pins back (stock abox_enable) */
+	pinctrl_select_state(abox->pinctrl, abox->pins_default);
+	return ret;
+}
+
+/* no stream open, and none opening until the state is set again */
+static bool abox_aud_claim(struct abox *abox)
+{
+	unsigned long flags;
+	bool ok;
+
+	spin_lock_irqsave(&abox->lock, flags);
+	ok = !abox->active && !abox->keepalive && !abox->tone;
+	if (ok)
+		abox->fw.state = ABOX_FW_BOOTING;
+	spin_unlock_irqrestore(&abox->lock, flags);
+	return ok;
+}
+
+/*
  * Stop: ABOX_SUSPEND (if it booted), wait for WFI (at most 1000 reads, stock
- * abox_cpu_pm_ipc), DRAM access off, the pads to the PMU (stock
- * abox_pad_retention(true)), then the core held off as at boot step 0.
+ * abox_cpu_pm_ipc), the DMAs stopped, DRAM access off, the pads to the PMU
+ * (stock abox_pad_retention(true)), then the core held off as at boot step
+ * 0. Confirmed off (WFI, or not powered when stop began, and its power
+ * status off) the A-Box registers are put back and the domain detached;
+ * otherwise both stay, and the state is STUCK. Confirmed off, with
+ * aud_power_cycle and no stream open, the AUD block is first powered off
+ * and on, so that Calliope can boot again.
  */
 static void abox_fw_stop(struct abox *abox)
 {
 	struct abox_fw *fw = &abox->fw;
-	u32 v = 0;
+	u32 st = 0, v = 0;
+	bool idle;
 	int i;
 
 	WRITE_ONCE(fw->gear_ok, false);
 	cancel_work_sync(&fw->gear_work);
+	if (abox->aud_dead) {
+		/* the block is off: nothing of it is touched again */
+		abox_fw_irq_on(abox, false);
+		abox_fw_gear_release(abox);
+		abox_fw_set_state(abox, ABOX_FW_STUCK);
+		return;
+	}
 
 	if (READ_ONCE(fw->booted))
 		abox_ipc_system(abox, ABOX_SUSPEND, 0, 0, 0);
-	for (i = 0; i < 1000; i++) {
+	regmap_read(abox->pmu, PMU_ABOX_CPU_STATUS, &st);
+	idle = !(st & PMU_ABOX_CPU_STATUS_ON);
+	for (i = 0; !idle && i < 1000; i++) {
 		regmap_read(abox->pmu, PMU_ABOX_CPU_STANDBY, &v);
-		if (v & PMU_ABOX_CPU_STANDBY_WFI)
-			break;
-		usleep_range(10, 20);
+		idle = v & PMU_ABOX_CPU_STANDBY_WFI;
+		if (!idle)
+			usleep_range(10, 20);
 	}
-	if (!(v & PMU_ABOX_CPU_STANDBY_WFI))
+	if (!idle)
 		dev_warn(abox->dev, "Calliope did not reach WFI (standby %#x)\n", v);
 	WRITE_ONCE(fw->booted, false);
 
+	if (idle)
+		abox_fw_dmas_off(abox);
 	writel(0, abox->sfr + ABOX_SYSPOWER_CTRL);
 	regmap_update_bits(abox->pmu, PMU_GPIO_MODE_ABOX_SYS_PWR_REG,
 			   PMU_GPIO_MODE_ABOX, PMU_GPIO_MODE_ABOX);
 	abox_fw_core_off(abox);
+	if (!idle)
+		fw->core_maybe_on = true;
 
 	abox_fw_irq_on(abox, false);
 	cancel_work_sync(&fw->gear_work);
+	abox_fw_gear_release(abox);
+
+	if (!fw->core_maybe_on) {
+		if (fw->aud_used && READ_ONCE(aud_power_cycle)) {
+			if (!abox_aud_claim(abox))
+				dev_info(abox->dev, "streams open: the AUD block is power-cycled at the next boot\n");
+			else if (!abox_aud_power_cycle(abox))
+				fw->aud_used = false;
+			if (abox->aud_dead) {
+				abox_fw_set_state(abox, ABOX_FW_STUCK);
+				return;
+			}
+		}
+		abox_fw_restore(abox);
+		abox_domain_detach(abox);
+	}
 	fw->in_call = false;
 	fw->vss_started = false;
 	abox_fw_set_state(abox, fw->core_maybe_on ? ABOX_FW_STUCK : ABOX_FW_OFF);
 	dev_info(abox->dev, "Calliope stopped%s\n",
-		 fw->core_maybe_on ? ", but not confirmed off" : "");
+		 fw->core_maybe_on ? ", but not confirmed off: SysMMU domain kept, no media" : "");
 }
 
 static int abox_fw_request(struct abox *abox, const struct firmware **f,
@@ -2137,6 +2846,8 @@ static int abox_fw_boot(struct abox *abox)
 	lockdep_assert_held(&fw->lock);
 	if (fw->state == ABOX_FW_BOOTING || fw->state == ABOX_FW_RUNNING)
 		return -EALREADY;
+	if (abox->aud_dead)
+		return -EIO;
 
 	/* the images first: a missing one changes nothing */
 	ret = abox_fw_request(abox, &sram, "calliope_sram.bin",
@@ -2148,12 +2859,13 @@ static int abox_fw_boot(struct abox *abox)
 	if (ret)
 		goto out;
 
-	/* 0: our domain attached, no direct-mode stream, the core held off */
-	ret = abox_fw_check_domain(abox);
-	if (ret)
-		goto out;
+	/*
+	 * 0: no stream open at all (keep-alive streams start after it; none
+	 * opens while BOOTING), the core held off, the driver's own domain
+	 * attached and checked, and the registers Calliope may change kept.
+	 */
 	spin_lock_irqsave(&abox->lock, flags);
-	if (abox->active || abox->tone)
+	if (abox->active || abox->keepalive || abox->tone)
 		ret = -EBUSY;
 	else
 		fw->state = ABOX_FW_BOOTING;
@@ -2164,6 +2876,29 @@ static int abox_fw_boot(struct abox *abox)
 	ret = abox_fw_core_off(abox);
 	if (ret)
 		goto stop;
+	if (fw->aud_used) {
+		/* it has run since the block powered up, and was not cycled */
+		if (!READ_ONCE(aud_power_cycle)) {
+			dev_err(abox->dev, "Calliope boots once per power-up of the AUD block: refused (aud_power_cycle powers it off and on)\n");
+			ret = -EOPNOTSUPP;
+			goto stop;
+		}
+		/* not cycled at its stop: now, the core held off (step 0) */
+		abox_fw_restore(abox);
+		abox_fw_dmas_off(abox);
+		writel(0, abox->sfr + ABOX_SYSPOWER_CTRL);
+		abox_fw_save(abox);
+		ret = abox_aud_power_cycle(abox);
+		if (!abox->aud_dead)
+			abox_fw_restore(abox);
+		if (ret)
+			goto stop;
+		fw->aud_used = false;
+	}
+	ret = abox_domain_attach(abox);
+	if (ret)
+		goto stop;
+	abox_fw_save(abox);
 
 	/* 1 */
 	writel(1, abox->sysreg + SYSREG_ABOX_MISC_CON);
@@ -2186,6 +2921,16 @@ static int abox_fw_boot(struct abox *abox)
 	/* 4: the images; VSS and vparam are left to the CP */
 	abox_fw_download(abox, sram, dram, iva);
 
+	/*
+	 * 4b: the SPUS converters and outputs, and SPUM's, at stock's mixer
+	 * defaults, before Calliope runs and never changed while it does
+	 * (ztOS: switching a converter at a stream's prepare stopped the
+	 * firmware taking messages). Put back at stop (abox_fw_restore()).
+	 */
+	writel(ABOX_SPUS_CTRL0_FW, abox->sfr + ABOX_SPUS_CTRL0);
+	abox_update(abox, ABOX_SPUM_CTRL0, ABOX_SPUM_CTRL0_FW_MASK,
+		    ABOX_SPUM_CTRL0_FW);
+
 	/* 5 */
 	writel(1, abox->sfr + ABOX_SYSPOWER_CTRL);
 
@@ -2201,11 +2946,20 @@ static int abox_fw_boot(struct abox *abox)
 	fw->pointers[0] = 0;
 	fw->pointers[1] = 0;
 	fw->vss_started = false;
-	fw->gear_pending = false;
 	abox_fw_irq_on(abox, true);
+
+	/* the fastest level from before Calliope runs (stock abox_enable) */
+	abox_fw_gear_request(abox, ABOX_GEAR_ID_AP, ABOX_CPU_GEAR_MAX);
+	abox_fw_gear_apply(abox);
+
+	/* condition 2: the SysMMU's own register says it translates */
+	ret = abox_fw_check_sysmmu(abox);
+	if (ret)
+		goto stop;
 
 	/* 6, 7 */
 	fw->core_maybe_on = true;
+	fw->aud_used = true;
 	regmap_update_bits(abox->pmu, PMU_ABOX_CPU_CONFIGURATION,
 			   PMU_ABOX_CPU_LOCAL_PWR_CFG, PMU_ABOX_CPU_LOCAL_PWR_CFG);
 	regmap_update_bits(abox->pmu, PMU_ABOX_CPU_OPTION,
@@ -2241,10 +2995,34 @@ static int abox_fw_boot(struct abox *abox)
 	if (ret)
 		goto stop;
 
-	/* gear requests from now on are answered; one made during boot now */
+	/* gear requests from now on are answered, those made during boot now */
 	WRITE_ONCE(fw->gear_ok, true);
-	if (READ_ONCE(fw->gear_pending))
-		schedule_work(&fw->gear_work);
+	schedule_work(&fw->gear_work);
+
+	/*
+	 * SIFS0's mixer, which the call's downlink goes through: 48 kHz,
+	 * 16 bit, stereo, as stock tells it after each boot (abox.c
+	 * abox_restore_data, the "Sampling Rate Mixer" and "Bit Width Mixer"
+	 * defaults) and ztOS after RESUME and the gear. Stock sets MIXP_FORMAT
+	 * with the format message (abox_sif_format_put_ipc).
+	 */
+	ret = abox_ipc_config(abox, SET_MIXER_SAMPLE_RATE, ABOX_CALL_RATE, 0);
+	if (ret)
+		goto stop;
+	abox_update(abox, ABOX_SPUS_CTRL1, ABOX_SPUS_MIXP_FORMAT,
+		    abox_format(ABOX_CALL_WIDTH, ABOX_CALL_CHANNELS));
+	ret = abox_ipc_config(abox, SET_MIXER_FORMAT, ABOX_CALL_WIDTH,
+			      ABOX_CALL_CHANNELS);
+	if (ret)
+		goto stop;
+
+	/*
+	 * Set up: the AP's own request let go, and answered as stock's gear
+	 * work answers each change (abox_boot_done_work_func).
+	 */
+	abox_fw_gear_request(abox, ABOX_GEAR_ID_AP, ABOX_CPU_GEAR_MIN);
+	atomic_inc(&fw->gear_unanswered);
+	schedule_work(&fw->gear_work);
 	goto out;
 
 stop:
@@ -2281,9 +3059,140 @@ static int abox_fw_call_stream(struct abox *abox, u32 ipc, u32 ch, u32 iova,
 }
 
 /*
- * A call, in messages only (the routing to the codec and amps is a later
- * step): VSS started once per boot, voice type, in-call mode, then the
- * call's DMAs RDMA4 (downlink) and WDMA2 (uplink) opened on the firmware.
+ * Stock's formula for a SIFS's count (abox.c abox_sifsx_cnt_val), with the
+ * bus clock from CMU_AUD (ztOS sifs_pace): 24569 at 589.824 MHz. 0 if the
+ * clock is not readable.
+ */
+static u32 abox_fw_sifs_cnt(struct abox *abox)
+{
+	u32 div = FIELD_GET(CMU_DIV_BUS_RATIO,
+			    readl(abox->fw.cmu + CMU_DIV_CLK_AUD_BUS));
+	unsigned long aclk = abox_pll_aud_rate(abox->fw.cmu) / (div + 1);
+	unsigned long cnt = aclk * 2 * (32 / ABOX_CALL_WIDTH) /
+			    ABOX_CALL_CHANNELS / ABOX_CALL_RATE;
+
+	return cnt > 7 && cnt - 7 <= FIELD_MAX(ABOX_SIFS0_CNT) ? cnt - 7 : 0;
+}
+
+/*
+ * The handset call's routing, as stock's incall_nb-handset and
+ * incall_nb-handset-mic paths set it (mixer_paths_r08.xml), on top of the
+ * mixer defaults set at boot:
+ *
+ *   RDMA4 (Calliope) -> SPUS IN4, ASRC4 on, OUT4 SIFS0 (boot) -> SIFS0
+ *     -> "ABOX UAIF1 SPK" SIFS0: ROUTE_CTRL0 [7:4] = 1 -> UAIF1 -> amps
+ *   codec AIF1TX -> UAIF0 -> "ABOX NSRC1" UAIF0: ROUTE_CTRL1 [7:4] = 8
+ *     -> NSRC1, "SPUM ASRC2" on (boot) -> "ABOX SIFM1" WDMA (boot)
+ *     -> WDMA2 (Calliope)
+ *
+ * Stock's "try to asrc off" quirk leaves the call DMAs' converters on
+ * (abox_rdma.c and abox_wdma.c skip it for type "call"). Both UAIFs at
+ * 16 bit, 2 slots, 48 kHz, BCLK 1.536 MHz from the A-Box, as stock's DAI
+ * links and UAIF defaults; their bit clocks and the bus clock kept requested
+ * (QCHANNEL_DISABLE, as direct mode and stock's set_tristate). The sample
+ * banks are Calliope's: stock's AP never writes them. Stock's call path
+ * also sends the downlink through RSRC0 and RECP into WDMA0, for an AP-side
+ * capture: left out. With on false, all of it is put back as it was.
+ *
+ * The ports are enabled with abox_fw_call_ports() once Calliope runs the
+ * call's DMAs.
+ */
+static void abox_fw_call_route(struct abox *abox, bool on)
+{
+	struct abox_fw *fw = &abox->fw;
+	const u32 qch = ABOX_QCH_ACLK |
+			ABOX_QCH_BCLK_UAIF(ABOX_CALL_UAIF_CODEC) |
+			ABOX_QCH_BCLK_UAIF(ABOX_CALL_UAIF_AMPS);
+	int i;
+
+	if (!on) {
+		if (!fw->call_routed)
+			return;
+		/* stock's SIFS0 and SIFM1 widget events at power-down */
+		writel(ABOX_SPUS_MIXP_FLUSH, abox->sfr + ABOX_SPUS_CTRL2);
+		writel(ABOX_SPUM_SIFM_FLUSH(ABOX_CALL_NSRC),
+		       abox->sfr + ABOX_SPUM_CTRL3);
+		writel(fw->call_save.route0, abox->sfr + ABOX_ROUTE_CTRL0);
+		writel(fw->call_save.route1, abox->sfr + ABOX_ROUTE_CTRL1);
+		writel(fw->call_save.sifs_cnt0, abox->sfr + ABOX_SPUS_SIFS_CNT0);
+		for (i = 0; i < 2; i++) {
+			writel(fw->call_save.uaif_ctrl1[i],
+			       abox->sfr + ABOX_UAIF_CTRL1(i));
+			writel(fw->call_save.uaif_ctrl0[i],
+			       abox->sfr + ABOX_UAIF_CTRL0(i));
+		}
+		writel(fw->call_save.qch, abox->sfr + ABOX_QCHANNEL_DISABLE);
+		fw->call_routed = false;
+		return;
+	}
+
+	if (fw->call_routed)
+		return;
+	fw->call_save.route0 = readl(abox->sfr + ABOX_ROUTE_CTRL0);
+	fw->call_save.route1 = readl(abox->sfr + ABOX_ROUTE_CTRL1);
+	fw->call_save.sifs_cnt0 = readl(abox->sfr + ABOX_SPUS_SIFS_CNT0);
+	fw->call_save.qch = readl(abox->sfr + ABOX_QCHANNEL_DISABLE);
+	for (i = 0; i < 2; i++) {
+		fw->call_save.uaif_ctrl0[i] = readl(abox->sfr + ABOX_UAIF_CTRL0(i));
+		fw->call_save.uaif_ctrl1[i] = readl(abox->sfr + ABOX_UAIF_CTRL1(i));
+	}
+	fw->call_routed = true;
+
+	abox_update(abox, ABOX_QCHANNEL_DISABLE, qch, qch);
+	for (i = 0; i < 2; i++)
+		abox_update(abox, ABOX_UAIF_CTRL0(i),
+			    ABOX_UAIF_SPK_ENABLE | ABOX_UAIF_MIC_ENABLE, 0);
+	/* abox_if_startup(): the mic side wants DATA_MODE 1, IRQ_MODE 0 */
+	abox_update(abox, ABOX_UAIF_CTRL0(ABOX_CALL_UAIF_CODEC),
+		    ABOX_UAIF_DATA_MODE | ABOX_UAIF_IRQ_MODE,
+		    ABOX_UAIF_DATA_MODE);
+
+	abox_update(abox, ABOX_ROUTE_CTRL0,
+		    ABOX_ROUTE_UAIF_SPK(ABOX_CALL_UAIF_AMPS),
+		    ABOX_ROUTE_SPK_SIFS0 << (4 * ABOX_CALL_UAIF_AMPS));
+	abox_update(abox, ABOX_ROUTE_CTRL1, ABOX_ROUTE_NSRC(ABOX_CALL_NSRC),
+		    ABOX_ROUTE_NSRC_UAIF(ABOX_CALL_UAIF_CODEC) <<
+		    (4 * ABOX_CALL_NSRC));
+	if (READ_ONCE(call_sifs_pace)) {
+		u32 cnt = abox_fw_sifs_cnt(abox);
+
+		if (cnt)
+			abox_update(abox, ABOX_SPUS_SIFS_CNT0, ABOX_SIFS0_CNT,
+				    FIELD_PREP(ABOX_SIFS0_CNT, cnt));
+		dev_info(abox->dev, "call: SIFS0 count %u\n", cnt);
+	}
+	/* stock's SIFS0 widget event at power-up (abox_flush_mixp) */
+	writel(ABOX_SPUS_MIXP_FLUSH, abox->sfr + ABOX_SPUS_CTRL2);
+}
+
+/* the ports' formats and bit clocks, as for a direct-mode stream */
+static int abox_fw_call_ports_setup(struct abox *abox)
+{
+	int ret;
+
+	ret = abox_uaif_config(abox, ABOX_CALL_UAIF_CODEC, ABOX_CALL_FMT,
+			       ABOX_CALL_RATE, ABOX_CALL_WIDTH,
+			       ABOX_CALL_CHANNELS);
+	return ret ?: abox_uaif_config(abox, ABOX_CALL_UAIF_AMPS,
+				       ABOX_CALL_FMT, ABOX_CALL_RATE,
+				       ABOX_CALL_WIDTH, ABOX_CALL_CHANNELS);
+}
+
+/* UAIF0's mic side and UAIF1's speaker side, on or off */
+static void abox_fw_call_ports(struct abox *abox, bool on)
+{
+	abox_update(abox, ABOX_UAIF_CTRL0(ABOX_CALL_UAIF_CODEC),
+		    ABOX_UAIF_MIC_ENABLE, on ? ABOX_UAIF_MIC_ENABLE : 0);
+	abox_update(abox, ABOX_UAIF_CTRL0(ABOX_CALL_UAIF_AMPS),
+		    ABOX_UAIF_SPK_ENABLE, on ? ABOX_UAIF_SPK_ENABLE : 0);
+}
+
+/*
+ * A handset call: VSS started once per boot, voice type, in-call mode, the
+ * call's routing (abox_fw_call_route), then the call's DMAs RDMA4
+ * (downlink) and WDMA2 (uplink) opened on the firmware, then the ports.
+ * The codec and the amps are powered by keep-alive streams on the card's
+ * two PCMs, started before or after this.
  * Stock sends no gear message of its own for calls: 0xCA11/0xCA12 are only
  * the ids of DVFS requests (abox_rdma/abox_wdma open, abox_vss).
  */
@@ -2309,15 +3218,22 @@ static int abox_fw_call(struct abox *abox)
 	/* from here "hangup" has something to undo */
 	fw->in_call = true;
 	ret = abox_ipc_system(abox, ABOX_SET_MODE, AUDIO_MODE_IN_CALL, 0, 0);
+	if (ret)
+		return ret;
+	abox_fw_call_route(abox, true);
+	ret = abox_fw_call_ports_setup(abox);
 	ret = ret ?: abox_fw_call_stream(abox, IPC_PCMPLAYBACK, ABOX_CALL_RDMA,
 					 IOVA_RDMA_BUFFER(ABOX_CALL_RDMA), true);
 	ret = ret ?: abox_fw_call_stream(abox, IPC_PCMCAPTURE, ABOX_CALL_WDMA,
 					 IOVA_WDMA_BUFFER(ABOX_CALL_WDMA), true);
-	if (!ret)
-		dev_info(abox->dev, "Calliope: in call, VSS started\n");
-	return ret;
+	if (ret)
+		return ret;
+	abox_fw_call_ports(abox, true);
+	dev_info(abox->dev, "Calliope: in call (UAIF1 to the amps, UAIF0 from the codec)\n");
+	return 0;
 }
 
+/* the reverse of abox_fw_call(), the routing put back whatever fails */
 static int abox_fw_hangup(struct abox *abox)
 {
 	struct abox_fw *fw = &abox->fw;
@@ -2325,15 +3241,18 @@ static int abox_fw_hangup(struct abox *abox)
 
 	if (!fw->in_call)
 		return 0;
+	abox_fw_call_ports(abox, false);
 	ret = abox_fw_call_stream(abox, IPC_PCMCAPTURE, ABOX_CALL_WDMA,
 				  IOVA_WDMA_BUFFER(ABOX_CALL_WDMA), false);
 	r = abox_fw_call_stream(abox, IPC_PCMPLAYBACK, ABOX_CALL_RDMA,
 				IOVA_RDMA_BUFFER(ABOX_CALL_RDMA), false);
 	ret = ret ?: r;
 	r = abox_ipc_system(abox, ABOX_SET_MODE, AUDIO_MODE_NORMAL, 0, 0);
+	ret = ret ?: r;
+	abox_fw_call_route(abox, false);
 	fw->in_call = false;
 	dev_info(abox->dev, "Calliope: call ended\n");
-	return ret ?: r;
+	return ret;
 }
 
 /* ---- debugfs exynos9810-abox/firmware ------------------------------------ */
@@ -2361,11 +3280,13 @@ static int abox_fw_show(struct seq_file *s, void *unused)
 	u32 v;
 
 	/* no fw->lock: readable while a boot waits for BOOT_DONE */
-	seq_printf(s, "state: %s%s%s%s\n",
+	seq_printf(s, "state: %s%s%s%s%s, %u keep-alive streams\n",
 		   abox_fw_state_names[READ_ONCE(fw->state)],
 		   fw->booted ? ", booted" : "",
 		   fw->vss_started ? ", VSS started" : "",
-		   fw->in_call ? ", in call" : "");
+		   fw->in_call ? ", in call" : "",
+		   fw->call_routed ? ", call routed" : "",
+		   READ_ONCE(abox->keepalive));
 	seq_printf(s, "last error: %d\n", fw->last_err);
 	v = READ_ONCE(fw->version);
 	seq_printf(s, "firmware: %c%c%c%c (%#010x)\n", abox_fw_char(v >> 24),
@@ -2376,10 +3297,30 @@ static int abox_fw_show(struct seq_file *s, void *unused)
 		   READ_ONCE(fw->rx_count), READ_ONCE(fw->irq_count),
 		   ABOX_CALL_RDMA, READ_ONCE(fw->pointers[0]),
 		   ABOX_CALL_WDMA, READ_ONCE(fw->pointers[1]));
-	seq_printf(s, "gear: %u asked (last gear %u from %#x), %u answered, told %u Hz\n",
+	seq_printf(s, "gear: %u asked (last gear %u from %#x), %u answered, %d to answer, told %u Hz, dvfs_aud %s %u kHz\n",
 		   READ_ONCE(fw->gear_asks), READ_ONCE(fw->gear_req),
 		   READ_ONCE(fw->gear_id), fw->gear_answers,
-		   READ_ONCE(fw->gear_hz));
+		   atomic_read(&fw->gear_unanswered), READ_ONCE(fw->gear_hz),
+		   fw->aud_clk ? "at" : "missing,", READ_ONCE(fw->gear_khz));
+	seq_puts(s, "gear requests:");
+	spin_lock_irqsave(&fw->gear_req_lock, flags);
+	for (i = 0; i < ABOX_GEAR_REQS; i++)
+		if (fw->gear_reqs[i].id)
+			seq_printf(s, " %#x:%u", fw->gear_reqs[i].id,
+				   fw->gear_reqs[i].gear);
+	spin_unlock_irqrestore(&fw->gear_req_lock, flags);
+	seq_putc(s, '\n');
+	for (i = 0; i < ARRAY_SIZE(pmu_regs); i++)
+		regmap_read(abox->pmu, pmu_regs[i], &pmu[i]);
+	seq_printf(s, "pmu: cpu_cfg(0x415c) %#x cpu_status(0x4160) %#x cpu_option(0x4164) %#x cpu_standby(0x3804) %#x pad_ret(0x4170) %#x gpio_mode(0x1424) %#x\n",
+		   pmu[0], pmu[1], pmu[2], pmu[3], pmu[4], pmu[5]);
+	seq_printf(s, "aud block: %s, %u power cycles (aud_power_cycle %s)%s\n",
+		   abox->aud_dead ? "OFF, did not come back" : "on",
+		   abox->aud_cycles, aud_power_cycle ? "on" : "off",
+		   fw->aud_used ? ", Calliope has run since it powered up" : "");
+	/* nothing of the block read while it is off */
+	if (abox->aud_dead)
+		goto log;
 	hz = abox_fw_cpu_rate(abox, &exact);
 	seq_printf(s, "cpu clock: %lu Hz%s (PLL_AUD %lu Hz; CMU_AUD 0x100 %#x 0x1000 %#x 0x1014 %#x 0x1820 %#x)\n",
 		   hz, exact ? "" : " (inexact)", abox_pll_aud_rate(fw->cmu),
@@ -2388,18 +3329,17 @@ static int abox_fw_show(struct seq_file *s, void *unused)
 		   readl(fw->cmu + CMU_MUX_HCHGEN_CLK_AUD_CPU),
 		   readl(fw->cmu + CMU_DIV_CLK_AUD_PLL));
 	seq_printf(s, "calliope pc: %#010x\n", readl(abox->sfr + ABOX_CPU_PC));
-	seq_printf(s, "sysmmu: %s, %u faults (last at page %#lx, %s)\n",
+	seq_printf(s, "sysmmu: %s (MMU_CTRL %#x), %s, %u faults (last at page %#lx, %s)\n",
+		   abox->attached ? "own domain" : "identity (bypass)",
+		   readl(abox->sysmmu_ctrl + SYSMMU_MMU_CTRL),
 		   pm_runtime_status_suspended(abox->sysmmu) ? "suspended" : "active",
 		   atomic_read(&fw->faults), READ_ONCE(fw->fault_page),
 		   READ_ONCE(fw->fault_flags) & IOMMU_FAULT_WRITE ? "write" : "read");
-	for (i = 0; i < ARRAY_SIZE(pmu_regs); i++)
-		regmap_read(abox->pmu, pmu_regs[i], &pmu[i]);
-	seq_printf(s, "pmu: cpu_cfg(0x415c) %#x cpu_status(0x4160) %#x cpu_option(0x4164) %#x cpu_standby(0x3804) %#x pad_ret(0x4170) %#x gpio_mode(0x1424) %#x\n",
-		   pmu[0], pmu[1], pmu[2], pmu[3], pmu[4], pmu[5]);
 	seq_printf(s, "sfr: syspower_ctrl %#x status %#x\n",
 		   readl(abox->sfr + ABOX_SYSPOWER_CTRL),
 		   readl(abox->sfr + ABOX_SYSPOWER_STATUS));
 
+log:
 	spin_lock_irqsave(&fw->rx_lock, flags);
 	memcpy(log, fw->rx_log, sizeof(log));
 	head = fw->rx_head;
@@ -2445,6 +3385,7 @@ static ssize_t abox_fw_write(struct file *file, const char __user *ubuf,
 		if (fw->state != ABOX_FW_OFF)
 			abox_fw_stop(abox);
 	} else if (sysfs_streq(buf, "gear")) {
+		abox_fw_gear_apply(abox);
 		ret = abox_fw_tell_gear(abox);
 	} else {
 		mutex_unlock(&fw->lock);
@@ -2525,14 +3466,15 @@ static int abox_fw_resources(struct abox *abox, struct platform_device *pdev)
 
 /*
  * Without iommus: nothing (direct mode, physical addresses, as before).
- * With iommus: SysMMU_AUD kept powered; with the "firmware" memory-region
- * the driver's own domain (else the DMA API's default one); with all the
- * firmware resources also firmware mode.
+ * With iommus: SysMMU_AUD kept powered, media in the A-Box's default domain;
+ * with the "firmware" memory-region and all the firmware resources also
+ * firmware mode and the driver's own domain for it.
  */
 static int abox_fw_probe(struct abox *abox, struct platform_device *pdev)
 {
 	struct device *dev = abox->dev;
 	struct abox_fw *fw = &abox->fw;
+	struct iommu_domain *def;
 	struct resource rmem;
 	int ret;
 
@@ -2541,6 +3483,8 @@ static int abox_fw_probe(struct abox *abox, struct platform_device *pdev)
 	spin_lock_init(&fw->rx_lock);
 	init_completion(&fw->boot_done);
 	INIT_WORK(&fw->gear_work, abox_fw_gear_work);
+	mutex_init(&fw->gear_lock);
+	spin_lock_init(&fw->gear_req_lock);
 
 	if (!device_iommu_mapped(dev))
 		return 0;
@@ -2549,23 +3493,48 @@ static int abox_fw_probe(struct abox *abox, struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/* media: the identity (bypass), or else the DMA API's translation */
+	def = iommu_get_domain_for_dev(dev);
+	if (def && def->type != IOMMU_DOMAIN_IDENTITY)
+		dev_warn(dev, "SysMMU_AUD translates media (no samsung,iommu-identity-default)\n");
+
 	ret = abox_rmem_window(dev, "firmware", 0, abox_rmem_used(), &rmem);
 	if (ret) {
-		dev_warn(dev, "no firmware memory-region (%d): SysMMU_AUD in its DMA API domain, no firmware mode\n",
+		dev_warn(dev, "no firmware memory-region (%d): no firmware mode\n",
 			 ret);
 		return 0;
 	}
 
 	ret = abox_fw_resources(abox, pdev);
-	if (ret)
+	if (ret) {
 		dev_warn(dev, "firmware mode off: %d\n", ret);
-	fw->available = !ret;
+		return 0;
+	}
 
-	ret = abox_domain_setup(abox, &rmem, fw->available);
+	ret = abox_domain_setup(abox, &rmem);
 	if (ret)
 		return ret;
-	if (!fw->available)
-		return 0;
+
+	/* Calliope's clock, the APM's DVFS domain (s9p-acpm's clkdev) */
+	fw->aud_clk = devm_clk_get_optional(dev, "dvfs_aud");
+	if (IS_ERR(fw->aud_clk))
+		return dev_err_probe(dev, PTR_ERR(fw->aud_clk), "dvfs_aud\n");
+	if (!fw->aud_clk)
+		dev_warn(dev, "no dvfs_aud clock: Calliope's gears are not set, only told CMU_AUD's rate\n");
+
+	/* the pins' two states, written again around an AUD power cycle */
+	abox->pinctrl = devm_pinctrl_get(dev);
+	if (!IS_ERR(abox->pinctrl)) {
+		struct pinctrl_state *def, *sleep;
+
+		def = pinctrl_lookup_state(abox->pinctrl, PINCTRL_STATE_DEFAULT);
+		sleep = pinctrl_lookup_state(abox->pinctrl, PINCTRL_STATE_SLEEP);
+		if (!IS_ERR(def) && !IS_ERR(sleep)) {
+			abox->pins_default = def;
+			abox->pins_sleep = sleep;
+		}
+	}
+	fw->available = true;
 
 	ret = devm_add_action_or_reset(dev, abox_fw_teardown, abox);
 	if (ret)
@@ -2590,33 +3559,9 @@ static int abox_prepare(struct device *dev)
 	return 0;
 }
 
-/*
- * SysMMU_AUD is force-suspended (bypass) after this: a DMA still running on
- * an IOVA would then reach that address in RAM. The card normally stops the
- * streams first; if it has not, no sleep.
- */
-static int abox_suspend(struct device *dev)
-{
-	struct abox *abox = dev_get_drvdata(dev);
-	int i;
-
-	if (!abox->domain)
-		return 0;
-	for (i = 0; i < ARRAY_SIZE(abox_bufs); i++) {
-		struct abox_dma *dma = abox_buf_dma(abox, i);
-
-		if (readl(dma->base + DMA_CTRL0) & DMA_CTRL0_ENABLE) {
-			dev_err(dev, "%cDMA%u still runs: no system sleep\n",
-				dma->capture ? 'W' : 'R', dma->id);
-			return -EBUSY;
-		}
-	}
-	return 0;
-}
-
+/* the domain is attached only while Calliope is not off: no sleep then */
 static const struct dev_pm_ops abox_pm_ops = {
 	.prepare = abox_prepare,
-	.suspend = abox_suspend,
 };
 
 /* ---- probe -------------------------------------------------------------- */
@@ -2650,6 +3595,7 @@ static int abox_probe(struct platform_device *pdev)
 		abox->sysreg = devm_ioremap_resource(dev, res);
 		if (IS_ERR(abox->sysreg))
 			return PTR_ERR(abox->sysreg);
+		abox->sysreg_phys = res->start;
 	}
 
 	if (of_property_read_bool(dev->of_node, "samsung,cmu-bringup")) {
@@ -2755,9 +3701,7 @@ static int abox_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	return devm_snd_soc_register_component(dev, abox->domain ?
-					       &abox_component_fixed :
-					       &abox_component, abox_dais,
+	return devm_snd_soc_register_component(dev, &abox_component, abox_dais,
 					       ARRAY_SIZE(abox_dais));
 }
 

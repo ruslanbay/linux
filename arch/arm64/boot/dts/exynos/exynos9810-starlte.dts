@@ -2322,15 +2322,18 @@
 
 	/*
 	 * The A-Box. Without iommus/memory-region the driver runs it without
-	 * firmware ("direct" mode), as before. With them it puts the A-Box
-	 * behind its own SysMMU_AUD domain at the stock IOVAs and can boot
-	 * the Calliope firmware from debugfs (bring-up bindings):
+	 * firmware ("direct" mode), as before. With them it can boot the
+	 * Calliope firmware from debugfs, putting the A-Box behind its own
+	 * SysMMU_AUD domain at the stock IOVAs for as long as Calliope runs
+	 * (bring-up bindings):
 	 *
 	 * reg "sram", "gicd", "gicc": the A-Box SRAM (firmware, and the IPC
 	 *	mailbox at +0x30000) and the A-Box's own GIC (stock abox_gic;
 	 *	GICC_DIR is at +0x1000, hence the size).
 	 * interrupts: the A-Box GIC's line to the AP (stock abox_gic SPI 0x4c).
-	 * iommus: SysMMU_AUD.
+	 * iommus: SysMMU_AUD. samsung,iommu-identity-default: bypassed
+	 *	otherwise, media included (under translation media played
+	 *	with static: stock sets SysMMU_AUD's TLB and QoS up for it).
 	 * memory-region "firmware": abox_rmem, Calliope's DRAM (18 MiB at
 	 *	+0), its IVA (512 KiB at +0x1200000) and the DMA buffers after
 	 *	it. "cp": the CP carve-out, holding VSS and its parameters.
@@ -2340,6 +2343,9 @@
 	 *	stock shm_get_vparam_base() (cp_size + vss_size + ipc_size
 	 *	0x500000 + zmb_size 0xb00000) and the memory map's "VPA" entry.
 	 * The CP loads and owns both windows: the driver only maps them.
+	 * pinctrl "sleep": stock's idle pins (its UAIF nodes' "sleep"), which
+	 *	the driver selects while it powers the AUD block off and on
+	 *	(aud_power_cycle), so that "default" is written again after it.
 	 */
 	abox: audio-controller@17c50000 {
 		compatible = "samsung,exynos9810-abox";
@@ -2348,31 +2354,50 @@
 		      <0x17cf1000 0x1000>, <0x17cf2000 0x1004>;
 		reg-names = "sfr", "sysreg", "cmu", "sram", "gicd", "gicc";
 		interrupts = <GIC_SPI 76 IRQ_TYPE_LEVEL_HIGH>;
-		/*
-		 * No iommus, memory-region or firmware windows for now: behind the
-		 * translating SysMMU the media DMA comes out as static (4i10,
-		 * 12-25), so the A-Box stays on its direct path and the Calliope
-		 * (voice) firmware mode is off until the paging domain is attached
-		 * only around a Calliope boot.
-		 */
+		iommus = <&sysmmu_aud>;
+		samsung,iommu-identity-default;
+		memory-region = <&abox_rmem>, <&modem_if>;
+		memory-region-names = "firmware", "cp";
+		samsung,vss-window = <0x7900000 0x700000>;
+		samsung,vparam-window = <0x9000000 0x200000>;
 		#sound-dai-cells = <1>;
 		samsung,pmu-syscon = <&pmu_system_controller>;
 		/* no CMU_AUD clock driver yet: the A-Box driver sets PLL_AUD up */
 		samsung,cmu-bringup;
-		pinctrl-names = "default";
+		pinctrl-names = "default", "sleep";
 		pinctrl-0 = <&aud_i2s1_bus>, <&aud_i2s0_bus>, <&aud_codec_mclk>;
+		pinctrl-1 = <&aud_i2s1_idle>, <&aud_i2s0_idle>,
+			    <&aud_codec_mclk_idle>;
 	};
 };
 
 /*
- * Pin groups for the audio (the stock DT's aud-*-bus and spi2-* values). The
- * A-Box takes the I2S0/I2S1 buses and the codec's master clock; the others
- * are still unused.
+ * Pin groups for the audio (the stock DT's aud-*-bus, aud-*-idle and spi2-*
+ * values). The A-Box takes the I2S0/I2S1 buses and the codec's master clock;
+ * the others are still unused.
  */
 &pinctrl_aud {
 	aud_codec_mclk: aud-codec-mclk-pins {
 		samsung,pins = "gpb0-0";
 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+
+	aud_codec_mclk_idle: aud-codec-mclk-idle-pins {
+		samsung,pins = "gpb0-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+
+	aud_i2s0_idle: aud-i2s0-idle-pins {
+		samsung,pins = "gpb0-1", "gpb0-2", "gpb0-3", "gpb0-4";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+
+	aud_i2s1_idle: aud-i2s1-idle-pins {
+		samsung,pins = "gpb1-0", "gpb1-1", "gpb1-2", "gpb1-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
 		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
 	};
 

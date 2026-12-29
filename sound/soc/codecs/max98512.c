@@ -8,6 +8,11 @@
 // ("Input"), and runs as a loudspeaker or as an earpiece ("Mode": the
 // receiver setting of Samsung's driver, without dynamic element matching).
 //
+// The two modes keep their own levels. "Digital Volume" and "Speaker
+// Volume" are the loudspeaker's. As an earpiece, at the ear in a call, the
+// chip plays at "Receiver Volume" with the analogue gain held at +3 dB, and
+// never louder than Samsung's handset call level; see MAX98512_RCV_*.
+//
 // Registers and set-up values are those of Samsung's GPL driver
 // (sound/soc/codecs/max98512.c in the Galaxy S9 kernels), with what was
 // learned on this phone:
@@ -48,8 +53,23 @@
 #define MAX98512_VOL_DEFAULT		0x30	/* -4 dB */
 #define MAX98512_GAIN_DEFAULT		1	/* +3 dB */
 
+/*
+ * Receiver mode. Samsung's handset calls (mixer_gains_r08.xml,
+ * gain-incall_nb-handset) set "SPK Analog Left Gain" 3dB (SPK_GAIN 1) and
+ * "Rcv Digital Gain" 32, which its driver writes to AMP_VOL in receiver
+ * mode (__max98512_spk_enable, MAX98512_OSM_RCV_L): -16 + 32 * 0.25 = -8 dB
+ * digital, +3 dB analogue, -5 dB in all. Here the analogue gain stays at
+ * +3 dB, the digital one starts 7 dB below, at -15 dB (-12 dB in all), and
+ * tops out at Samsung's -8 dB.
+ */
+#define MAX98512_RCV_GAIN		1	/* +3 dB */
+#define MAX98512_RCV_VOL_MAX		0x20	/* -8 dB */
+#define MAX98512_RCV_VOL_DEFAULT	0x04	/* -15 dB */
+
 enum { MAX98512_IN_LEFT, MAX98512_IN_RIGHT, MAX98512_IN_MONO };
 enum { MAX98512_MODE_SPEAKER, MAX98512_MODE_RECEIVER };
+/* the levels, by the "register" of their controls */
+enum { MAX98512_LEVEL_VOL, MAX98512_LEVEL_GAIN, MAX98512_LEVEL_RCV_VOL };
 
 struct max98512_priv {
 	struct i2c_client *i2c;
@@ -57,6 +77,9 @@ struct max98512_priv {
 	bool rev_b;
 	unsigned int input;
 	unsigned int mode;
+	unsigned int vol;		/* the loudspeaker's AMP_VOL */
+	unsigned int gain;		/* the loudspeaker's SPK_GAIN */
+	unsigned int rcv_vol;		/* the earpiece's AMP_VOL */
 };
 
 /* ---- register access ---------------------------------------------------- */
@@ -191,13 +214,84 @@ static int max98512_apply_input(struct max98512_priv *max98512)
 				   max98512_inputs[i].mix_b);
 }
 
+/* the levels of the mode the chip is in */
+static int max98512_apply_levels(struct max98512_priv *max98512)
+{
+	bool rcv = max98512->mode == MAX98512_MODE_RECEIVER;
+	int ret;
+
+	ret = regmap_update_bits(max98512->regmap, MAX98512_R0035_AMP_VOL_CTRL,
+				 MAX98512_AMP_VOL_MASK,
+				 rcv ? min(max98512->rcv_vol, MAX98512_RCV_VOL_MAX) :
+				       min(max98512->vol, MAX98512_VOL_MAX));
+	return ret ?: regmap_update_bits(max98512->regmap,
+					 MAX98512_R003A_SPK_GAIN,
+					 MAX98512_SPK_PCM_GAIN_MASK,
+					 rcv ? MAX98512_RCV_GAIN :
+					       min(max98512->gain, MAX98512_GAIN_MAX));
+}
+
+/* into receiver mode at the lower levels first, out of it before raising them */
 static int max98512_apply_mode(struct max98512_priv *max98512)
 {
-	unsigned int dem = max98512->mode == MAX98512_MODE_RECEIVER ?
-			   MAX98512_DEM_OFF_TRIM : MAX98512_DEM_EN;
+	bool rcv = max98512->mode == MAX98512_MODE_RECEIVER;
+	int ret = 0;
 
-	return regmap_update_bits(max98512->regmap, MAX98512_R0038_AMP_EN,
-				  MAX98512_DEM_EN | MAX98512_DEM_OFF_TRIM, dem);
+	if (rcv)
+		ret = max98512_apply_levels(max98512);
+	ret = ret ?: regmap_update_bits(max98512->regmap, MAX98512_R0038_AMP_EN,
+					MAX98512_DEM_EN | MAX98512_DEM_OFF_TRIM,
+					rcv ? MAX98512_DEM_OFF_TRIM :
+					      MAX98512_DEM_EN);
+	if (!rcv)
+		ret = ret ?: max98512_apply_levels(max98512);
+	return ret;
+}
+
+static unsigned int *max98512_level(struct max98512_priv *max98512,
+				    unsigned int which)
+{
+	switch (which) {
+	case MAX98512_LEVEL_VOL:
+		return &max98512->vol;
+	case MAX98512_LEVEL_GAIN:
+		return &max98512->gain;
+	default:
+		return &max98512->rcv_vol;
+	}
+}
+
+static int max98512_level_get(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct max98512_priv *max98512 = snd_soc_component_get_drvdata(component);
+	struct soc_mixer_control *mc =
+		(struct soc_mixer_control *)kcontrol->private_value;
+
+	ucontrol->value.integer.value[0] = *max98512_level(max98512, mc->reg);
+	return 0;
+}
+
+/* stored for its mode, written to the chip only in that mode */
+static int max98512_level_put(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct max98512_priv *max98512 = snd_soc_component_get_drvdata(component);
+	struct soc_mixer_control *mc =
+		(struct soc_mixer_control *)kcontrol->private_value;
+	unsigned int *level = max98512_level(max98512, mc->reg);
+	long val = ucontrol->value.integer.value[0];
+	int ret;
+
+	if (val < 0 || val > mc->max)
+		return -EINVAL;
+	if (val == *level)
+		return 0;
+	*level = val;
+	ret = max98512_apply_levels(max98512);
+	return ret ?: 1;
 }
 
 static const char * const max98512_input_text[] = { "Left", "Right", "Mono" };
@@ -266,10 +360,15 @@ static DECLARE_TLV_DB_SCALE(max98512_digital_tlv, -1600, 25, 0);
 static DECLARE_TLV_DB_SCALE(max98512_spk_tlv, 0, 300, 0);
 
 static const struct snd_kcontrol_new max98512_controls[] = {
-	SOC_SINGLE_TLV("Digital Volume", MAX98512_R0035_AMP_VOL_CTRL, 0,
-		       MAX98512_VOL_MAX, 0, max98512_digital_tlv),
-	SOC_SINGLE_TLV("Speaker Volume", MAX98512_R003A_SPK_GAIN, 0,
-		       MAX98512_GAIN_MAX, 0, max98512_spk_tlv),
+	SOC_SINGLE_EXT_TLV("Digital Volume", MAX98512_LEVEL_VOL, 0,
+			   MAX98512_VOL_MAX, 0, max98512_level_get,
+			   max98512_level_put, max98512_digital_tlv),
+	SOC_SINGLE_EXT_TLV("Speaker Volume", MAX98512_LEVEL_GAIN, 0,
+			   MAX98512_GAIN_MAX, 0, max98512_level_get,
+			   max98512_level_put, max98512_spk_tlv),
+	SOC_SINGLE_EXT_TLV("Receiver Volume", MAX98512_LEVEL_RCV_VOL, 0,
+			   MAX98512_RCV_VOL_MAX, 0, max98512_level_get,
+			   max98512_level_put, max98512_digital_tlv),
 	SOC_SINGLE("DC Blocker Switch", MAX98512_R0036_AMP_DSP_CFG, 0, 1, 0),
 	SOC_ENUM_EXT("Input", max98512_input_enum,
 		     max98512_input_get, max98512_input_put),
@@ -478,8 +577,7 @@ static const struct reg_sequence max98512_init_seq[] = {
 	{ MAX98512_R0022_PCM_CLK_SETUP, 0x02 },
 	{ MAX98512_R0023_PCM_SR_SETUP1, 0x08 },
 	{ MAX98512_R0024_PCM_SR_SETUP2, 0x88 },
-	{ MAX98512_R0035_AMP_VOL_CTRL, MAX98512_VOL_DEFAULT },
-	{ MAX98512_R003A_SPK_GAIN, MAX98512_GAIN_DEFAULT },
+	/* AMP_VOL and SPK_GAIN: max98512_apply_mode() */
 	/* DC blockers on the output and on the measurement */
 	{ MAX98512_R0036_AMP_DSP_CFG, 0x01 },
 	{ MAX98512_R003D_MEAS_DSP_CFG, 0xf7 },
@@ -578,6 +676,9 @@ static int max98512_i2c_probe(struct i2c_client *i2c)
 		return -ENOMEM;
 	max98512->i2c = i2c;
 	max98512->input = MAX98512_IN_MONO;
+	max98512->vol = MAX98512_VOL_DEFAULT;
+	max98512->gain = MAX98512_GAIN_DEFAULT;
+	max98512->rcv_vol = MAX98512_RCV_VOL_DEFAULT;
 	if (!device_property_read_u32(dev, "maxim,input", &val) &&
 	    val < ARRAY_SIZE(max98512_input_text))
 		max98512->input = val;

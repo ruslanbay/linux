@@ -22,10 +22,11 @@
  * exynos_acpm_set_rate() (cal-if/acpm_dvfs.c) sends { domain | seq << 16,
  * rate in kHz, FREQ_REQ, 0 } and waits for the reply. The CPU clusters and
  * the GPU are switched by the AP itself in this port, so the channel only
- * serves the domains that only the APM can switch: so far "cam", the
- * camera receivers' ISPPRE bus, as a clock the two CSIS receivers look up
- * by name. Both channels share s9p_acpm_lock, so the AP never has more
- * than one ACPM transaction in flight.
+ * serves the domains that only the APM can switch: "cam", the camera
+ * receivers' ISPPRE bus, as a clock the two CSIS receivers look up by name,
+ * and "aud", the A-Box's Calliope DSP clock, which the A-Box driver sets for
+ * the DSP's gear requests. Both channels share s9p_acpm_lock, so the AP
+ * never has more than one ACPM transaction in flight.
  */
 #include <linux/clk-provider.h>
 #include <linux/clkdev.h>
@@ -456,27 +457,63 @@ static int s9p_find_fvmap(u32 *fvmap)
 }
 
 /*
- * The "cam" domain (dvfs_cam, 7) switches the ISPPRE bus, which the CSIS
- * receivers' DMA runs on: its members must include CMU_TOP's ISPPRE bus
- * mux (0x1094) before it is offered.
+ * The domains offered, by their index in stock's acpm_dvfs_id
+ * (cal-if/exynos9810/acpm_dvfs_exynos9810.h), each only once its fvmap
+ * entry looks like the one meant:
+ *
+ * "cam" (dvfs_cam, 7) switches the ISPPRE bus, which the CSIS receivers'
+ * DMA runs on: its members must include CMU_TOP's ISPPRE bus mux (0x1094).
+ *
+ * "aud" (dvfs_aud, 9; stock DT devfreq_aud dfs_id 0xb040009) is the clock
+ * of the A-Box's Calliope DSP, which the APM sets and the CMU_AUD dividers
+ * do not show: its top level must be stock's 1180000 kHz (devfreq_aud
+ * freq_info, and the first of the A-Box's pm_qos_aud levels 1180000,
+ * 800000, 590000, 394000). Its members are logged. It is looked up by its
+ * connection id alone, "dvfs_aud": clkdev keeps a device name to 23
+ * characters (clkdev.c MAX_DEV_ID) and quietly makes a longer one's lookup
+ * one that never matches, and the A-Box is "17c50000.audio-controller".
  */
 #define DVFS_DOM_CAM		7
+#define DVFS_DOM_AUD		9
 #define CMU_TOP_MUX_ISPPRE_BUS	0x1094
+#define DVFS_AUD_TOP_KHZ	1180000
+
+struct s9p_dvfs_desc {
+	u32 domain;
+	const char *name, *con_id;
+	const char * const *users;	/* none: any device, by con_id */
+	unsigned int n_users;
+	u16 member;			/* a register that has to be a member */
+	u32 top_khz;			/* the highest level it has to have */
+};
 
 static const char * const s9p_dvfs_cam_users[] = {
 	"16230000.csis", "16240000.csis", "16250000.csis", "16260000.csis",
 };
 
-static int s9p_dvfs_register_cam(u32 fvmap)
+static const struct s9p_dvfs_desc s9p_dvfs_domains[] = {
+	{
+		.domain = DVFS_DOM_CAM, .name = "dvfs_cam", .con_id = "cam",
+		.users = s9p_dvfs_cam_users,
+		.n_users = ARRAY_SIZE(s9p_dvfs_cam_users),
+		.member = CMU_TOP_MUX_ISPPRE_BUS,
+	}, {
+		/* for exynos9810-abox */
+		.domain = DVFS_DOM_AUD, .name = "dvfs_aud", .con_id = "dvfs_aud",
+		.top_khz = DVFS_AUD_TOP_KHZ,
+	},
+};
+
+static int s9p_dvfs_register(u32 fvmap, const struct s9p_dvfs_desc *desc)
 {
-	u32 h = fvmap + DVFS_DOM_CAM * FV_HEADER_SIZE, w0, w4, w5;
+	u32 h = fvmap + desc->domain * FV_HEADER_SIZE, w0, w4, w5;
 	unsigned int nlv, nmem, omem, orv, i;
 	struct clk_init_data init = {
-		.name = "dvfs_cam",
+		.name = desc->name,
 		.ops = &s9p_dvfs_clk_ops,
 	};
 	struct s9p_dvfs_clk *d;
-	bool isppre = false;
+	bool member = !desc->member;
 	int ret;
 
 	if (h + FV_HEADER_SIZE > SRAM_SIZE)
@@ -488,7 +525,7 @@ static int s9p_dvfs_register_cam(u32 fvmap)
 	nmem = (w0 >> 16) & 0xff;
 	omem = w4 >> 16;
 	orv = w5 & 0xffff;
-	if ((w0 & 0xff) != DVFS_DOM_CAM || nlv < 2 || nlv > FV_MAX_LEVELS ||
+	if ((w0 & 0xff) != desc->domain || nlv < 2 || nlv > FV_MAX_LEVELS ||
 	    !nmem || nmem > FV_MAX_MEMBERS ||
 	    fvmap + orv + 8 * nlv > SRAM_SIZE ||
 	    fvmap + omem + 2 * nmem + 4 > SRAM_SIZE)
@@ -497,16 +534,21 @@ static int s9p_dvfs_register_cam(u32 fvmap)
 		u32 off = fvmap + omem + 2 * i;
 		u16 m = sram_read(off & ~3u) >> ((off & 2) * 8);
 
-		if (m == CMU_TOP_MUX_ISPPRE_BUS)
-			isppre = true;
+		if (m == desc->member)
+			member = true;
+		if (!desc->member)
+			pr_info("s9p-acpm: %s member %u: %#06x\n", desc->name,
+				i, m);
 	}
-	if (!isppre)
+	if (!member)
+		return -ENODEV;
+	if (desc->top_khz && sram_read(fvmap + orv) != desc->top_khz)
 		return -ENODEV;
 
 	d = kzalloc(sizeof(*d), GFP_KERNEL);
 	if (!d)
 		return -ENOMEM;
-	d->domain = DVFS_DOM_CAM;
+	d->domain = desc->domain;
 	d->n_levels = nlv;
 	/* the fvmap lists the levels highest first */
 	for (i = 0; i < nlv; i++) {
@@ -518,8 +560,8 @@ static int s9p_dvfs_register_cam(u32 fvmap)
 			return -EINVAL;
 		}
 		d->khz[nlv - 1 - i] = khz;
-		pr_info("s9p-acpm: dvfs_cam level %u: %u kHz at %u uV\n",
-			i, khz, uv);
+		pr_info("s9p-acpm: %s level %u: %u kHz at %u uV\n",
+			desc->name, i, khz, uv);
 	}
 
 	d->hw.init = &init;
@@ -528,9 +570,11 @@ static int s9p_dvfs_register_cam(u32 fvmap)
 		kfree(d);
 		return ret;
 	}
-	for (i = 0; i < ARRAY_SIZE(s9p_dvfs_cam_users); i++) {
-		ret = clk_hw_register_clkdev(&d->hw, "cam",
-					     s9p_dvfs_cam_users[i]);
+	if (!desc->n_users)
+		return clk_hw_register_clkdev(&d->hw, desc->con_id, NULL);
+	for (i = 0; i < desc->n_users; i++) {
+		ret = clk_hw_register_clkdev(&d->hw, desc->con_id,
+					     desc->users[i]);
 		if (ret)
 			return ret;
 	}
@@ -539,6 +583,7 @@ static int s9p_dvfs_register_cam(u32 fvmap)
 
 static void s9p_dvfs_init(void)
 {
+	unsigned int i;
 	u32 fvmap;
 	int ret;
 
@@ -550,11 +595,15 @@ static void s9p_dvfs_init(void)
 		return;
 	}
 	ret = s9p_find_fvmap(&fvmap);
-	if (!ret)
-		ret = s9p_dvfs_register_cam(fvmap);
 	if (ret) {
-		pr_info("s9p-acpm: no dvfs_cam clock: %d\n", ret);
+		pr_info("s9p-acpm: no fvmap: %d\n", ret);
 		return;
+	}
+	for (i = 0; i < ARRAY_SIZE(s9p_dvfs_domains); i++) {
+		ret = s9p_dvfs_register(fvmap, &s9p_dvfs_domains[i]);
+		if (ret)
+			pr_info("s9p-acpm: no %s clock: %d\n",
+				s9p_dvfs_domains[i].name, ret);
 	}
 	pr_info("s9p-acpm: DVFS channel %d: q_len=%u elem=%u, fvmap@%08x\n",
 		DVFS_CHANNEL, dvfs_ch.q_len, dvfs_ch.q_elem_size, fvmap);
