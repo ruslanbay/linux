@@ -25,12 +25,22 @@ the kernel configuration and the root file system settings (see `mobian/` below)
 Releases
 ========
 
-VibeOS 0.3.1 (vibeos-0.3.1-starlte.zip): its boot image is built from tag `s9-0.3.1`, the kernel code of stage
-4i12o with the release's initramfs, configuration and boot image tools in `mobian/release-0.3.1/` (see its
-README). `main` is also the source of the kernel the test phone runs (stage 4i12o, 2026-12-28).
+VibeOS 0.3.1 (vibeos-0.3.1-starlte.zip, with vibeos-device-starlte 0.3.1+2): its boot image is built from tag
+`s9-0.3.1-2`, the kernel code of stage 4i12o with Night Light and panfrost's Exynos 9810 coherency quirk, and the
+release's initramfs, configuration and boot image tools in `mobian/release-0.3.1/` (see its README). Tag
+`s9-0.3.1` is the first published zip's (0.3.1+1, stage 4i12o).
 
 New in this version
 ===================
+
+Night Light and the GPU's coherency (2026-12-28), after 4i12o:
+
+* **Night Light**, from Samsung's own tables: the panel's mDNIe in night mode, as stock's blue light filter. The
+  panel's CRTC takes GNOME's GAMMA_LUT and picks stock's nearest level (4900 K to 2500 K); a level is sent between
+  frames, and only when it changes.
+* **The GPU's coherency and bus settings as stock's kbase sets them** (COHERENCY_ENABLE to none, L2_MMU_CONFIG's
+  external read and write limits off), after every reset and power-up. The short bursts of doubled or torn
+  pictures while scrolling are still being worked on.
 
 Stage 4i12o (2026-12-28), after 4i12 (2026-12-26):
 
@@ -70,6 +80,7 @@ Features
 | Part | State | Notes |
 | --- | --- | --- |
 | Display | works | the 1440x2960 S6E3HA8 AMOLED at FHD+ by default: 1080x2220, scaled up by the panel itself as stock's "Screen resolution" (`s9p_decon.fhd=0` keeps 1440x2960). Up to 60 flips a second, the brightness as a backlight device |
+| Night Light | works | the panel's own night mode (its mDNIe, Samsung's tables), set from GNOME's Night Light: seven of stock's levels, 4900 K to 2500 K |
 | Touchscreen | works | S6SY761 |
 | GPU | works | Mali-G72 MP18 through Panfrost: OpenGL 3.1 and OpenGL ES 3.1 (Mesa), 260 to 572 MHz. Mesa's AFBC is off (`mobian/rootfs/etc/environment`). No Vulkan. An occasional job fault in the launcher and the terminal |
 | CPUs | works | all eight cores at stock speed: four Cortex-A55s up to 1794 MHz and four Mongoose M3s up to 2704 MHz under stock's busy-core limit (2704 MHz with one busy core, 2314 with two, 1794 with three or four), from the APM firmware's own table. CPU hotplug |
