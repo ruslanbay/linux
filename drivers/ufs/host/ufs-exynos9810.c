@@ -29,6 +29,7 @@
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/suspend.h>
 #include <linux/regulator/consumer.h>
 
 #include <ufs/ufshcd.h>
@@ -715,6 +716,15 @@ static int exynos_ufs_init(struct ufs_hba *hba)
 	struct exynos9810_ufs *ufs;
 	int ret;
 
+	/*
+	 * A Hibern8 exit fails on this SoC after a suspend that entered it
+	 * (seen at pm_test "devices" with the core's default level 3): keep the
+	 * device and the link active through runtime and system PM. The core's
+	 * level-0 system suspend is then skipped altogether (see the pm ops).
+	 */
+	hba->rpm_lvl = UFS_PM_LVL_0;
+	hba->spm_lvl = UFS_PM_LVL_0;
+
 	ufs = devm_kzalloc(hba->dev, sizeof(*ufs), GFP_KERNEL);
 	if (!ufs)
 		return -ENOMEM;
@@ -1237,12 +1247,44 @@ static int exynos9810_ufs_system_resume(struct device *dev)
 	return ufshcd_system_resume(dev);
 }
 
+/*
+ * A sleep through firmware (the SoC's own, "mem": pm_suspend_via_firmware())
+ * may power the host's block down, so level 0 cannot hold there: for it the
+ * level is raised to 5, the link off and the device powered down and reset,
+ * which comes back through a full reset and link start-up (the Hibern8 levels
+ * do not: their Hibern8 exit fails on this SoC), and put back afterwards.
+ * Set in prepare, before the device's well-known LUN suspends.
+ */
+static bool exynos9810_ufs_mem_lvl;
+
+static int exynos9810_ufs_prepare(struct device *dev)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+
+	if (pm_suspend_via_firmware() && hba->spm_lvl == UFS_PM_LVL_0) {
+		hba->spm_lvl = UFS_PM_LVL_5;
+		exynos9810_ufs_mem_lvl = true;
+	}
+	return ufshcd_suspend_prepare(dev);
+}
+
+static void exynos9810_ufs_complete(struct device *dev)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+
+	ufshcd_resume_complete(dev);
+	if (exynos9810_ufs_mem_lvl) {
+		hba->spm_lvl = UFS_PM_LVL_0;
+		exynos9810_ufs_mem_lvl = false;
+	}
+}
+
 static const struct dev_pm_ops exynos9810_ufs_pm_ops = {
 	SET_SYSTEM_SLEEP_PM_OPS(exynos9810_ufs_system_suspend,
 				exynos9810_ufs_system_resume)
 	SET_RUNTIME_PM_OPS(ufshcd_runtime_suspend, ufshcd_runtime_resume, NULL)
-	.prepare	= ufshcd_suspend_prepare,
-	.complete	= ufshcd_resume_complete,
+	.prepare	= exynos9810_ufs_prepare,
+	.complete	= exynos9810_ufs_complete,
 };
 
 static struct platform_driver exynos9810_ufs_driver = {

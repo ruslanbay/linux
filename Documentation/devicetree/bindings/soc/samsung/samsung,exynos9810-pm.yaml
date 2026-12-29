@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/samsung/samsung,exynos9810-pm.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Exynos 9810 suspend-to-RAM (SYS_SLEEP)
+
+maintainers:
+  - pulpoff <40654959+pulpoff@users.noreply.github.com>
+
+description: |
+  The Exynos 9810's system power mode SYS_SLEEP, which Samsung's kernel uses
+  for suspend-to-RAM: the PMU's wake-up masks and power-mode hint and the
+  flexible PMU's sleep sequences around the firmware's CPU_SUSPEND call. The
+  node has no registers of its own; the blocks it uses are fixed for the SoC.
+
+properties:
+  compatible:
+    const: samsung,exynos9810-pm
+
+  samsung,wakeup-eint-banks:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description:
+      The ALIVE pin banks whose external interrupts the PMU's
+      EINT_WAKEUP_MASK lets wake the system, in the register's order, the
+      pins of the nth bank being its bits 8n to 8n + 7.
+    minItems: 1
+    maxItems: 4
+    items:
+      maxItems: 1
+
+required:
+  - compatible
+  - samsung,wakeup-eint-banks
+
+additionalProperties: false
+
+examples:
+  - |
+    system-sleep {
+        compatible = "samsung,exynos9810-pm";
+        samsung,wakeup-eint-banks = <&gpa0>, <&gpa1>, <&gpa2>, <&gpa3>;
+    };

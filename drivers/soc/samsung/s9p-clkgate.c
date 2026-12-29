@@ -34,18 +34,120 @@
  *                                       are disabled before they probe and
  *                                       those s9p,late-gate-fallbacks names
  *                                       enabled (the same device another way)
+ *
+ * A system sleep that powers the blocks down (Exynos 9810 SYS_SLEEP) takes
+ * all of this with it, the CMU gates, the SYSREG USI modes and the USI
+ * controls being outside the sleep's own save tables. So every write is
+ * kept, mapped, and s9p_clkgate_replay() does them again, in the same order,
+ * from the sleep driver's syscore resume: the gates, the set and OR lists
+ * (but the WDT1 page's entries, which its driver's own resume restores, and
+ * the clear list, the PMU's, which keeps them), the PLLs, and the late gates
+ * if their PLL and power are there again. It maps nothing and logs nothing.
  */
 #include <linux/delay.h>
+#include <linux/export.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/slab.h>
+#include <linux/soc/samsung/s9p-clkgate.h>
 
 #define CLK_GATE_MANUAL		BIT(20)
 #define CLK_GATE_CG_VAL		BIT(21)
 #define PLL_CON0_ENABLE		BIT(31)
 #define PLL_CON0_STABLE		BIT(29)
+#define PLL_CON0_MUX_SEL	BIT(4)
+
+/* left alone by the replay: its driver restores it (see the header) */
+#define S9P_WDT1_PAGE		0x10060000
+
+enum s9p_op { S9P_GATE, S9P_SET, S9P_OR, S9P_PLL };
+
+struct s9p_replay {
+	void __iomem *reg;
+	u32 val;
+	u8 op;
+};
+
+/* the writes done at boot, kept mapped for s9p_clkgate_replay() */
+static struct s9p_replay *s9p_replay;
+static unsigned int s9p_replay_n, s9p_replay_max;
+static void __iomem *s9p_late_pll, *s9p_late_power;
+static u32 s9p_late_power_bits;
+static void __iomem **s9p_late_reg;
+static unsigned int s9p_late_n;
+
+static void __init s9p_keep(u32 addr, u8 op, u32 val)
+{
+	void __iomem *reg;
+
+	if (s9p_replay_n >= s9p_replay_max)
+		return;
+	reg = ioremap(addr, 4);
+	if (!reg)
+		return;
+	s9p_replay[s9p_replay_n].reg = reg;
+	s9p_replay[s9p_replay_n].op = op;
+	s9p_replay[s9p_replay_n].val = val;
+	s9p_replay_n++;
+}
+
+static void s9p_pll_on(void __iomem *reg)
+{
+	u32 val = readl(reg);
+	int t;
+
+	if (!(val & PLL_CON0_ENABLE)) {
+		writel(val | PLL_CON0_ENABLE, reg);
+		for (t = 0; t < 5000 && !(readl(reg) & PLL_CON0_STABLE); t++)
+			udelay(1);
+		val = readl(reg);
+	}
+	if ((val & PLL_CON0_STABLE) && !(val & PLL_CON0_MUX_SEL))
+		writel(val | PLL_CON0_MUX_SEL, reg);
+}
+
+/*
+ * The boot's writes again, after a sleep that powered their blocks down: from
+ * the sleep driver's syscore resume (interrupts off, one core), once its exit
+ * sequence has run.
+ */
+void s9p_clkgate_replay(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < s9p_replay_n; i++) {
+		struct s9p_replay *r = &s9p_replay[i];
+
+		switch (r->op) {
+		case S9P_GATE:
+			writel(readl(r->reg) | CLK_GATE_MANUAL | CLK_GATE_CG_VAL,
+			       r->reg);
+			break;
+		case S9P_SET:
+			writel(r->val, r->reg);
+			udelay(1);
+			break;
+		case S9P_OR:
+			writel(readl(r->reg) | r->val, r->reg);
+			break;
+		case S9P_PLL:
+			s9p_pll_on(r->reg);
+			break;
+		}
+	}
+	if (!s9p_late_n ||
+	    (readl(s9p_late_pll) & (PLL_CON0_ENABLE | PLL_CON0_STABLE)) !=
+	    (PLL_CON0_ENABLE | PLL_CON0_STABLE) ||
+	    (s9p_late_power &&
+	     (readl(s9p_late_power) & s9p_late_power_bits) != s9p_late_power_bits))
+		return;
+	for (i = 0; i < s9p_late_n; i++)
+		writel(readl(s9p_late_reg[i]) | CLK_GATE_MANUAL | CLK_GATE_CG_VAL,
+		       s9p_late_reg[i]);
+}
+EXPORT_SYMBOL_GPL(s9p_clkgate_replay);
 
 static void __init s9p_open_gate(u32 addr)
 {
@@ -137,12 +239,23 @@ static void __init s9p_late_gates(struct device_node *np)
 		s9p_late_users_off(np);
 		return;
 	}
+	s9p_late_reg = kcalloc(n, sizeof(*s9p_late_reg), GFP_KERNEL);
+	s9p_late_pll = ioremap(pll, 4);
+	if (!of_property_read_u32_array(np, "s9p,late-gate-power", power, 2)) {
+		s9p_late_power = ioremap(power[0], 4);
+		s9p_late_power_bits = power[1];
+	}
 	for (i = 0; i < n; i++) {
 		u32 addr;
 
 		if (of_property_read_u32_index(np, "s9p,late-gate-registers", i, &addr))
 			break;
 		s9p_open_gate(addr);
+		if (s9p_late_reg && s9p_late_pll) {
+			s9p_late_reg[s9p_late_n] = ioremap(addr, 4);
+			if (s9p_late_reg[s9p_late_n])
+				s9p_late_n++;
+		}
 	}
 }
 
@@ -154,6 +267,14 @@ static int __init s9p_clkgate_init(void)
 	np = of_find_compatible_node(NULL, NULL, "s9p,clock-gates");
 	if (!np)
 		return 0;
+
+	s9p_replay_max = max(of_property_count_u32_elems(np, "s9p,gate-registers"), 0) +
+			 max(of_property_count_u32_elems(np, "s9p,set-registers"), 0) / 2 +
+			 max(of_property_count_u32_elems(np, "s9p,or-registers"), 0) / 2 +
+			 max(of_property_count_u32_elems(np, "s9p,pll-enable"), 0);
+	s9p_replay = kcalloc(s9p_replay_max, sizeof(*s9p_replay), GFP_KERNEL);
+	if (!s9p_replay)
+		s9p_replay_max = 0;
 
 	/* read-only and first: the state everything below inherits from TWRP */
 	n = of_property_count_u32_elems(np, "s9p,dump-registers");
@@ -177,6 +298,7 @@ static int __init s9p_clkgate_init(void)
 					       &addr))
 			break;
 		s9p_open_gate(addr);
+		s9p_keep(addr, S9P_GATE, 0);
 	}
 
 	/* <address value> pairs, written as-is: USI SW_CONF mode, USI_CON reset. */
@@ -196,6 +318,8 @@ static int __init s9p_clkgate_init(void)
 		udelay(1);
 		pr_info("s9p-clkgate: %08x = %08x (was %08x)\n", addr, val, old);
 		iounmap(reg);
+		if ((addr & ~0xfffU) != S9P_WDT1_PAGE)
+			s9p_keep(addr, S9P_SET, val);
 	}
 
 	/*
@@ -240,6 +364,7 @@ static int __init s9p_clkgate_init(void)
 		pr_info("s9p-clkgate: %08x |= %08x: %08x -> %08x\n", addr, bits,
 			val, readl(reg));
 		iounmap(reg);
+		s9p_keep(addr, S9P_OR, bits);
 	}
 
 	/*
@@ -271,6 +396,7 @@ static int __init s9p_clkgate_init(void)
 		pr_info("s9p-clkgate: pll %08x: %08x -> %08x (%s)\n", addr, old,
 			readl(reg), (readl(reg) & BIT(29)) ? "locked" : "NOT LOCKED");
 		iounmap(reg);
+		s9p_keep(addr, S9P_PLL, 0);
 	}
 
 	s9p_late_gates(np);

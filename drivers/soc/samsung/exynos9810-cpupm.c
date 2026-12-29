@@ -36,6 +36,7 @@
 #include <linux/cpumask.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/printk.h>
 #include <linux/spinlock.h>
@@ -69,12 +70,23 @@
 /* flexpmu_cal_define_exynos9810.h */
 #define CPU_INFORM_CLEAR		0
 #define CPU_INFORM_C2			1
+#define CPU_INFORM_CPD			2
 
 static void __iomem *pmu;
 static void __iomem *intr_gen;
 static void __iomem *apm_mbox;
 static DEFINE_RAW_SPINLOCK(exynos9810_cpupm_lock);
 static int exynos9810_cpupm_online_state;
+
+/*
+ * For tests only: lets the last core of a cluster go from userspace too, as
+ * system suspend does, so that the cluster-down sequence can be tried awake
+ * (echo 0 > cpu4..7/online, then echo 1 > cpu4/online). Root only, off.
+ */
+static bool cluster_down_test;
+module_param(cluster_down_test, bool, 0600);
+MODULE_PARM_DESC(cluster_down_test,
+		 "let a cluster's last core go from userspace, its cluster with it (tests; default: no)");
 
 /* stock's linear_phycpu() */
 static unsigned int exynos9810_phycpu(unsigned int cpu)
@@ -133,10 +145,20 @@ static bool exynos9810_cluster_empty(unsigned int cpu)
 	return true;
 }
 
-/* stock's cal_cluster_enable/disable (flexpmu: the mailbox bit only) */
-static void exynos9810_cluster_pmu(bool down)
+/*
+ * stock's cal_cluster_enable/disable, pmucal_cpu_cluster_enable/disable():
+ * going down, the hint CPD in the calling core's CPU_INFORM first, then
+ * clusterN_off (the mailbox bit); coming back, the hint cleared, then
+ * clusterN_on. On the cluster's last core going down, and on the first one
+ * back, before it first idles.
+ */
+static void exynos9810_cluster_pmu(unsigned int cpu, bool down)
 {
+	unsigned int n = exynos9810_phycpu(cpu);
+
 	raw_spin_lock(&exynos9810_cpupm_lock);
+	writel_relaxed(down ? CPU_INFORM_CPD : CPU_INFORM_CLEAR,
+		       pmu + PMU_CPU_INFORM(n));
 	exynos9810_rmw(apm_mbox + MAILBOX_APM2AP, MAILBOX_CLUSTER_DOWN,
 		       down ? MAILBOX_CLUSTER_DOWN : 0);
 	dsb(sy);
@@ -147,7 +169,7 @@ static void exynos9810_cluster_pmu(bool down)
 static int exynos9810_cpu_power_up(unsigned int cpu)
 {
 	if (exynos9810_cluster_empty(cpu))
-		exynos9810_cluster_pmu(false);
+		exynos9810_cluster_pmu(cpu, false);
 	exynos9810_cpu_pmu(cpu, false);
 	return 0;
 }
@@ -160,7 +182,7 @@ static int exynos9810_cpu_power_down(unsigned int cpu)
 {
 	exynos9810_cpu_pmu(cpu, true);
 	if (exynos9810_cluster_empty(cpu))
-		exynos9810_cluster_pmu(true);
+		exynos9810_cluster_pmu(cpu, true);
 	return 0;
 }
 
@@ -172,7 +194,8 @@ static int exynos9810_cpu_may_go(unsigned int cpu)
 	 * last one powers its cluster down with it (stock's cluster sequence
 	 * in power_down); from userspace the last one stays.
 	 */
-	if (cpuhp_tasks_frozen || !exynos9810_cluster_empty(cpu))
+	if (cpuhp_tasks_frozen || READ_ONCE(cluster_down_test) ||
+	    !exynos9810_cluster_empty(cpu))
 		return 0;
 	pr_info("exynos9810-cpupm: CPU%u is the last of its cluster and stays\n",
 		cpu);

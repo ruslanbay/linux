@@ -525,6 +525,19 @@
 		};
 	};
 
+	/*
+	 * Suspend-to-RAM ("deep") through Samsung's SYS_SLEEP system power
+	 * mode, with its flexpmu sequences (drivers/soc/samsung/exynos9810-pm.c,
+	 * CONFIG_EXYNOS9810_PM). Disabled until it has been tried on the phone;
+	 * enabled, it also makes "deep" the default for "mem". The banks are
+	 * the ALIVE EINTs of the PMU's EINT_WAKEUP_MASK, bits 0-31 in this
+	 * order (the power key is gpa2 4: bit 20).
+	 */
+	system-sleep {
+		compatible = "samsung,exynos9810-pm";
+		samsung,wakeup-eint-banks = <&gpa0>, <&gpa1>, <&gpa2>, <&gpa3>;
+	};
+
 	memory@80000000 {
 		device_type = "memory";
 		reg = <0x0 0x80000000 0x3c800000>,
