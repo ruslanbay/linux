@@ -656,16 +656,17 @@ static void max77705_usbc_get_charger(struct max77705_usbc *u)
 {
 	union power_supply_propval val;
 
-	if (u->charger)
-		return;
-	u->charger = power_supply_get_by_name(max77705_usbc_supplied_to[0]);
+	if (!u->charger)
+		u->charger = power_supply_get_by_name(max77705_usbc_supplied_to[0]);
 	if (!u->charger)
 		return;
-	if (!power_supply_get_property(u->charger, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val)) {
+	if (u->saved_ilim_ua < 0 &&
+	    !power_supply_get_property(u->charger, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val)) {
 		u->saved_ilim_ua = val.intval;
 		u->ilim_ua = val.intval;
 	}
-	if (!power_supply_get_property(u->charger, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, &val)) {
+	if (u->saved_cc_ua < 0 &&
+	    !power_supply_get_property(u->charger, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, &val)) {
 		u->saved_cc_ua = val.intval;
 		u->cc_ua = val.intval;
 	}
@@ -686,11 +687,11 @@ static void max77705_usbc_apply(struct max77705_usbc *u)
 		 * limit when no USB source is attached; restore the settings that
 		 * were in place before this driver took control.
 		 */
-		if (u->saved_ilim_ua > 0 && u->ilim_ua != u->saved_ilim_ua &&
+		if (u->saved_ilim_ua >= 0 && u->ilim_ua != u->saved_ilim_ua &&
 		    !max77705_usbc_charger_set(u, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 					       u->saved_ilim_ua))
 			u->ilim_ua = u->saved_ilim_ua;
-		if (u->saved_cc_ua > 0 && u->cc_ua != u->saved_cc_ua &&
+		if (u->saved_cc_ua >= 0 && u->cc_ua != u->saved_cc_ua &&
 		    !max77705_usbc_charger_set(u, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 					       u->saved_cc_ua))
 			u->cc_ua = u->saved_cc_ua;
@@ -1198,9 +1199,16 @@ static int max77705_usbc_update(struct max77705_usbc *u)
 		return 0;
 	}
 
-	if (ccstat == CCSTAT_SINK && (st[ST_PD1] & PD1_PSRDY) &&
-	    !max77705_usbc_read_srccap(u) && u->sel) {
-		unsigned int best = max77705_usbc_best_pdo(u);
+	if (ccstat == CCSTAT_SINK && (st[ST_PD1] & PD1_PSRDY)) {
+		ret = max77705_usbc_read_srccap(u);
+		if (ret || !u->sel) {
+			/* Contract state is uncertain: stay well below the sink power cap. */
+			ma = 500;
+			type = POWER_SUPPLY_USB_TYPE_PD;
+			snprintf(why, sizeof(why), "PD contract pending");
+			u->recheck = true;
+		} else {
+			unsigned int best = max77705_usbc_best_pdo(u);
 		u32 pdo = u->pdos[u->sel - 1];
 
 		if (pdo_type(pdo) == PDO_TYPE_FIXED) {
@@ -1251,6 +1259,7 @@ static int max77705_usbc_update(struct max77705_usbc *u)
 			}
 		} else {
 			u->requested = false;
+		}
 		}
 	} else if (cci == CCI_3_0A || cci == CCI_1_5A) {
 		ma = cci == CCI_3_0A ? 3000 : 1500;
@@ -1524,9 +1533,9 @@ static void max77705_usbc_restore(void *data)
 
 	if (!u->charger)
 		return;
-	if (u->saved_ilim_ua > 0)
+	if (u->saved_ilim_ua >= 0)
 		max77705_usbc_charger_set(u, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, u->saved_ilim_ua);
-	if (u->saved_cc_ua > 0)
+	if (u->saved_cc_ua >= 0)
 		max77705_usbc_charger_set(u, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, u->saved_cc_ua);
 	power_supply_put(u->charger);
 }
@@ -1548,7 +1557,11 @@ static int max77705_usbc_probe(struct i2c_client *client)
 	u->ilim_ua = -1;
 	u->cc_ua = -1;
 	u->dp_vdm_mask = -1;
-	mutex_init(&u->lock);
+	u->saved_ilim_ua = -1;
+	u->saved_cc_ua = -1;
+	ret = devm_mutex_init(dev, &u->lock);
+	if (ret)
+		return ret;
 
 	u->regmap = devm_regmap_init_i2c(client, &max77705_usbc_regmap_config);
 	if (IS_ERR(u->regmap))
