@@ -17,6 +17,7 @@ properties:
     enum:
       - google,gs101-ufs
       - samsung,exynos7-ufs
+      - samsung,exynos9810-ufs
       - samsung,exynosautov9-ufs
       - samsung,exynosautov9-ufs-vh
       - samsung,exynosautov920-ufs
@@ -28,6 +29,7 @@ properties:
       - description: vendor specific register
       - description: unipro register
       - description: UFS protector register
+      - description: PHY PMA register
 
   reg-names:
     items:
@@ -35,6 +37,7 @@ properties:
       - const: vs_hci
       - const: unipro
       - const: ufsp
+      - const: pma
 
   clocks:
     minItems: 2
@@ -49,12 +52,12 @@ properties:
   clock-names:
     minItems: 2
     items:
-      - const: core_clk
-      - const: sclk_unipro_main
-      - const: fmp
-      - const: aclk
-      - const: pclk
-      - const: sysreg
+      - description: UFS link core clock name
+      - description: UniPro main clock name
+      - description: FMP clock name
+      - description: UFS AXI clock name
+      - description: UFS APB clock name
+      - description: system register clock name
 
   phys:
     maxItems: 1
@@ -67,20 +70,35 @@ properties:
 
   samsung,sysreg:
     $ref: /schemas/types.yaml#/definitions/phandle-array
-    items:
-      - items:
-          - description: phandle to FSYSx sysreg node
-          - description: offset of the control register for UFS io coherency setting
     description:
-      Phandle and offset to the FSYSx sysreg for UFS io coherency setting.
+      Phandle to the FSYS system register and controller-specific arguments.
+
+  samsung,pmu-syscon:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    maxItems: 1
+    description:
+      Phandle to the PMU system controller and UFS PHY control register offset.
+
+  hw-rev:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      UFS hardware revision used for controller-specific initialization.
+
+  samsung,pmd-attr-lane:
+    $ref: /schemas/types.yaml#/definitions/uint8
+    description:
+      Maximum number of UFS data lanes requested by the board.
+
+  samsung,pmd-attr-gear:
+    $ref: /schemas/types.yaml#/definitions/uint8
+    description:
+      Maximum UFS HS gear requested by the board.
 
   dma-coherent: true
 
 required:
   - compatible
   - reg
-  - phys
-  - phy-names
   - clocks
   - clock-names
 
@@ -90,23 +108,101 @@ allOf:
       properties:
         compatible:
           contains:
-            const: google,gs101-ufs
-
+            const: samsung,exynos9810-ufs
     then:
       properties:
+        reg:
+          minItems: 5
+          maxItems: 5
+
+        reg-names:
+          minItems: 5
+          maxItems: 5
+
         clocks:
-          minItems: 6
+          minItems: 2
+          maxItems: 2
 
         clock-names:
-          minItems: 6
+          minItems: 2
+          maxItems: 2
+          items:
+            - const: GATE_UFS_EMBD
+            - const: UFS_EMBD
+
+        phys: false
+        phy-names: false
+
+        samsung,pmu-syscon:
+          maxItems: 1
+          items:
+            - items:
+                - description: phandle to the PMU system controller
+                - description: UFS PHY control register offset
+
+        samsung,sysreg:
+          maxItems: 1
+          items:
+            - items:
+                - description: phandle to the FSYS0 sysreg node
+                - description: register offset
+                - description: register mask
+                - description: register value
+
+      required:
+        - reg-names
+        - freq-table-hz
+        - vcc-supply
+        - samsung,pmu-syscon
+        - samsung,sysreg
 
     else:
       properties:
-        clocks:
-          maxItems: 2
+        reg:
+          maxItems: 4
 
-        clock-names:
-          maxItems: 2
+        reg-names:
+          maxItems: 4
+
+        samsung,sysreg:
+          items:
+            - items:
+                - description: phandle to the FSYS sysreg node
+                - description: register offset
+
+      required:
+        - phys
+        - phy-names
+
+      allOf:
+        - if:
+            properties:
+              compatible:
+                contains:
+                  const: google,gs101-ufs
+          then:
+            properties:
+              clocks:
+                minItems: 6
+                maxItems: 6
+
+              clock-names:
+                items:
+                  - const: core_clk
+                  - const: sclk_unipro_main
+                  - const: fmp
+                  - const: aclk
+                  - const: pclk
+                  - const: sysreg
+          else:
+            properties:
+              clocks:
+                maxItems: 2
+
+              clock-names:
+                items:
+                  - const: core_clk
+                  - const: sclk_unipro_main
 
 unevaluatedProperties: false
 
