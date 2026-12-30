@@ -94,6 +94,7 @@
 #define MAX77705_B2SOVRC_5_0A		9
 
 /* MAX77705_CHG_CNFG_06 */
+#define MAX77705_B2SOVRC_DTC_100MS	BIT(7)
 #define MAX77705_WDTCLR_SHIFT		0
 #define MAX77705_WDTCLR_MASK		GENMASK(1, 0)
 #define MAX77705_WDTCLR			1
@@ -121,9 +122,48 @@
 /* REG=4.5V, UVLO=4.7V */
 #define MAX77705_WCIN_4_5		0
 #define MAX77705_DISABLE_SKIP		1
+#define MAX77705_WCINSEL		BIT(6)
+#define MAX77705_CHGINSEL		BIT(5)
+
+/* MAX77705_CHG_REG_CNFG_10: WCIN input current, 25 mA steps from 100 mA */
+#define MAX77705_WCIN_LIM_MASK		GENMASK(5, 0)
+#define MAX77705_WCIN_LIM(ma)		((ma) / 25 - 1)
+#define MAX77705_WCIN_LIM_MAX_MA	1600
+/* stock: Qi (5 V) is ramped from 480 mA to 820 mA in 100 mA steps */
+#define MAX77705_WCIN_START_MA		480
+#define MAX77705_WCIN_MAX_MA		820
+#define MAX77705_WCIN_STEP_MA		100
+#define MAX77705_WCIN_STEP_MS		500
+/* the battery thermistor's thermal zone */
+#define MAX77705_BAT_ZONE		"battery-thermal"
+/* stock's charge stop on a hot battery, for every input */
+#define MAX77705_BAT_STOP_MC		50000
+#define MAX77705_BAT_RESUME_MC		48000
+#define MAX77705_BAT_MIN_HYST_MC	1000
+#define MAX77705_BAT_POLL_MS		10000
+#define MAX77705_BAT_ZONE_TRIES		6	/* a minute before saying it is missing */
+/* stock's wireless thermal policy, on the same zone */
+#define MAX77705_WCIN_HOT_MC		41000
+#define MAX77705_WCIN_COOL_MC		38000
+#define MAX77705_WCIN_HOT_MA		600
+#define MAX77705_WCIN_HOT_LCD_MA	450
+#define MAX77705_WCIN_POLL_MS		10000
+#define MAX77705_DISABLE_SKIP		1
 #define MAX77705_AUTO_SKIP		0
 
 #define AICL_WORK_DELAY_MS		100
+
+/*
+ * AICL: the input limit comes down 100 mA per 100 ms while the charger has to
+ * hold VBUS up, to no less than 300 mA (the stock kernel's REDUCE_CURRENT_STEP
+ * and MINIMUM_INPUT_CURRENT). 30 s after that it tries going back up, a step
+ * every 5 s while each one holds, to the limit that was asked for. In
+ * CHGIN_LIM steps.
+ */
+#define MAX77705_AICL_STEP		4	/* 100 mA */
+#define MAX77705_AICL_FLOOR		11	/* (11 + 1) * 25 mA = 300 mA */
+#define MAX77705_AICL_RERUN_MS		30000
+#define MAX77705_AICL_CLIMB_MS		5000
 
 /* uA */
 #define MAX77705_CURRENT_CHGIN_STEP	25000
@@ -182,12 +222,35 @@ static const struct reg_field max77705_reg_field[MAX77705_N_REGMAP_FIELDS] = {
 
 struct max77705_charger_data {
 	struct device			*dev;
+	struct power_supply		*psy_wcin;	/* the wireless input */
 	struct regmap		*regmap;
 	struct regmap_field	*rfield[MAX77705_N_REGMAP_FIELDS];
 	struct power_supply_battery_info *bat_info;
 	struct workqueue_struct *wqueue;
 	struct work_struct	chgin_work;
+	bool			chgin_on;	/* CHGIN_OK as last logged */
+	struct delayed_work	wcin_work;
+	int			wcin_ma;	/* WCIN limit the ramp is at */
+	int			wcin_max_ma;	/* and where it stops */
+	bool			wcin_hot;	/* held down for the battery's heat */
+	struct delayed_work	temp_work;	/* the hot-battery charge stop */
+	bool			bat_hot;	/* charging stopped for the heat */
+	bool			bat_cold;	/* charging stopped for the cold */
+	int			zone_misses;	/* looks without the battery zone */
+	bool			unbinding;	/* no more temperature checks */
 	struct power_supply	*psy_chg;
+
+	/* AICL; the lock covers CHGIN_LIM and this state */
+	struct mutex		aicl_lock;
+	struct delayed_work	aicl_work;
+	int			aicl_irq;
+	bool			aicl_irq_off;	/* masked at the floor */
+	bool			aicl_stepping;	/* stepping down now */
+	bool			aicl_climbing;	/* a step up, not known to hold yet */
+	bool			aicl_stopped;	/* unbinding */
+	unsigned int		ilim_req;	/* CHGIN_LIM asked for */
+	unsigned int		ilim_shown;	/* CHGIN_LIM last logged */
+	unsigned long		rerun_at;	/* jiffies: next step up, or end of the last */
 };
 
 #endif /* __MAX77705_CHARGER_H */

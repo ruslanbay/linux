@@ -7,6 +7,7 @@
  * Battery charger driver for MAXIM 77705 charger/power-supply.
  */
 
+#include <linux/backlight.h>
 #include <linux/devm-helpers.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
@@ -14,12 +15,25 @@
 #include <linux/mfd/max77705-private.h>
 #include <linux/power/max77705_charger.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
+#include <linux/thermal.h>
 
 static const char *max77705_charger_model		= "max77705";
 static const char *max77705_charger_manufacturer	= "Maxim Integrated";
+
+/*
+ * For tests only: a lower charge-stop / resume temperature for this boot
+ * (milli-degC, 0 = stock's 50.0 / 48.0 C). Never above stock's.
+ */
+static int test_stop_mc;
+module_param(test_stop_mc, int, 0644);
+MODULE_PARM_DESC(test_stop_mc, "test only: stop charging from this battery temperature (mC)");
+static int test_resume_mc;
+module_param(test_resume_mc, int, 0644);
+MODULE_PARM_DESC(test_resume_mc, "test only: charge again from this battery temperature (mC)");
 
 static const struct regmap_config max77705_chg_regmap_config = {
 	.reg_base = MAX77705_CHG_REG_BASE,
@@ -40,35 +54,128 @@ static enum power_supply_property max77705_charger_props[] = {
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 };
 
+static int max77705_chgin_lim_ma(unsigned int regval)
+{
+	return regval <= 3 ? MAX77705_CURRENT_CHGIN_MIN / 1000 :
+			     (regval + 1) * MAX77705_CURRENT_CHGIN_STEP / 1000;
+}
+
+static void max77705_aicl_irq_on(struct max77705_charger_data *chg)
+{
+	lockdep_assert_held(&chg->aicl_lock);
+	if (chg->aicl_irq_off) {
+		enable_irq(chg->aicl_irq);
+		chg->aicl_irq_off = false;
+	}
+}
+
+/*
+ * AICL. AICL_OK low means the charger draws less than its input limit to hold
+ * VBUS at VCHGIN_REG: the source sags at that current. As the stock kernel
+ * does, step the limit down until it fits, MAX77705_AICL_STEP every 100 ms
+ * and to no less than MAX77705_AICL_FLOOR. Stock then keeps it until the
+ * cable changes. Here, MAX77705_AICL_RERUN_MS after it fits, it goes back up
+ * a step every MAX77705_AICL_CLIMB_MS while AICL stays quiet, up to the limit
+ * asked for: a source that sagged for a while (a hub whose other ports were
+ * busy) is used in full again, and one that cannot do more costs a step up
+ * and back down every MAX77705_AICL_RERUN_MS.
+ *
+ * All of it runs in this one work item, not in the interrupt handler: that
+ * runs in the one thread all MAX77705 interrupts share.
+ */
+static void max77705_aicl_work(struct work_struct *work)
+{
+	struct max77705_charger_data *chg =
+		container_of(to_delayed_work(work), struct max77705_charger_data, aicl_work);
+	unsigned long now = jiffies, delay = 0;
+	unsigned int int_ok, lim;
+	bool changed = false;
+
+	mutex_lock(&chg->aicl_lock);
+	if (chg->aicl_stopped ||
+	    regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &int_ok) ||
+	    regmap_field_read(chg->rfield[MAX77705_CHG_CHGIN_LIM], &lim))
+		goto out;
+
+	/* no input to fit: look again when it is back (CHGIN_I), or in a while */
+	if (!(int_ok & MAX77705_CHGIN_OK)) {
+		if (lim < chg->ilim_req)
+			delay = msecs_to_jiffies(MAX77705_AICL_RERUN_MS);
+		goto out;
+	}
+
+	if (!(int_ok & MAX77705_AICL_OK)) {
+		chg->aicl_stepping = true;
+		if (lim > MAX77705_AICL_FLOOR) {
+			lim = max(lim - MAX77705_AICL_STEP, MAX77705_AICL_FLOOR);
+			regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM], lim);
+			delay = msecs_to_jiffies(AICL_WORK_DELAY_MS);
+			goto out;
+		}
+		/* at the floor: no more AICL interrupts until the limit goes up */
+		if (!chg->aicl_irq_off) {
+			disable_irq_nosync(chg->aicl_irq);
+			chg->aicl_irq_off = true;
+		}
+	} else if (!chg->aicl_stepping && lim < chg->ilim_req &&
+		   time_after_eq(now, chg->rerun_at)) {
+		lim = min(lim + MAX77705_AICL_STEP, chg->ilim_req);
+		regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM], lim);
+		max77705_aicl_irq_on(chg);
+		chg->aicl_climbing = true;
+		chg->rerun_at = now + msecs_to_jiffies(MAX77705_AICL_CLIMB_MS);
+		/* if the source sags at this one, step back down at once */
+		delay = msecs_to_jiffies(AICL_WORK_DELAY_MS);
+		goto out;
+	} else if (chg->aicl_climbing && time_after_eq(now, chg->rerun_at)) {
+		/* the last step up, to the limit asked for, held */
+		chg->aicl_climbing = false;
+	}
+
+	if (chg->aicl_stepping) {
+		/* it fits, or is as low as it goes: wait before going up again */
+		chg->aicl_stepping = false;
+		chg->aicl_climbing = false;
+		chg->rerun_at = now + msecs_to_jiffies(MAX77705_AICL_RERUN_MS);
+	}
+
+	/* tell where it settles, not each step on the way */
+	if (!chg->aicl_climbing && lim != chg->ilim_shown) {
+		dev_info(chg->dev, "AICL: input limit %d -> %d mA%s\n",
+			 max77705_chgin_lim_ma(chg->ilim_shown), max77705_chgin_lim_ma(lim),
+			 int_ok & MAX77705_AICL_OK ? "" : ", VBUS still low");
+		chg->ilim_shown = lim;
+		changed = true;
+	}
+
+	if (lim < chg->ilim_req || chg->aicl_climbing)
+		delay = time_after(chg->rerun_at, now) ? chg->rerun_at - now : 1;
+out:
+	if (delay)
+		mod_delayed_work(chg->wqueue, &chg->aicl_work, delay);
+	mutex_unlock(&chg->aicl_lock);
+	if (changed)
+		power_supply_changed(chg->psy_chg);
+}
+
+/* Before the AICL interrupt goes: the work must not touch it any more. */
+static void max77705_aicl_stop(void *data)
+{
+	struct max77705_charger_data *chg = data;
+
+	mutex_lock(&chg->aicl_lock);
+	chg->aicl_stopped = true;
+	mutex_unlock(&chg->aicl_lock);
+	cancel_delayed_work_sync(&chg->aicl_work);
+}
+
 static irqreturn_t max77705_aicl_irq(int irq, void *irq_drv_data)
 {
 	struct max77705_charger_data *chg = irq_drv_data;
-	unsigned int regval, irq_status;
-	int err;
 
-	err = regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &irq_status);
-	if (err < 0)
-		return IRQ_HANDLED;
-
-	// irq is fiered at the end of current decrease sequence too
-	// early check AICL_I bit to guard against that excess irq call
-	while (!(irq_status & BIT(MAX77705_AICL_I))) {
-		err = regmap_field_read(chg->rfield[MAX77705_CHG_CHGIN_LIM], &regval);
-		if (err < 0)
-			return IRQ_HANDLED;
-
-		regval--;
-
-		err = regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM], regval);
-		if (err < 0)
-			return IRQ_HANDLED;
-
-		msleep(AICL_WORK_DELAY_MS);
-
-		err = regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &irq_status);
-		if (err < 0)
-			return IRQ_HANDLED;
-	}
+	/* it fires when AICL ends, too: the work reads which it is */
+	mod_delayed_work(chg->wqueue, &chg->aicl_work,
+			 msecs_to_jiffies(AICL_WORK_DELAY_MS));
 
 	return IRQ_HANDLED;
 }
@@ -78,6 +185,16 @@ static irqreturn_t max77705_chgin_irq(int irq, void *irq_drv_data)
 	struct max77705_charger_data *chg = irq_drv_data;
 
 	queue_work(chg->wqueue, &chg->chgin_work);
+
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t max77705_wcin_irq(int irq, void *irq_drv_data)
+{
+	struct max77705_charger_data *chg = irq_drv_data;
+
+	mod_delayed_work(chg->wqueue, &chg->wcin_work, 0);
+	mod_delayed_work(chg->wqueue, &chg->temp_work, 0);
 
 	return IRQ_HANDLED;
 }
@@ -121,6 +238,16 @@ static void max77705_charger_disable(void *data)
 	rv = regmap_field_write(chg->rfield[MAX77705_CHG_EN], MAX77705_CHG_DISABLE);
 	if (rv)
 		dev_err(chg->dev, "unable to disable the charger: %d\n", rv);
+}
+
+/* unbind: no temperature check may enable the charger after this */
+static void max77705_charger_stop(void *data)
+{
+	struct max77705_charger_data *chg = data;
+
+	WRITE_ONCE(chg->unbinding, true);
+	cancel_delayed_work_sync(&chg->temp_work);
+	max77705_charger_disable(chg);
 }
 
 static int max77705_get_online(struct regmap *regmap, int *val)
@@ -205,7 +332,10 @@ static int max77705_get_status(struct max77705_charger_data *chg, int *val)
 
 	regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
 	if (!chg_en) {
-		*val = POWER_SUPPLY_CHARGE_TYPE_NONE;
+		/* stopped (a hot battery): "not charging" only with an input */
+		regmap_read(regmap, MAX77705_CHG_REG_INT_OK, &reg_data);
+		*val = reg_data & (MAX77705_CHGIN_OK | MAX77705_WCIN_OK) ?
+		       POWER_SUPPLY_STATUS_NOT_CHARGING : POWER_SUPPLY_STATUS_DISCHARGING;
 		return 0;
 	}
 
@@ -318,6 +448,15 @@ static int max77705_get_health(struct max77705_charger_data *chg, int *val)
 	struct regmap *regmap = chg->regmap;
 	int ret, is_online = 0;
 
+	if (chg->bat_hot) {
+		*val = POWER_SUPPLY_HEALTH_OVERHEAT;
+		return 0;
+	}
+	if (chg->bat_cold) {
+		*val = POWER_SUPPLY_HEALTH_COLD;
+		return 0;
+	}
+
 	ret = max77705_get_online(regmap, &is_online);
 	if (ret)
 		return ret;
@@ -427,6 +566,40 @@ static int max77705_chg_get_property(struct power_supply *psy,
 	return 0;
 }
 
+/*
+ * A new input limit: AICL starts over from it. The same one again (USB-C
+ * writes it along with each new charge current) leaves AICL where it is.
+ */
+static int max77705_set_input_current(struct max77705_charger_data *chg, int ua)
+{
+	/* code n is (n + 1) x 25 mA, as max77705_get_input_current() reads it */
+	unsigned int lim = clamp_val(ua, MAX77705_CURRENT_CHGIN_MIN,
+				     MAX77705_CURRENT_CHGIN_MAX) / MAX77705_CURRENT_CHGIN_STEP - 1;
+	int err = 0;
+
+	mutex_lock(&chg->aicl_lock);
+	if (lim == chg->ilim_req)
+		goto out;
+	err = regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM], lim);
+	if (err)
+		goto out;
+	chg->ilim_req = lim;
+	chg->ilim_shown = lim;
+	chg->aicl_stepping = false;
+	chg->aicl_climbing = false;
+	chg->rerun_at = jiffies + msecs_to_jiffies(MAX77705_AICL_RERUN_MS);
+	if (!chg->aicl_stopped) {
+		max77705_aicl_irq_on(chg);
+		/* AICL_OK may be low already, with no new edge to tell */
+		mod_delayed_work(chg->wqueue, &chg->aicl_work,
+				 msecs_to_jiffies(AICL_WORK_DELAY_MS));
+	}
+out:
+	mutex_unlock(&chg->aicl_lock);
+
+	return err;
+}
+
 static int max77705_set_property(struct power_supply *psy,
 				 enum power_supply_property psp,
 				 const union power_supply_propval *val)
@@ -443,11 +616,7 @@ static int max77705_set_property(struct power_supply *psy,
 					   val->intval);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-		err = max77705_set_integer(chg, MAX77705_CHG_CHGIN_LIM,
-					   MAX77705_CURRENT_CHGIN_MIN,
-					   MAX77705_CURRENT_CHGIN_MAX,
-					   MAX77705_CURRENT_CHGIN_STEP,
-					   val->intval);
+		err = max77705_set_input_current(chg, val->intval);
 		break;
 	default:
 		err = -EINVAL;
@@ -468,6 +637,51 @@ static int max77705_property_is_writeable(struct power_supply *psy,
 	}
 }
 
+/*
+ * The wireless input as a supply of its own, so that userspace can tell a
+ * pad from a cable: the charger's supply stays CHGIN's.
+ */
+static enum power_supply_property max77705_wcin_props[] = {
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+};
+
+static int max77705_wcin_get_property(struct power_supply *psy,
+				      enum power_supply_property psp,
+				      union power_supply_propval *val)
+{
+	struct max77705_charger_data *chg = power_supply_get_drvdata(psy);
+	unsigned int reg;
+	int ret;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		ret = regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &reg);
+		if (ret)
+			return ret;
+		val->intval = !!(reg & MAX77705_WCIN_OK);
+		return 0;
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		/* WCIN_LIM code n limits the input to (n + 1) x 25 mA, 100 mA at least */
+		ret = regmap_read(chg->regmap, MAX77705_CHG_REG_CNFG_10, &reg);
+		if (ret)
+			return ret;
+		reg &= MAX77705_WCIN_LIM_MASK;
+		val->intval = reg <= 3 ? 100000 : (reg + 1) * 25000;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static const struct power_supply_desc max77705_wcin_psy_desc = {
+	.name = "max77705-wireless",
+	.type = POWER_SUPPLY_TYPE_WIRELESS,
+	.properties = max77705_wcin_props,
+	.num_properties = ARRAY_SIZE(max77705_wcin_props),
+	.get_property = max77705_wcin_get_property,
+};
+
 static const struct power_supply_desc max77705_charger_psy_desc = {
 	.name = "max77705-charger",
 	.type = POWER_SUPPLY_TYPE_USB,
@@ -478,18 +692,255 @@ static const struct power_supply_desc max77705_charger_psy_desc = {
 	.set_property = max77705_set_property,
 };
 
+/*
+ * The cable input coming and going, with the reason it went: CHGIN_DTLS.
+ * A source that sags below the UVLO drops out while the cable is still in
+ * (USB-C then says nothing), and comes back only above the UVLO again.
+ */
+static void max77705_chgin_check(struct max77705_charger_data *chg)
+{
+	static const char * const why[] = {
+		"VBUS below the UVLO", "VBUS too close to the battery",
+		"VBUS above the OVLO", "VBUS valid",
+	};
+	unsigned int ok, dtls;
+	bool on;
+
+	if (regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &ok) ||
+	    regmap_read(chg->regmap, MAX77705_CHG_REG_DETAILS_00, &dtls))
+		return;
+
+	on = ok & MAX77705_CHGIN_OK;
+	if (on == chg->chgin_on)
+		return;
+	chg->chgin_on = on;
+	dtls = (dtls & MAX77705_CHGIN_DTLS) >> MAX77705_CHGIN_DTLS_SHIFT;
+	if (on)
+		dev_info(chg->dev, "cable input on\n");
+	else
+		dev_info(chg->dev, "cable input off: %s\n", why[dtls]);
+}
+
 static void max77705_chgin_isr_work(struct work_struct *work)
 {
 	struct max77705_charger_data *chg =
 		container_of(work, struct max77705_charger_data, chgin_work);
 
+	max77705_chgin_check(chg);
+	mod_delayed_work(chg->wqueue, &chg->temp_work, 0);
+	/* an input that comes back gets its limit fitted again */
+	mod_delayed_work(chg->wqueue, &chg->aicl_work, msecs_to_jiffies(AICL_WORK_DELAY_MS));
 	power_supply_changed(chg->psy_chg);
+}
+
+/* the battery thermistor (the SoC ADC's NTC zone on these phones), in mC */
+static int max77705_battery_mc(int *mc)
+{
+	struct thermal_zone_device *tz;
+
+	tz = thermal_zone_get_zone_by_name(MAX77705_BAT_ZONE);
+	if (IS_ERR(tz))
+		return PTR_ERR(tz);
+
+	return thermal_zone_get_temp(tz, mc);
+}
+
+/*
+ * Stock stops charging from every input once the battery thermistor reads
+ * 50.0 C and starts again at 48.0 C (battery,temp_high_threshold_normal and
+ * battery,temp_high_recovery_normal). A board may stop sooner, with its own
+ * <stop resume> in maxim,battery-hot-stop-millicelsius (never above 50.0 C),
+ * and stop in the cold as well with maxim,battery-cold-stop-millicelsius:
+ * at or below its first value, again from its second. Charging stops through
+ * CHG_EN only: the input keeps running the phone. Looked at every 10 s while
+ * an input is online; the input interrupts start it again. A board without
+ * the zone gets no stop, and one warning.
+ */
+static void max77705_temp_work(struct work_struct *work)
+{
+	struct max77705_charger_data *chg =
+		container_of(to_delayed_work(work), struct max77705_charger_data, temp_work);
+	int stop_mc = MAX77705_BAT_STOP_MC, resume_mc = MAX77705_BAT_RESUME_MC;
+	int cold_mc = INT_MIN, warm_mc = INT_MIN;
+	bool was_stopped = chg->bat_hot || chg->bat_cold;
+	unsigned int ok;
+	u32 t[2];
+	int mc;
+
+	if (READ_ONCE(chg->unbinding) ||
+	    regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &ok) ||
+	    !(ok & (MAX77705_CHGIN_OK | MAX77705_WCIN_OK)))
+		return;
+
+	if (!device_property_read_u32_array(chg->dev, "maxim,battery-hot-stop-millicelsius",
+					    t, 2) && t[1] < t[0]) {
+		stop_mc = min_t(int, t[0], MAX77705_BAT_STOP_MC);
+		resume_mc = t[1];
+	}
+	if (!device_property_read_u32_array(chg->dev, "maxim,battery-cold-stop-millicelsius",
+					    t, 2) && t[1] > t[0]) {
+		cold_mc = t[0];
+		warm_mc = t[1];
+	}
+	if (test_stop_mc > 0)
+		stop_mc = min(test_stop_mc, stop_mc);
+	resume_mc = min(test_resume_mc > 0 ? test_resume_mc : resume_mc,
+			stop_mc - MAX77705_BAT_MIN_HYST_MC);
+
+	if (max77705_battery_mc(&mc)) {
+		if (chg->zone_misses < MAX77705_BAT_ZONE_TRIES &&
+		    ++chg->zone_misses == MAX77705_BAT_ZONE_TRIES)
+			dev_warn(chg->dev, "no %s thermal zone: charging does not stop on a hot battery\n",
+				 MAX77705_BAT_ZONE);
+	} else {
+		if (!chg->bat_hot && mc >= stop_mc) {
+			chg->bat_hot = true;
+			dev_warn(chg->dev, "battery at %d.%d degC: charging stopped until %d.%d degC\n",
+				 mc / 1000, mc % 1000 / 100,
+				 resume_mc / 1000, resume_mc % 1000 / 100);
+		} else if (chg->bat_hot && mc <= resume_mc) {
+			chg->bat_hot = false;
+		}
+		if (!chg->bat_cold && cold_mc != INT_MIN && mc <= cold_mc) {
+			chg->bat_cold = true;
+			dev_warn(chg->dev, "battery at %d.%d degC: charging stopped until %d.%d degC\n",
+				 mc / 1000, abs(mc % 1000) / 100,
+				 warm_mc / 1000, warm_mc % 1000 / 100);
+		} else if (chg->bat_cold && (cold_mc == INT_MIN || mc >= warm_mc)) {
+			chg->bat_cold = false;
+		}
+
+		if (!was_stopped && (chg->bat_hot || chg->bat_cold)) {
+			max77705_charger_disable(chg);
+			power_supply_changed(chg->psy_chg);
+		} else if (was_stopped && !chg->bat_hot && !chg->bat_cold) {
+			max77705_charger_enable(chg);
+			dev_info(chg->dev, "battery back at %d.%d degC: charging again\n",
+				 mc / 1000, abs(mc % 1000) / 100);
+			power_supply_changed(chg->psy_chg);
+		}
+	}
+
+	queue_delayed_work(chg->wqueue, &chg->temp_work,
+			   msecs_to_jiffies(MAX77705_BAT_POLL_MS));
+}
+
+/*
+ * Where the wireless input is held down and let go, on the battery: the
+ * board's maxim,wcin-derate-millicelsius = <hot cool>, else the S20 FE's
+ * stock 41.0 / 38.0 C. Read each time, so that a DT overlay applied after
+ * probe counts too.
+ */
+static void max77705_wcin_derate_temps(struct max77705_charger_data *chg,
+				       int *hot_mc, int *cool_mc)
+{
+	u32 t[2];
+
+	*hot_mc = MAX77705_WCIN_HOT_MC;
+	*cool_mc = MAX77705_WCIN_COOL_MC;
+	if (!device_property_read_u32_array(chg->dev, "maxim,wcin-derate-millicelsius", t, 2) &&
+	    t[1] < t[0] && t[0] <= MAX77705_BAT_STOP_MC) {
+		*hot_mc = t[0];
+		*cool_mc = t[1];
+	}
+}
+
+/*
+ * Stock's wireless thermal policy (battery,wpc_high_temp and the rest): from
+ * 41.0 C on the battery thermistor (the S20 FE; 38.0 C on the S10e) the input
+ * is held at 600 mA, 450 mA with the screen on, until the battery is back at
+ * 38.0 C (36.0 C). A board without the battery thermistor's zone gets no
+ * derating.
+ */
+static int max77705_wcin_ceiling(struct max77705_charger_data *chg)
+{
+	struct backlight_device *bd = NULL;
+	int mc, ma, hot_mc, cool_mc;
+
+	if (max77705_battery_mc(&mc))
+		return chg->wcin_max_ma;
+
+	max77705_wcin_derate_temps(chg, &hot_mc, &cool_mc);
+	if (!chg->wcin_hot && mc >= hot_mc) {
+		chg->wcin_hot = true;
+		dev_info(chg->dev, "battery at %d.%d degC: wireless input held down\n",
+			 mc / 1000, mc % 1000 / 100);
+	} else if (chg->wcin_hot && mc <= cool_mc) {
+		chg->wcin_hot = false;
+		dev_info(chg->dev, "battery back at %d.%d degC: wireless input released\n",
+			 mc / 1000, mc % 1000 / 100);
+	}
+	if (!chg->wcin_hot)
+		return chg->wcin_max_ma;
+
+#if IS_REACHABLE(CONFIG_BACKLIGHT_CLASS_DEVICE)
+	bd = backlight_device_get_by_type(BACKLIGHT_RAW);
+#endif
+	ma = bd && !backlight_is_blank(bd) ? MAX77705_WCIN_HOT_LCD_MA : MAX77705_WCIN_HOT_MA;
+
+	return min(ma, chg->wcin_max_ma);
+}
+
+/*
+ * Wireless (WCIN, fed by the IDT receiver): the receiver's own firmware runs
+ * the Qi link at 5 V, the charger only limits what it takes. Stock starts at
+ * 480 mA and steps up, so a weak pad is not overloaded the moment it starts;
+ * the ceiling is the board's (maxim,wcin-current-limit-microamp), else 820 mA,
+ * and lower on a hot battery. On a pad the battery is looked at every 10 s.
+ */
+static void max77705_wcin_work(struct work_struct *work)
+{
+	struct max77705_charger_data *chg =
+		container_of(to_delayed_work(work), struct max77705_charger_data, wcin_work);
+	unsigned int ok;
+	int ma, ceiling = 0;
+	bool changed;
+
+	if (regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &ok))
+		return;
+
+	if (ok & MAX77705_WCIN_OK)
+		ceiling = max77705_wcin_ceiling(chg);
+
+	if (!(ok & MAX77705_WCIN_OK))
+		ma = MAX77705_WCIN_START_MA;
+	else if (!chg->wcin_ma)
+		ma = min(MAX77705_WCIN_START_MA, ceiling);
+	else if (chg->wcin_ma > ceiling)
+		ma = ceiling;
+	else
+		ma = min(chg->wcin_ma + MAX77705_WCIN_STEP_MA, ceiling);
+
+	/* without a pad this runs from the interrupt only */
+	changed = ma != chg->wcin_ma || !(ok & MAX77705_WCIN_OK);
+	if (changed)
+		regmap_update_bits(chg->regmap, MAX77705_CHG_REG_CNFG_10,
+				   MAX77705_WCIN_LIM_MASK, MAX77705_WCIN_LIM(ma));
+
+	if (!(ok & MAX77705_WCIN_OK)) {
+		if (chg->wcin_ma)
+			dev_info(chg->dev, "wireless input gone\n");
+		chg->wcin_ma = 0;
+	} else {
+		if (!chg->wcin_ma)
+			dev_info(chg->dev, "wireless input present\n");
+		chg->wcin_ma = ma;
+		queue_delayed_work(chg->wqueue, &chg->wcin_work,
+				   msecs_to_jiffies(ma < ceiling ? MAX77705_WCIN_STEP_MS :
+						    MAX77705_WCIN_POLL_MS));
+	}
+
+	if (changed) {
+		power_supply_changed(chg->psy_chg);
+		power_supply_changed(chg->psy_wcin);
+	}
 }
 
 static int max77705_charger_initialize(struct max77705_charger_data *chg)
 {
 	struct power_supply_battery_info *info;
 	struct regmap *regmap = chg->regmap;
+	u32 ocp_ua;
 	int err;
 
 	err = power_supply_get_battery_info(chg->psy_chg, &info);
@@ -534,10 +985,35 @@ static int max77705_charger_initialize(struct max77705_charger_data *chg)
 	if (err)
 		goto err;
 
-	/* BAT to SYS OCP 4.80A */
-	err = regmap_field_write(chg->rfield[MAX77705_REG_B2SOVRC], MAX77705_B2SOVRC_4_8A);
-	if (err)
-		goto err;
+	/*
+	 * BAT to SYS OCP. A board that names its stock threshold gets it, with
+	 * the chip's own 6 ms debounce: the Galaxy S9's kernel sets 5.6 A
+	 * (battery,chg_ocp_current absent: its driver's default of 5600 mA).
+	 * Otherwise off, as the S20 FE's stock device tree sets it
+	 * (battery,chg_ocp_current = <0>, chg_ocp_dtc = <100>). At 4.8 A with
+	 * the 6 ms default, a load spike (every core, the GPU, the speaker)
+	 * trips it there: the BATFET opens, the phone loses power at once and
+	 * stays off until a charger is plugged in.
+	 */
+	if (!device_property_read_u32(chg->dev, "maxim,bat-to-sys-ocp-microamp", &ocp_ua)) {
+		/* 4.6 A is code 7, then 200 mA a step up to 6.2 A (code 15) */
+		ocp_ua = clamp_val(ocp_ua, 4600000, 6200000);
+		err = regmap_field_write(chg->rfield[MAX77705_REG_B2SOVRC],
+					 7 + (ocp_ua - 4600000) / 200000);
+		if (err)
+			goto err;
+	} else {
+		err = regmap_field_write(chg->rfield[MAX77705_REG_B2SOVRC],
+					 MAX77705_B2SOVRC_DISABLE);
+		if (err)
+			goto err;
+
+		err = regmap_update_bits(regmap, MAX77705_CHG_REG_CNFG_06,
+					 MAX77705_B2SOVRC_DTC_100MS,
+					 MAX77705_B2SOVRC_DTC_100MS);
+		if (err)
+			goto err;
+	}
 
 	/* top off current 150mA */
 	/* top off timer 30min */
@@ -567,6 +1043,18 @@ static int max77705_charger_initialize(struct max77705_charger_data *chg)
 		goto err;
 
 	err = regmap_field_write(chg->rfield[MAX77705_WCIN], MAX77705_WCIN_4_5);
+	if (err)
+		goto err;
+
+	/* take both inputs (stock keeps WCINSEL and CHGINSEL set) */
+	err = regmap_update_bits(regmap, MAX77705_CHG_REG_CNFG_12,
+				 MAX77705_WCINSEL | MAX77705_CHGINSEL,
+				 MAX77705_WCINSEL | MAX77705_CHGINSEL);
+	if (err)
+		goto err;
+
+	err = regmap_update_bits(regmap, MAX77705_CHG_REG_CNFG_10, MAX77705_WCIN_LIM_MASK,
+				 MAX77705_WCIN_LIM(MAX77705_WCIN_START_MA));
 	if (err)
 		goto err;
 
@@ -603,6 +1091,7 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	struct regmap_irq_chip *chip_desc;
 	struct device *dev;
 	struct regmap_irq_chip_data *irq_data;
+	u32 wcin_ua;
 	int ret;
 
 	dev = &i2c->dev;
@@ -633,6 +1122,29 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 					     "cannot allocate regmap field\n");
 	}
 
+	/*
+	 * The input limit can be set as soon as the power supply is there:
+	 * what AICL needs comes first, and goes last.
+	 */
+	chg->wqueue = devm_alloc_ordered_workqueue(dev, "%s", 0, dev_name(dev));
+	if (!chg->wqueue)
+		return -ENOMEM;
+
+	ret = devm_mutex_init(dev, &chg->aicl_lock);
+	if (ret)
+		return ret;
+
+	ret = devm_delayed_work_autocancel(dev, &chg->aicl_work, max77705_aicl_work);
+	if (ret)
+		return ret;
+
+	/* AICL fits what the boot loader left, until a limit is asked for */
+	ret = regmap_field_read(chg->rfield[MAX77705_CHG_CHGIN_LIM], &chg->ilim_req);
+	if (ret)
+		return ret;
+	chg->ilim_shown = chg->ilim_req;
+	chg->rerun_at = jiffies;
+
 	pscfg.fwnode = dev_fwnode(dev);
 	pscfg.drv_data = chg;
 
@@ -640,23 +1152,32 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	if (IS_ERR(chg->psy_chg))
 		return PTR_ERR(chg->psy_chg);
 
+	/* nothing in the DT names the wireless input: no node of its own */
+	pscfg.fwnode = NULL;
+	chg->psy_wcin = devm_power_supply_register(dev, &max77705_wcin_psy_desc, &pscfg);
+	if (IS_ERR(chg->psy_wcin))
+		return PTR_ERR(chg->psy_wcin);
+
 	ret = devm_regmap_add_irq_chip(chg->dev, chg->regmap, i2c->irq,
 					IRQF_ONESHOT, 0,
 					chip_desc, &irq_data);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to add irq chip\n");
 
-	chg->wqueue = devm_alloc_ordered_workqueue(dev, "%s", 0, dev_name(dev));
-	if (!chg->wqueue)
-		return -ENOMEM;
-
 	ret = devm_work_autocancel(dev, &chg->chgin_work, max77705_chgin_isr_work);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to initialize interrupt work\n");
 
+	ret = devm_delayed_work_autocancel(dev, &chg->temp_work, max77705_temp_work);
+	if (ret)
+		return ret;
+
 	ret = max77705_charger_initialize(chg);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to initialize charger IC\n");
+
+	/* before its interrupt: from here on only the interrupt work looks */
+	max77705_chgin_check(chg);
 
 	ret = devm_request_threaded_irq(dev, regmap_irq_get_virq(irq_data, MAX77705_CHGIN_I),
 					NULL, max77705_chgin_irq,
@@ -665,18 +1186,50 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	if (ret)
 		return ret;
 
-	ret = devm_request_threaded_irq(dev, regmap_irq_get_virq(irq_data, MAX77705_AICL_I),
+	chg->wcin_max_ma = MAX77705_WCIN_MAX_MA;
+	if (!device_property_read_u32(dev, "maxim,wcin-current-limit-microamp", &wcin_ua))
+		chg->wcin_max_ma = clamp_val(wcin_ua / 1000, MAX77705_WCIN_START_MA,
+					     MAX77705_WCIN_LIM_MAX_MA);
+
+	ret = devm_delayed_work_autocancel(dev, &chg->wcin_work, max77705_wcin_work);
+	if (ret)
+		return ret;
+
+	ret = devm_request_threaded_irq(dev, regmap_irq_get_virq(irq_data, MAX77705_WCIN_I),
+					NULL, max77705_wcin_irq,
+					IRQF_TRIGGER_NONE,
+					"wcin-irq", chg);
+	if (ret)
+		return ret;
+	/* a pad the phone was already lying on */
+	queue_delayed_work(chg->wqueue, &chg->wcin_work, 0);
+
+	chg->aicl_irq = regmap_irq_get_virq(irq_data, MAX77705_AICL_I);
+	ret = devm_request_threaded_irq(dev, chg->aicl_irq,
 					NULL, max77705_aicl_irq,
 					IRQF_TRIGGER_NONE,
 					"aicl-irq", chg);
 	if (ret)
 		return ret;
 
+	ret = devm_add_action_or_reset(dev, max77705_aicl_stop, chg);
+	if (ret)
+		return ret;
+
+	/* AICL may be on already, with no edge to tell */
+	mod_delayed_work(chg->wqueue, &chg->aicl_work, msecs_to_jiffies(AICL_WORK_DELAY_MS));
+
 	ret = max77705_charger_enable(chg);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to enable charge\n");
 
-	return devm_add_action_or_reset(dev, max77705_charger_disable, chg);
+	ret = devm_add_action_or_reset(dev, max77705_charger_stop, chg);
+	if (ret)
+		return ret;
+
+	queue_delayed_work(chg->wqueue, &chg->temp_work, 0);
+
+	return 0;
 }
 
 static const struct of_device_id max77705_charger_of_match[] = {
