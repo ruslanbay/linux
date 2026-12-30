@@ -1265,8 +1265,14 @@ static void max17042_host_temp_work(struct work_struct *work)
 	} else {
 		/* signed, in 1/256 degC */
 		mc = clamp(mc, -40000, 90000);
-		regmap_write(chip->regmap, MAX17042_TEMP,
-			     (u16)DIV_ROUND_CLOSEST(mc * 256, 1000));
+		ret = regmap_write(chip->regmap, MAX17042_TEMP,
+				   (u16)DIV_ROUND_CLOSEST(mc * 256, 1000));
+		if (ret)
+			dev_err_ratelimited(chip->dev,
+					    "failed to update host battery temperature: %d\n",
+					    ret);
+		else
+			power_supply_changed(chip->battery);
 	}
 
 	queue_delayed_work(system_freezable_wq, &chip->temp_work,
@@ -1297,6 +1303,9 @@ static void max17042_init_worker(struct work_struct *work)
 
 	WRITE_ONCE(chip->init_complete, true);
 	power_supply_changed(chip->battery);
+
+	if (chip->host_temp)
+		mod_delayed_work(system_freezable_wq, &chip->temp_work, 0);
 }
 
 #ifdef CONFIG_OF
@@ -1631,7 +1640,6 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 		if (ret)
 			return ret;
 		chip->host_temp = true;
-		queue_delayed_work(system_freezable_wq, &chip->temp_work, 0);
 	}
 
 	if (irq) {
@@ -1671,6 +1679,8 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 		schedule_delayed_work(&chip->work, 0);
 	} else {
 		WRITE_ONCE(chip->init_complete, true);
+		if (chip->host_temp)
+			queue_delayed_work(system_freezable_wq, &chip->temp_work, 0);
 	}
 
 	return 0;
@@ -1743,7 +1753,7 @@ static int max17042_resume(struct device *dev)
 		max17042_enable_soc_alerts(chip);
 	}
 
-	if (chip->host_temp)
+	if (chip->host_temp && READ_ONCE(chip->init_complete))
 		mod_delayed_work(system_freezable_wq, &chip->temp_work, 0);
 
 	return 0;

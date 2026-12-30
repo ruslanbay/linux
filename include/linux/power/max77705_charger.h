@@ -148,7 +148,6 @@
 #define MAX77705_WCIN_HOT_MA		600
 #define MAX77705_WCIN_HOT_LCD_MA	450
 #define MAX77705_WCIN_POLL_MS		10000
-#define MAX77705_DISABLE_SKIP		1
 #define MAX77705_AUTO_SKIP		0
 
 #define AICL_WORK_DELAY_MS		100
@@ -238,6 +237,7 @@ struct max77705_charger_data {
 	bool			bat_cold;	/* charging stopped for the cold */
 	int			zone_misses;	/* looks without the battery zone */
 	bool			unbinding;	/* no more temperature checks */
+	bool			initialized;	/* properties are safe to query */
 	struct power_supply	*psy_chg;
 
 	/* AICL; the lock covers CHGIN_LIM and this state */

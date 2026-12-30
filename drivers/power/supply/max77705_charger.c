@@ -17,6 +17,7 @@
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/thermal.h>
@@ -265,11 +266,11 @@ static int max77705_charger_disable(struct max77705_charger_data *chg)
 static void max77705_charger_stop(void *data)
 {
 	struct max77705_charger_data *chg = data;
-
 	int ret;
 
 	WRITE_ONCE(chg->unbinding, true);
 	cancel_delayed_work_sync(&chg->temp_work);
+	cancel_delayed_work_sync(&chg->wcin_work);
 	ret = max77705_charger_disable(chg);
 	if (ret)
 		dev_err(chg->dev, "unable to disable charger during unbind: %d\n", ret);
@@ -960,6 +961,9 @@ static void max77705_wcin_work(struct work_struct *work)
 	int ma, ceiling = 0, ret;
 	bool changed;
 
+	if (READ_ONCE(chg->unbinding))
+		return;
+
 	ret = regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &ok);
 	if (ret) {
 		dev_err_ratelimited(chg->dev, "wireless input: failed to read status: %d\n", ret);
@@ -1010,16 +1014,6 @@ static void max77705_wcin_work(struct work_struct *work)
 	}
 }
 
-static void max77705_battery_info_release(void *data)
-{
-	struct max77705_charger_data *chg = data;
-
-	if (chg->bat_info) {
-		power_supply_put_battery_info(chg->psy_chg, chg->bat_info);
-		chg->bat_info = NULL;
-	}
-}
-
 static int max77705_charger_initialize(struct max77705_charger_data *chg)
 {
 	struct power_supply_battery_info *info;
@@ -1032,9 +1026,6 @@ static int max77705_charger_initialize(struct max77705_charger_data *chg)
 		return dev_err_probe(chg->dev, err, "error on getting battery info");
 
 	chg->bat_info = info;
-	ret = devm_add_action_or_reset(chg->dev, max77705_battery_info_release, chg);
-	if (ret)
-		return ret;
 
 	/* unlock charger setting protect */
 	/* slowest LX slope */

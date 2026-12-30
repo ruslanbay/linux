@@ -1039,6 +1039,7 @@
 		fuel-gauge@36 {
 			compatible = "maxim,max77705-battery";
 			reg = <0x36>;
+			monitored-battery = <&battery>;
 			power-supplies = <&max77705_charger>;
 			/* fuelgauge,fg_resistor = 2: 5 mOhm, as on the S20 FE and the S10e */
 			shunt-resistor-micro-ohms = <5000>;
