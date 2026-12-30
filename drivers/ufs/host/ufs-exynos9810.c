@@ -720,10 +720,7 @@ static int exynos_ufs_init(struct ufs_hba *hba)
 	exynos_ufs_fmp_init(hba);
 
 	if (ufs_max_seg_size) {
-		ret = dma_set_max_seg_size(hba->dev, ufs_max_seg_size);
-		if (ret)
-			return dev_err_probe(ufs->dev, ret,
-					     "failed to set max DMA segment size\n");
+		dma_set_max_seg_size(hba->dev, ufs_max_seg_size);
 		hba->host->max_segment_size = ufs_max_seg_size;
 	}
 
