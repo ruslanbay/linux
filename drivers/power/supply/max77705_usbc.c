@@ -347,7 +347,8 @@ static int max77705_usbc_opcode(struct max77705_usbc *u, u8 op, const u8 *data,
 		return ret;
 
 	buf[0] = op;
-	memcpy(&buf[1], data, wlen);
+	if (wlen)
+		memcpy(&buf[1], data, wlen);
 	ret = regmap_bulk_write(u->regmap, MAX77705_USBC_OPCODE_W, buf, wlen + 1);
 	if (ret)
 		return ret;
@@ -486,17 +487,6 @@ static unsigned int max77705_usbc_pdo_ma(struct max77705_usbc *u, u32 pdo)
 	unsigned int mv = pdo_fixed_voltage(pdo);
 
 	return min(pdo_max_current(pdo), mv ? u->max_mw * 1000 / mv : 0);
-}
-
-static bool max77705_usbc_has_pps(struct max77705_usbc *u)
-{
-	unsigned int i;
-
-	for (i = 0; i < u->npdos; i++)
-		if (pdo_type(u->pdos[i]) == PDO_TYPE_APDO &&
-		    pdo_apdo_type(u->pdos[i]) == APDO_TYPE_PPS)
-			return true;
-	return false;
 }
 
 static int max77705_usbc_charger_set(struct max77705_usbc *u,
@@ -671,10 +661,14 @@ static void max77705_usbc_get_charger(struct max77705_usbc *u)
 	u->charger = power_supply_get_by_name(max77705_usbc_supplied_to[0]);
 	if (!u->charger)
 		return;
-	if (!power_supply_get_property(u->charger, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val))
+	if (!power_supply_get_property(u->charger, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val)) {
 		u->saved_ilim_ua = val.intval;
-	if (!power_supply_get_property(u->charger, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, &val))
+		u->ilim_ua = val.intval;
+	}
+	if (!power_supply_get_property(u->charger, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, &val)) {
 		u->saved_cc_ua = val.intval;
+		u->cc_ua = val.intval;
+	}
 }
 
 /* Gives the charger the input and charge current the source and the battery allow. */
@@ -687,9 +681,20 @@ static void max77705_usbc_apply(struct max77705_usbc *u)
 		return;
 
 	if (!u->online) {
-		/* a new plug starts low until it says more */
-		ilim = u->sdp_ua;
-		cc = u->sdp_ua;
+		/*
+		 * The charger also serves WCIN. Do not impose a USB input/charge
+		 * limit when no USB source is attached; restore the settings that
+		 * were in place before this driver took control.
+		 */
+		if (u->saved_ilim_ua > 0 && u->ilim_ua != u->saved_ilim_ua &&
+		    !max77705_usbc_charger_set(u, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+					       u->saved_ilim_ua))
+			u->ilim_ua = u->saved_ilim_ua;
+		if (u->saved_cc_ua > 0 && u->cc_ua != u->saved_cc_ua &&
+		    !max77705_usbc_charger_set(u, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
+					       u->saved_cc_ua))
+			u->cc_ua = u->saved_cc_ua;
+		return;
 	} else {
 		ilim = clamp_t(int, u->max_ma * 1000, CHGIN_MIN_UA, CHGIN_MAX_UA);
 		/* about to ask an adapter for more volts: little current meanwhile */
@@ -1053,7 +1058,7 @@ static void max77705_usbc_dp_off(struct max77705_usbc *u)
 		max77705_usbc_dp_reset(u);
 	u->dp_pd = 0;
 	u->dp_vdm = 0;
-	if (!u->dp_init)
+	if (!u->dp_init && u->dp_vdm_mask < 0)
 		return;
 	u->dp_init = false;
 	if (u->dp_vdm_mask >= 0 &&
@@ -1144,7 +1149,7 @@ static unsigned long max77705_usbc_dp_next(struct max77705_usbc *u)
 	return 0;
 }
 
-static void max77705_usbc_update(struct max77705_usbc *u)
+static int max77705_usbc_update(struct max77705_usbc *u)
 {
 	bool online, was_online = u->online;
 	enum power_supply_usb_type type;
@@ -1157,7 +1162,7 @@ static void max77705_usbc_update(struct max77705_usbc *u)
 	ret = regmap_bulk_read(u->regmap, MAX77705_USBC_STATUS1, st, sizeof(st));
 	if (ret) {
 		dev_warn_ratelimited(u->dev, "status read: %d\n", ret);
-		return;
+		return ret;
 	}
 	chgtyp = FIELD_GET(BC_CHGTYP, st[ST_BC]);
 	cci = FIELD_GET(CC0_ISTAT, st[ST_CC0]);
@@ -1190,7 +1195,7 @@ static void max77705_usbc_update(struct max77705_usbc *u)
 			power_supply_changed(u->psy);
 		}
 		max77705_usbc_apply(u);
-		return;
+		return 0;
 	}
 
 	if (ccstat == CCSTAT_SINK && (st[ST_PD1] & PD1_PSRDY) &&
@@ -1207,38 +1212,45 @@ static void max77705_usbc_update(struct max77705_usbc *u)
 		}
 		if (best)
 			contract_mv = pdo_fixed_voltage(u->pdos[best - 1]);
-		type = max77705_usbc_has_pps(u) ? POWER_SUPPLY_USB_TYPE_PD_PPS :
-						  POWER_SUPPLY_USB_TYPE_PD;
+		type = pdo_type(pdo) == PDO_TYPE_APDO &&
+		       pdo_apdo_type(pdo) == APDO_TYPE_PPS ?
+			       POWER_SUPPLY_USB_TYPE_PD_PPS : POWER_SUPPLY_USB_TYPE_PD;
 		snprintf(why, sizeof(why), "PD %u mV %u mA (PDO %u of %u)", mv,
 			 pdo_type(pdo) == PDO_TYPE_FIXED ? pdo_max_current(pdo) : 0,
 			 u->sel, u->npdos);
 
-		if (best && best != u->sel && !u->requested) {
+		if (best && best != u->sel) {
 			u32 bpdo = u->pdos[best - 1];
-			u8 num = best, res = 0xff, resp[2];
 
-			u->requested = true;
-			/*
-			 * Lower the input limit to what the new PDO allows
-			 * first: the charger must not pull the old current at
-			 * the new voltage before the next update.
-			 */
-			u->max_ma = min(ma, max77705_usbc_pdo_ma(u, bpdo));
-			u->mv = mv;
-			max77705_usbc_apply(u);
-			if (!max77705_usbc_opcode(u, OP_SRCCAP_REQUEST, &num, 1, resp, 1))
-				res = resp[1];
-			dev_info(u->dev, "asked for PDO %u (%u mV %u mA): %s\n", best,
-				 pdo_fixed_voltage(bpdo), pdo_max_current(bpdo),
-				 res == 0 ? "sent" : res == 0xfe ? "SinkTxNg" :
-				 res == 0xff ? "not ready" : "error");
-			if (res) {
-				u->requested = false;
-			} else {
-				/* keep the lowered limit until the new contract shows */
-				u->recheck = true;
-				return;
+			/* Retain this cap on every poll until the selected PDO changes. */
+			ma = min(ma, max77705_usbc_pdo_ma(u, bpdo));
+			if (!u->requested) {
+				u8 num = best, res = 0xff, resp[2];
+
+				u->requested = true;
+				/*
+				 * Lower the input limit before asking for the PDO:
+				 * the charger must not draw the old current at the
+				 * new voltage while the source changes its contract.
+				 */
+				u->online = true;
+				u->max_ma = ma;
+				u->mv = mv;
+				u->src_cc_ua = src_cc;
+				max77705_usbc_apply(u);
+				if (!max77705_usbc_opcode(u, OP_SRCCAP_REQUEST, &num, 1, resp, 1))
+					res = resp[1];
+				dev_info(u->dev, "asked for PDO %u (%u mV %u mA): %s\n", best,
+					 pdo_fixed_voltage(bpdo), pdo_max_current(bpdo),
+					 res == 0 ? "sent" : res == 0xfe ? "SinkTxNg" :
+					 res == 0xff ? "not ready" : "error");
+				if (res)
+					u->requested = false;
+				else
+					u->recheck = true;
 			}
+		} else {
+			u->requested = false;
 		}
 	} else if (cci == CCI_3_0A || cci == CCI_1_5A) {
 		ma = cci == CCI_3_0A ? 3000 : 1500;
@@ -1281,6 +1293,7 @@ static void max77705_usbc_update(struct max77705_usbc *u)
 		power_supply_changed(u->psy);
 	}
 	max77705_usbc_apply(u);
+	return 0;
 }
 
 static void max77705_usbc_work(struct work_struct *work)
@@ -1288,12 +1301,16 @@ static void max77705_usbc_work(struct work_struct *work)
 	struct max77705_usbc *u = container_of(to_delayed_work(work),
 					       struct max77705_usbc, work);
 	unsigned long next;
+	int ret;
 
 	mutex_lock(&u->lock);
 	u->event = false;
-	max77705_usbc_update(u);
-	max77705_usbc_dp(u);
+	ret = max77705_usbc_update(u);
+	if (!ret)
+		max77705_usbc_dp(u);
 	next = u->irq > 0 ? (u->online ? TEMP_POLL_MS : 0) : POLL_MS;
+	if (ret)
+		next = POLL_MS;
 	if (max77705_usbc_dp_next(u))
 		next = min_t(unsigned long, next ?: POLL_MS, max77705_usbc_dp_next(u));
 	/*
@@ -1327,6 +1344,7 @@ static irqreturn_t max77705_usbc_irq(int irq, void *data)
 	struct max77705_usbc *u = data;
 	bool event;
 	u8 ints[4];
+	int ret;
 
 	/*
 	 * An opcode's answer (APCmdResI) raises the interrupt too: the opcode
@@ -1334,8 +1352,8 @@ static irqreturn_t max77705_usbc_irq(int irq, void *data)
 	 * An update for it would read the source caps with an opcode again.
 	 */
 	mutex_lock(&u->lock);
-	max77705_usbc_read_ints(u, ints);
-	event = u->event;
+	ret = max77705_usbc_read_ints(u, ints);
+	event = ret || u->event;
 	mutex_unlock(&u->lock);
 	if (event)
 		mod_delayed_work(system_freezable_power_efficient_wq, &u->work, 0);
@@ -1356,6 +1374,7 @@ static int max77705_usbc_get_property(struct power_supply *psy,
 {
 	struct max77705_usbc *u = power_supply_get_drvdata(psy);
 
+	mutex_lock(&u->lock);
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
 		val->intval = u->online;
@@ -1373,8 +1392,10 @@ static int max77705_usbc_get_property(struct power_supply *psy,
 		val->intval = u->max_ma * 1000;
 		break;
 	default:
+		mutex_unlock(&u->lock);
 		return -EINVAL;
 	}
+	mutex_unlock(&u->lock);
 	return 0;
 }
 
