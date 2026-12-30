@@ -766,6 +766,7 @@ static int exynos_ufs_link_startup_notify(struct ufs_hba *hba,
 
 	switch (status) {
 	case PRE_CHANGE:
+		ufs->act_pmd.lane = 0;
 		exynos_ufs_config_intr(ufs, DFES_DEF_DL_ERRS, HCI_ERROR_EN_DL_LAYER);
 		exynos_ufs_config_intr(ufs, DFES_DEF_N_ERRS, HCI_ERROR_EN_N_LAYER);
 		exynos_ufs_config_intr(ufs, DFES_DEF_T_ERRS, HCI_ERROR_EN_T_LAYER);
