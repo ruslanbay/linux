@@ -823,19 +823,30 @@ static int exynos_ufs_negotiate_pwr_mode(struct ufs_hba *hba,
 {
 	struct exynos9810_ufs *ufs = to_exynos_ufs(hba);
 	struct uic_pwr_mode *req = &ufs->req_pmd;
+	u8 gear = min_t(u8, desired->gear_rx, desired->gear_tx);
+	u8 lanes = min_t(u8, desired->lane_rx, desired->lane_tx);
 
-	final->gear_rx = min_t(u8, desired->gear_rx, req->gear);
-	final->gear_tx = min_t(u8, desired->gear_tx, req->gear);
-	final->lane_rx = min_t(u8, min_t(u8, desired->lane_rx, req->lane),
-				 ufs->available_rx_lanes);
-	final->lane_tx = min_t(u8, min_t(u8, desired->lane_tx, req->lane),
-				 ufs->available_tx_lanes);
+	/*
+	 * The Exynos 9810 calibration tables use one gear and lane count for
+	 * both directions. Negotiate a symmetric mode bounded by the weaker
+	 * direction and by the PHY's available lanes.
+	 */
+	gear = min(gear, req->gear);
+	lanes = min(lanes, req->lane);
+	lanes = min_t(u8, lanes,
+		      min_t(u8, ufs->available_rx_lanes,
+			    ufs->available_tx_lanes));
+
+	final->gear_rx = gear;
+	final->gear_tx = gear;
+	final->lane_rx = lanes;
+	final->lane_tx = lanes;
 	final->pwr_rx = req->mode;
 	final->pwr_tx = req->mode;
 	final->hs_rate = req->hs_series;
 
-	ufs->act_pmd.gear = final->gear_rx;
-	ufs->act_pmd.lane = final->lane_rx;
+	ufs->act_pmd.gear = gear;
+	ufs->act_pmd.lane = lanes;
 	ufs->act_pmd.mode = req->mode;
 	ufs->act_pmd.hs_series = req->hs_series;
 
