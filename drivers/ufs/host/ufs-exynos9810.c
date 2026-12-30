@@ -141,8 +141,9 @@ struct exynos9810_ufs {
 	u32 available_rx_lanes;
 	u32 available_tx_lanes;
 
-	struct uic_pwr_mode req_pmd;	/* what the board asks for */
-	struct uic_pwr_mode act_pmd;	/* what was negotiated */
+	struct uic_pwr_mode req_pmd;	/* board power-mode limits */
+	struct uic_pwr_mode act_pmd;	/* last successfully applied mode */
+	struct uic_pwr_mode pending_pmd;	/* mode being negotiated */
 
 	struct ufs_cal_param *cal;
 };
@@ -249,15 +250,14 @@ unsigned long ufs_lld_calc_timeout(const unsigned int ms)
 
 static int exynos_ufs_cal(struct exynos9810_ufs *ufs,
 			  ufs_cal_errno (*fn)(struct ufs_cal_param *),
-			  const char *what)
+			  const char *what, struct uic_pwr_mode *pmd)
 {
 	ufs_cal_errno err;
 
 	ufs->cal->mclk_rate = ufs->mclk_rate;
-	ufs->cal->target_lane = ufs->act_pmd.lane ?:
-				 ufs->available_rx_lanes;
+	ufs->cal->target_lane = pmd->lane ?: ufs->available_rx_lanes;
 	ufs->cal->available_lane = ufs->available_rx_lanes;
-	ufs->cal->pmd = &ufs->act_pmd;
+	ufs->cal->pmd = pmd;
 
 	err = fn(ufs->cal);
 	if (err != UFS_CAL_NO_ERROR) {
@@ -492,8 +492,6 @@ static int exynos_ufs_parse_dt(struct exynos9810_ufs *ufs)
 	ufs->sysreg_mask = args.args[1];
 	ufs->sysreg_bits = args.args[2];
 
-	ufs->req_pmd.mode = FAST_MODE;
-	ufs->req_pmd.hs_series = PA_HS_MODE_B;
 	if (of_property_read_u8(np, "samsung,pmd-attr-lane", &val))
 		val = 1;
 	if (!val || val > 2)
@@ -660,7 +658,6 @@ static int exynos_ufs_init(struct ufs_hba *hba)
 	ufs->dev = hba->dev;
 	ufs->hba = hba;
 	ufs->cal->host = ufs;
-	ufshcd_set_variant(hba, ufs);
 
 	ufs->reg_hci = devm_platform_ioremap_resource_byname(pdev, "vs_hci");
 	if (IS_ERR(ufs->reg_hci))
@@ -723,6 +720,8 @@ static int exynos_ufs_init(struct ufs_hba *hba)
 		dma_set_max_seg_size(hba->dev, ufs_max_seg_size);
 		hba->host->max_segment_size = ufs_max_seg_size;
 	}
+
+	ufshcd_set_variant(hba, ufs);
 
 	return 0;
 }
@@ -807,14 +806,30 @@ static int exynos_ufs_link_startup_notify(struct ufs_hba *hba,
 		}
 
 		ufs->mclk_rate = clk_get_rate(ufs->clk_unipro);
-		ret = exynos_ufs_cal(ufs, ufs_cal_pre_link, "pre-link");
+		ret = exynos_ufs_cal(ufs, ufs_cal_pre_link, "pre-link", &ufs->act_pmd);
 		exynos_ufs_dump_state(ufs, "pre-link");
 		return ret;
 	case POST_CHANGE:
-		return exynos_ufs_cal(ufs, ufs_cal_post_link, "post-link");
+		return exynos_ufs_cal(ufs, ufs_cal_post_link, "post-link", &ufs->act_pmd);
 	default:
 		return 0;
 	}
+}
+
+static bool exynos_ufs_is_hs_mode(u32 mode)
+{
+	return mode == FAST_MODE || mode == FASTAUTO_MODE;
+}
+
+static void exynos_ufs_update_cal_pmd(struct uic_pwr_mode *pmd,
+				      const struct ufs_pa_layer_attr *params)
+{
+	pmd->gear = min(params->gear_rx, params->gear_tx);
+	pmd->lane = min(params->lane_rx, params->lane_tx);
+	pmd->mode = exynos_ufs_is_hs_mode(params->pwr_rx) &&
+		    exynos_ufs_is_hs_mode(params->pwr_tx) ?
+		    FAST_MODE : SLOW_MODE;
+	pmd->hs_series = params->hs_rate;
 }
 
 static int exynos_ufs_negotiate_pwr_mode(struct ufs_hba *hba,
@@ -823,32 +838,32 @@ static int exynos_ufs_negotiate_pwr_mode(struct ufs_hba *hba,
 {
 	struct exynos9810_ufs *ufs = to_exynos_ufs(hba);
 	struct uic_pwr_mode *req = &ufs->req_pmd;
-	u8 gear = min_t(u8, desired->gear_rx, desired->gear_tx);
-	u8 lanes = min_t(u8, desired->lane_rx, desired->lane_tx);
+	u32 gear = min(desired->gear_rx, desired->gear_tx);
+	u32 lanes = min(desired->lane_rx, desired->lane_tx);
 
 	/*
 	 * The Exynos 9810 calibration tables use one gear and lane count for
 	 * both directions. Negotiate a symmetric mode bounded by the weaker
-	 * direction and by the PHY's available lanes.
+	 * direction and by the PHY's available lanes. The board gear limit is
+	 * an HS limit; PWM gears are already bounded by the core negotiation.
 	 */
-	gear = min(gear, req->gear);
-	lanes = min(lanes, req->lane);
-	lanes = min_t(u8, lanes,
-		      min_t(u8, ufs->available_rx_lanes,
-			    ufs->available_tx_lanes));
+	if (exynos_ufs_is_hs_mode(desired->pwr_rx) ||
+	    exynos_ufs_is_hs_mode(desired->pwr_tx))
+		gear = min_t(u32, gear, req->gear);
+
+	lanes = min_t(u32, lanes, req->lane);
+	lanes = min_t(u32, lanes,
+		      min(ufs->available_rx_lanes, ufs->available_tx_lanes));
 
 	final->gear_rx = gear;
 	final->gear_tx = gear;
 	final->lane_rx = lanes;
 	final->lane_tx = lanes;
-	final->pwr_rx = req->mode;
-	final->pwr_tx = req->mode;
-	final->hs_rate = req->hs_series;
+	final->pwr_rx = desired->pwr_rx;
+	final->pwr_tx = desired->pwr_tx;
+	final->hs_rate = desired->hs_rate;
 
-	ufs->act_pmd.gear = gear;
-	ufs->act_pmd.lane = lanes;
-	ufs->act_pmd.mode = req->mode;
-	ufs->act_pmd.hs_series = req->hs_series;
+	exynos_ufs_update_cal_pmd(&ufs->pending_pmd, final);
 
 	return 0;
 }
@@ -861,12 +876,25 @@ static int exynos_ufs_pwr_change_notify(struct ufs_hba *hba,
 
 	switch (status) {
 	case PRE_CHANGE:
-		return exynos_ufs_cal(ufs, ufs_cal_pre_pmc, "pre-pmc");
+		if (!final)
+			return -EINVAL;
+
+		exynos_ufs_update_cal_pmd(&ufs->pending_pmd, final);
+		return exynos_ufs_cal(ufs, ufs_cal_pre_pmc, "pre-pmc",
+				      &ufs->pending_pmd);
 	case POST_CHANGE:
+		if (!final) {
+			dev_warn(ufs->dev,
+				 "power mode change failed; retaining active calibration mode\n");
+			return 0;
+		}
+
+		exynos_ufs_update_cal_pmd(&ufs->act_pmd, final);
 		dev_info(ufs->dev, "power mode: M(%d) G(%d) L(%d) HS-series(%d)\n",
 			 ufs->act_pmd.mode, ufs->act_pmd.gear,
 			 ufs->act_pmd.lane, ufs->act_pmd.hs_series);
-		return exynos_ufs_cal(ufs, ufs_cal_post_pmc, "post-pmc");
+		return exynos_ufs_cal(ufs, ufs_cal_post_pmc, "post-pmc",
+				      &ufs->act_pmd);
 	default:
 		return 0;
 	}
@@ -943,9 +971,9 @@ static void exynos_ufs_hibern8_notify(struct ufs_hba *hba, enum uic_cmd_dme cmd,
 	struct exynos9810_ufs *ufs = to_exynos_ufs(hba);
 
 	if (status == PRE_CHANGE && cmd == UIC_CMD_DME_HIBER_EXIT)
-		exynos_ufs_cal(ufs, ufs_cal_pre_h8_exit, "pre-h8-exit");
+		exynos_ufs_cal(ufs, ufs_cal_pre_h8_exit, "pre-h8-exit", &ufs->act_pmd);
 	else if (status == POST_CHANGE && cmd == UIC_CMD_DME_HIBER_ENTER)
-		exynos_ufs_cal(ufs, ufs_cal_post_h8_enter, "post-h8-enter");
+		exynos_ufs_cal(ufs, ufs_cal_post_h8_enter, "post-h8-enter", &ufs->act_pmd);
 }
 
 static int exynos_ufs_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
