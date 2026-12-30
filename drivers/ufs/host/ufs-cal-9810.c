@@ -413,8 +413,7 @@ static inline ufs_cal_errno ufs_cal_wait_pll_lock(void *hba,
 					u32 addr, u32 mask)
 {
 	u32 delay_us = 1;
-	u32 period_ms = 1;
-	u32 reg;
+		u32 reg;
 	unsigned long timeout = ufs_lld_get_time_count(0) + ufs_cal_lock_timeout;
 
 	do {
@@ -422,7 +421,7 @@ static inline ufs_cal_errno ufs_cal_wait_pll_lock(void *hba,
 		if (mask == (reg & mask))
 			return UFS_CAL_NO_ERROR;
 		ufs_lld_usleep_delay(delay_us, delay_us);
-	} while ((long)(ufs_lld_get_time_count(period_ms) - timeout) >= 0);
+	} while ((long)(ufs_lld_get_time_count(0) - timeout) < 0);
 
 	return UFS_CAL_ERROR;
 }
@@ -431,8 +430,7 @@ static inline ufs_cal_errno ufs_cal_wait_cdr_lock(void *hba,
 					u32 addr, u32 mask, int lane)
 {
 	u32 delay_us = 1;
-	u32 period_ms = 1;
-	u32 reg;
+		u32 reg;
 	unsigned long timeout = ufs_lld_get_time_count(0) + ufs_cal_lock_timeout;
 
 	do {
@@ -440,7 +438,7 @@ static inline ufs_cal_errno ufs_cal_wait_cdr_lock(void *hba,
 		if (mask == (reg & mask))
 			return UFS_CAL_NO_ERROR;
 		ufs_lld_usleep_delay(delay_us, delay_us);
-	} while ((long)(ufs_lld_get_time_count(period_ms) - timeout) >= 0);
+	} while ((long)(ufs_lld_get_time_count(0) - timeout) < 0);
 
 	return UFS_CAL_ERROR;
 
@@ -470,34 +468,41 @@ static ufs_cal_errno ufs_cal_config_uic(struct ufs_cal_param *p,
 			case UNIPRO_STD_MIB:
 			case UNIPRO_DBG_MIB:
 				if (i == 0)
-					ufs_lld_dme_set(hba, UIC_ARG_MIB(cfg->addr),
-						cfg->val);
+					if (ufs_lld_dme_set(hba, UIC_ARG_MIB(cfg->addr),
+						cfg->val))
+					return UFS_CAL_ERROR;
 				break;
 			case PHY_PCS_RXTX:
-				ufs_lld_dme_set(hba, UIC_ARG_MIB_SEL(cfg->addr, i),
-						cfg->val);
+				if (ufs_lld_dme_set(hba, UIC_ARG_MIB_SEL(cfg->addr, i),
+						cfg->val))
+					return UFS_CAL_ERROR;
 				break;
 			case UNIPRO_DBG_PRD:
 				if (i == 0)
-					ufs_lld_dme_set(hba, UIC_ARG_MIB(cfg->addr),
-						UNIPRO_MCLK_PERIOD(p));
+					if (ufs_lld_dme_set(hba, UIC_ARG_MIB(cfg->addr),
+						UNIPRO_MCLK_PERIOD(p)))
+					return UFS_CAL_ERROR;
 				break;
 			case PHY_PCS_RX:
-				ufs_lld_dme_set(hba, UIC_ARG_MIB_SEL(cfg->addr,
-					RX_LANE_0+i), cfg->val);
+				if (ufs_lld_dme_set(hba, UIC_ARG_MIB_SEL(cfg->addr,
+					RX_LANE_0+i), cfg->val))
+					return UFS_CAL_ERROR;
 				break;
 			case PHY_PCS_TX:
-				ufs_lld_dme_set(hba, UIC_ARG_MIB_SEL(cfg->addr,
-					TX_LANE_0+i), cfg->val);
+				if (ufs_lld_dme_set(hba, UIC_ARG_MIB_SEL(cfg->addr,
+					TX_LANE_0+i), cfg->val))
+					return UFS_CAL_ERROR;
 				break;
 			case PHY_PCS_RX_PRD:
-				ufs_lld_dme_set(hba, UIC_ARG_MIB_SEL(cfg->addr,
-					RX_LANE_0+i), UNIPRO_MCLK_PERIOD(p));
+				if (ufs_lld_dme_set(hba, UIC_ARG_MIB_SEL(cfg->addr,
+					RX_LANE_0+i), UNIPRO_MCLK_PERIOD(p)))
+					return UFS_CAL_ERROR;
 				break;
 
 			case PHY_PCS_TX_PRD:
-				ufs_lld_dme_set(hba, UIC_ARG_MIB_SEL(cfg->addr,
-					TX_LANE_0+i), UNIPRO_MCLK_PERIOD(p));
+				if (ufs_lld_dme_set(hba, UIC_ARG_MIB_SEL(cfg->addr,
+					TX_LANE_0+i), UNIPRO_MCLK_PERIOD(p)))
+					return UFS_CAL_ERROR;
 				break;
 			case PHY_PMA_COMN:
 				if (i == 0)
@@ -509,9 +514,9 @@ static ufs_cal_errno ufs_cal_config_uic(struct ufs_cal_param *p,
 						PHY_PMA_TRSV_ADDR(cfg->addr, i));
 				break;
 			case PHY_PMA_TRSV_LANE1_SQ_OFF:
-				if (i == 1)
+				if (i == 0)
 					ufs_lld_pma_write(hba, cfg->val,
-						PHY_PMA_TRSV_ADDR(cfg->addr, i));
+						PHY_PMA_TRSV_ADDR(cfg->addr, 1));
 				break;
 			case UNIPRO_DBG_APB:
 				ufs_lld_unipro_write(hba, cfg->val, cfg->addr);
@@ -555,24 +560,32 @@ static ufs_cal_errno ufs_cal_config_uic(struct ufs_cal_param *p,
  * Activate time: host < device
  * Hibern time: host > device
  */
-static void ufs_cal_calib_hibern8_values(void *hba)
+static ufs_cal_errno ufs_cal_calib_hibern8_values(void *hba)
 {
-	u32 hw_cap_min_tactivate;
-	u32 peer_rx_min_actv_time_cap;
-	u32 max_rx_hibern8_time_cap;
+	u32 hw_cap_min_tactivate = 0;
+	u32 peer_rx_min_actv_time_cap = 0;
+	u32 max_rx_hibern8_time_cap = 0;
 
-	ufs_lld_dme_get(hba, UIC_ARG_MIB_SEL(0x8F, RX_LANE_0),
-			&hw_cap_min_tactivate);	/* HW Capability of MIN_TACTIVATE */
+	if (ufs_lld_dme_get(hba, UIC_ARG_MIB_SEL(0x8F, RX_LANE_0),
+			    &hw_cap_min_tactivate))
+		return UFS_CAL_ERROR;
 
-	ufs_lld_dme_get(hba, UIC_ARG_MIB(0x15A8),
-			&peer_rx_min_actv_time_cap);	/* PA_TActivate */
-	ufs_lld_dme_get(hba, UIC_ARG_MIB(0x15A7),
-			&max_rx_hibern8_time_cap);	/* PA_Hibern8Time */
+	if (ufs_lld_dme_get(hba, UIC_ARG_MIB(0x15A8),
+			    &peer_rx_min_actv_time_cap) ||
+	    ufs_lld_dme_get(hba, UIC_ARG_MIB(0x15A7),
+			    &max_rx_hibern8_time_cap))
+		return UFS_CAL_ERROR;
 
-	if (peer_rx_min_actv_time_cap >= hw_cap_min_tactivate)
-		ufs_lld_dme_peer_set(hba, UIC_ARG_MIB(0x15A8),
-				peer_rx_min_actv_time_cap + 1);
-	ufs_lld_dme_set(hba, UIC_ARG_MIB(0x15A7), max_rx_hibern8_time_cap + 1);
+	if (peer_rx_min_actv_time_cap >= hw_cap_min_tactivate &&
+	    ufs_lld_dme_peer_set(hba, UIC_ARG_MIB(0x15A8),
+				 peer_rx_min_actv_time_cap + 1))
+		return UFS_CAL_ERROR;
+
+	if (ufs_lld_dme_set(hba, UIC_ARG_MIB(0x15A7),
+			    max_rx_hibern8_time_cap + 1))
+		return UFS_CAL_ERROR;
+
+	return UFS_CAL_NO_ERROR;
 }
 
 ufs_cal_errno ufs_cal_post_h8_enter(struct ufs_cal_param *p)
@@ -612,19 +625,16 @@ ufs_cal_errno ufs_cal_pre_pmc(struct ufs_cal_param *p)
 		return UFS_CAL_INV_ARG;
 
 	/*
-	 * If a number of target lanes is 1 and a host's
-	 * a number of available lanes is 2,
-	 * you should turn off phy power of lane #1.
-	 *
-	 * This must be modified when a number of avaiable lanes
-	 * would grow in the future.
+	 * If a single lane is negotiated on a two-lane PHY, turn off
+	 * the unused second lane before applying the power-mode settings.
 	 */
-	if ((p->available_lane == 2) && (p->target_lane == 1))
+	if (p->available_lane == 2 && p->target_lane == 1) {
 		ret = ufs_cal_config_uic(p, lane1_sq_off, NULL);
+		if (ret != UFS_CAL_NO_ERROR)
+			return ret;
+	}
 
-	ret = ufs_cal_config_uic(p, cfg, p->pmd);
-
-	return ret;
+	return ufs_cal_config_uic(p, cfg, p->pmd);
 }
 
 /*
@@ -652,13 +662,13 @@ ufs_cal_errno ufs_cal_post_pmc(struct ufs_cal_param *p)
 
 ufs_cal_errno ufs_cal_post_link(struct ufs_cal_param *p)
 {
-	ufs_cal_errno ret = UFS_CAL_NO_ERROR;
+	ufs_cal_errno ret;
 
-	ufs_cal_calib_hibern8_values(p->host);
+	ret = ufs_cal_calib_hibern8_values(p->host);
+	if (ret != UFS_CAL_NO_ERROR)
+		return ret;
 
-	ret = ufs_cal_config_uic(p, post_init_cfg, NULL);
-
-	return ret;
+	return ufs_cal_config_uic(p, post_init_cfg, NULL);
 }
 
 ufs_cal_errno ufs_cal_pre_link(struct ufs_cal_param *p)
@@ -676,7 +686,7 @@ ufs_cal_errno ufs_cal_init(struct ufs_cal_param *p, int idx)
 	 * Return if innput index is greater than
 	 * the maximum that cal supports
 	 */
-	if (idx >= NUM_OF_UFS_HOST)
+	if (idx < 0 || idx >= NUM_OF_UFS_HOST)
 		return UFS_CAL_INV_ARG;
 
 	ufs_cal[idx] = p;

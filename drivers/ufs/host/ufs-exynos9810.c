@@ -138,8 +138,8 @@ struct exynos9810_ufs {
 	struct clk *clk_unipro;
 	u32 mclk_rate;
 
-	u32 num_rx_lanes;
-	u32 num_tx_lanes;
+	u32 available_rx_lanes;
+	u32 available_tx_lanes;
 
 	struct uic_pwr_mode req_pmd;	/* what the board asks for */
 	struct uic_pwr_mode act_pmd;	/* what was negotiated */
@@ -176,25 +176,25 @@ static inline u32 ufsp_readl(struct exynos9810_ufs *ufs, u32 reg)
  * Hooks the calibration code calls back into. The handle it hands around is
  * this driver's own state, set up as cal_param->host.
  */
-void ufs_lld_dme_set(void *h, u32 addr, u32 val)
+int ufs_lld_dme_set(void *h, u32 addr, u32 val)
 {
 	struct exynos9810_ufs *ufs = h;
 
-	ufshcd_dme_set_attr(ufs->hba, addr, ATTR_SET_NOR, val, DME_LOCAL);
+	return ufshcd_dme_set_attr(ufs->hba, addr, ATTR_SET_NOR, val, DME_LOCAL);
 }
 
-void ufs_lld_dme_get(void *h, u32 addr, u32 *val)
+int ufs_lld_dme_get(void *h, u32 addr, u32 *val)
 {
 	struct exynos9810_ufs *ufs = h;
 
-	ufshcd_dme_get_attr(ufs->hba, addr, val, DME_LOCAL);
+	return ufshcd_dme_get_attr(ufs->hba, addr, val, DME_LOCAL);
 }
 
-void ufs_lld_dme_peer_set(void *h, u32 addr, u32 val)
+int ufs_lld_dme_peer_set(void *h, u32 addr, u32 val)
 {
 	struct exynos9810_ufs *ufs = h;
 
-	ufshcd_dme_set_attr(ufs->hba, addr, ATTR_SET_NOR, val, DME_PEER);
+	return ufshcd_dme_set_attr(ufs->hba, addr, ATTR_SET_NOR, val, DME_PEER);
 }
 
 void ufs_lld_pma_write(void *h, u32 val, u32 addr)
@@ -254,8 +254,9 @@ static int exynos_ufs_cal(struct exynos9810_ufs *ufs,
 	ufs_cal_errno err;
 
 	ufs->cal->mclk_rate = ufs->mclk_rate;
-	ufs->cal->target_lane = ufs->num_rx_lanes;
-	ufs->cal->available_lane = ufs->num_rx_lanes;
+	ufs->cal->target_lane = ufs->act_pmd.lane ?:
+				 ufs->available_rx_lanes;
+	ufs->cal->available_lane = ufs->available_rx_lanes;
 	ufs->cal->pmd = &ufs->act_pmd;
 
 	err = fn(ufs->cal);
@@ -267,13 +268,14 @@ static int exynos_ufs_cal(struct exynos9810_ufs *ufs,
 	return 0;
 }
 
-static void exynos_ufs_ctrl_phy_pwr(struct exynos9810_ufs *ufs, bool en)
+static int exynos_ufs_ctrl_phy_pwr(struct exynos9810_ufs *ufs, bool en)
 {
 	if (IS_ERR_OR_NULL(ufs->pmu))
-		return;
+		return -EINVAL;
 
-	regmap_update_bits(ufs->pmu, ufs->pmu_phy_ctrl,
-			   PMU_UFS_PHY_CTRL_EN, en ? PMU_UFS_PHY_CTRL_EN : 0);
+	return regmap_update_bits(ufs->pmu, ufs->pmu_phy_ctrl,
+				  PMU_UFS_PHY_CTRL_EN,
+				  en ? PMU_UFS_PHY_CTRL_EN : 0);
 }
 
 static void exynos_ufs_ctrl_auto_hci_clk(struct exynos9810_ufs *ufs, bool en)
@@ -415,13 +417,13 @@ static int exynos_ufs_host_reset(struct exynos9810_ufs *ufs)
 	return -ETIMEDOUT;
 }
 
-static void exynos_ufs_config_sysreg(struct exynos9810_ufs *ufs)
+static int exynos_ufs_config_sysreg(struct exynos9810_ufs *ufs)
 {
 	if (IS_ERR_OR_NULL(ufs->sysreg))
-		return;
+		return -EINVAL;
 
-	regmap_update_bits(ufs->sysreg, ufs->sysreg_offset,
-			   ufs->sysreg_mask, ufs->sysreg_bits);
+	return regmap_update_bits(ufs->sysreg, ufs->sysreg_offset,
+				  ufs->sysreg_mask, ufs->sysreg_bits);
 }
 
 static int exynos_ufs_get_clks(struct exynos9810_ufs *ufs)
@@ -462,6 +464,10 @@ static int exynos_ufs_parse_dt(struct exynos9810_ufs *ufs)
 	/* Default matches the vendor driver; star2lte's DT says 5. */
 	if (of_property_read_u32(np, "hw-rev", &ufs->hw_rev))
 		ufs->hw_rev = UFS_VER_0004;
+	if (ufs->hw_rev != UFS_VER_0004 && ufs->hw_rev != UFS_VER_0005)
+		return dev_err_probe(ufs->dev, -EINVAL,
+				     "unsupported UFS hardware revision %u\n",
+				     ufs->hw_rev);
 
 	ufs->pmu = syscon_regmap_lookup_by_phandle_args(np, "samsung,pmu-syscon",
 							1, &ufs->pmu_phy_ctrl);
@@ -474,23 +480,33 @@ static int exynos_ufs_parse_dt(struct exynos9810_ufs *ufs)
 	 * the dma-coherent property, or transfers land in stale memory.
 	 */
 	ret = of_parse_phandle_with_fixed_args(np, "samsung,sysreg", 3, 0, &args);
-	if (!ret) {
-		ufs->sysreg = syscon_node_to_regmap(args.np);
-		of_node_put(args.np);
-		if (IS_ERR(ufs->sysreg))
-			return dev_err_probe(ufs->dev, PTR_ERR(ufs->sysreg),
-					     "samsung,sysreg is not a syscon\n");
-		ufs->sysreg_offset = args.args[0];
-		ufs->sysreg_mask = args.args[1];
-		ufs->sysreg_bits = args.args[2];
-	}
+	if (ret)
+		return dev_err_probe(ufs->dev, ret, "no samsung,sysreg\n");
+
+	ufs->sysreg = syscon_node_to_regmap(args.np);
+	of_node_put(args.np);
+	if (IS_ERR(ufs->sysreg))
+		return dev_err_probe(ufs->dev, PTR_ERR(ufs->sysreg),
+				     "samsung,sysreg is not a syscon\n");
+	ufs->sysreg_offset = args.args[0];
+	ufs->sysreg_mask = args.args[1];
+	ufs->sysreg_bits = args.args[2];
 
 	ufs->req_pmd.mode = FAST_MODE;
 	ufs->req_pmd.hs_series = PA_HS_MODE_B;
-	ufs->req_pmd.lane =
-		of_property_read_u8(np, "samsung,pmd-attr-lane", &val) ? 1 : val;
-	ufs->req_pmd.gear =
-		of_property_read_u8(np, "samsung,pmd-attr-gear", &val) ? 1 : val;
+	if (of_property_read_u8(np, "samsung,pmd-attr-lane", &val))
+		val = 1;
+	if (!val || val > 2)
+		return dev_err_probe(ufs->dev, -EINVAL,
+				     "invalid samsung,pmd-attr-lane %u\n", val);
+	ufs->req_pmd.lane = val;
+
+	if (of_property_read_u8(np, "samsung,pmd-attr-gear", &val))
+		val = 1;
+	if (!val || val > 3)
+		return dev_err_probe(ufs->dev, -EINVAL,
+				     "invalid samsung,pmd-attr-gear %u\n", val);
+	ufs->req_pmd.gear = val;
 
 	return 0;
 }
@@ -533,7 +549,7 @@ static void exynos_ufs_fmp_init(struct ufs_hba *hba)
 {
         struct arm_smccc_res res;
 
-        if (ufs_fmp_desctype < 0)
+        if (ufs_fmp_desctype == -1)
                 return;
 
         if (ufs_fmp_desctype != 0 && ufs_fmp_desctype != 3) {
@@ -572,10 +588,16 @@ MODULE_PARM_DESC(dma_bits,
 
 static int exynos_ufs_set_dma_mask(struct ufs_hba *hba)
 {
-	int err = dma_set_mask_and_coherent(hba->dev,
-					    DMA_BIT_MASK(ufs_dma_bits));
+	int err;
 
+	if (ufs_dma_bits != 32 && ufs_dma_bits != 64) {
+		dev_err(hba->dev, "invalid DMA address width %u\n", ufs_dma_bits);
+		return -EINVAL;
+	}
+
+	err = dma_set_mask_and_coherent(hba->dev, DMA_BIT_MASK(ufs_dma_bits));
 	dev_info(hba->dev, "dma mask %u bit err=%d\n", ufs_dma_bits, err);
+
 	return err;
 }
 
@@ -683,15 +705,26 @@ static int exynos_ufs_init(struct ufs_hba *hba)
 		       UFSHCD_QUIRK_BROKEN_OCS_FATAL_ERROR |
 		       UFSHCD_QUIRK_SKIP_DEF_UNIPRO_TIMEOUT_SETTING;
 
-	/* take the PHY out of isolation and set coherency up */
-	exynos_ufs_ctrl_phy_pwr(ufs, true);
-	exynos_ufs_config_sysreg(ufs);
+	/* Configure I/O coherency before taking the PHY out of isolation. */
+	ret = exynos_ufs_config_sysreg(ufs);
+	if (ret)
+		return dev_err_probe(ufs->dev, ret,
+				     "failed to configure UFS sysreg\n");
+
+	ret = exynos_ufs_ctrl_phy_pwr(ufs, true);
+	if (ret)
+		return dev_err_probe(ufs->dev, ret,
+				     "failed to enable UFS PHY\n");
+
 	exynos_ufs_config_smu(ufs);
 	exynos_ufs_fmp_init(hba);
 
 	if (ufs_max_seg_size) {
+		ret = dma_set_max_seg_size(hba->dev, ufs_max_seg_size);
+		if (ret)
+			return dev_err_probe(ufs->dev, ret,
+					     "failed to set max DMA segment size\n");
 		hba->host->max_segment_size = ufs_max_seg_size;
-		dma_set_max_seg_size(hba->dev, ufs_max_seg_size);
 	}
 
 	return 0;
@@ -702,6 +735,7 @@ static void exynos_ufs_dump_state(struct exynos9810_ufs *ufs, const char *why);
 static void exynos_ufs_exit(struct ufs_hba *hba)
 {
 	struct exynos9810_ufs *ufs = to_exynos_ufs(hba);
+	int ret;
 
 	if (!ufs)
 		return;
@@ -712,7 +746,9 @@ static void exynos_ufs_exit(struct ufs_hba *hba)
 	    !IS_ERR_OR_NULL(ufs->reg_pma))
 		exynos_ufs_dump_state(ufs, "exit");
 
-	exynos_ufs_ctrl_phy_pwr(ufs, false);
+	ret = exynos_ufs_ctrl_phy_pwr(ufs, false);
+	if (ret)
+		dev_err(ufs->dev, "failed to isolate UFS PHY: %d\n", ret);
 }
 
 static int exynos_ufs_hce_enable_notify(struct ufs_hba *hba,
@@ -742,13 +778,34 @@ static int exynos_ufs_link_startup_notify(struct ufs_hba *hba,
 		exynos_ufs_gate_clk(ufs, false);
 		exynos_ufs_set_hwacg_control(ufs, false);
 
-		if (!ufs->num_rx_lanes || !ufs->num_tx_lanes) {
-			ufshcd_dme_get(hba, UIC_ARG_MIB(PA_AVAILRXDATALANES),
-				       &ufs->num_rx_lanes);
-			ufshcd_dme_get(hba, UIC_ARG_MIB(PA_AVAILTXDATALANES),
-				       &ufs->num_tx_lanes);
+		if (!ufs->available_rx_lanes || !ufs->available_tx_lanes) {
+			ret = ufshcd_dme_get(hba, UIC_ARG_MIB(PA_AVAILRXDATALANES),
+					     &ufs->available_rx_lanes);
+			if (ret) {
+				dev_err(ufs->dev,
+					"failed to read available RX lanes: %d\n", ret);
+				return ret;
+			}
+
+			ret = ufshcd_dme_get(hba, UIC_ARG_MIB(PA_AVAILTXDATALANES),
+					     &ufs->available_tx_lanes);
+			if (ret) {
+				dev_err(ufs->dev,
+					"failed to read available TX lanes: %d\n", ret);
+				return ret;
+			}
+
+			if (!ufs->available_rx_lanes || ufs->available_rx_lanes > 2 ||
+			    !ufs->available_tx_lanes || ufs->available_tx_lanes > 2) {
+				dev_err(ufs->dev,
+					"invalid available lanes rx %u tx %u\n",
+					ufs->available_rx_lanes,
+					ufs->available_tx_lanes);
+				return -EINVAL;
+			}
+
 			dev_info(ufs->dev, "available lanes rx %u tx %u\n",
-				 ufs->num_rx_lanes, ufs->num_tx_lanes);
+				 ufs->available_rx_lanes, ufs->available_tx_lanes);
 		}
 
 		ufs->mclk_rate = clk_get_rate(ufs->clk_unipro);
@@ -769,13 +826,12 @@ static int exynos_ufs_negotiate_pwr_mode(struct ufs_hba *hba,
 	struct exynos9810_ufs *ufs = to_exynos_ufs(hba);
 	struct uic_pwr_mode *req = &ufs->req_pmd;
 
-	ufs->num_rx_lanes = desired->lane_rx;
-	ufs->num_tx_lanes = desired->lane_tx;
-
 	final->gear_rx = min_t(u8, desired->gear_rx, req->gear);
 	final->gear_tx = min_t(u8, desired->gear_tx, req->gear);
-	final->lane_rx = min_t(u8, desired->lane_rx, req->lane);
-	final->lane_tx = min_t(u8, desired->lane_tx, req->lane);
+	final->lane_rx = min_t(u8, min_t(u8, desired->lane_rx, req->lane),
+				 ufs->available_rx_lanes);
+	final->lane_tx = min_t(u8, min_t(u8, desired->lane_tx, req->lane),
+				 ufs->available_tx_lanes);
 	final->pwr_rx = req->mode;
 	final->pwr_tx = req->mode;
 	final->hs_rate = req->hs_series;
@@ -887,6 +943,7 @@ static int exynos_ufs_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 			      enum ufs_notify_change_status status)
 {
 	struct exynos9810_ufs *ufs = to_exynos_ufs(hba);
+	int ret;
 
 	if (status == PRE_CHANGE)
 		return 0;
@@ -901,7 +958,9 @@ static int exynos_ufs_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	 */
 	if (ufshcd_is_link_off(hba)) {
 		hci_writel(ufs, 0, HCI_GPIO_OUT);
-		exynos_ufs_ctrl_phy_pwr(ufs, false);
+		ret = exynos_ufs_ctrl_phy_pwr(ufs, false);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
@@ -910,10 +969,17 @@ static int exynos_ufs_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 static int exynos_ufs_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct exynos9810_ufs *ufs = to_exynos_ufs(hba);
+	int ret;
 
-	if (ufshcd_is_link_off(hba))
-		exynos_ufs_ctrl_phy_pwr(ufs, true);
-	exynos_ufs_config_sysreg(ufs);
+	ret = exynos_ufs_config_sysreg(ufs);
+	if (ret)
+		return ret;
+
+	if (ufshcd_is_link_off(hba)) {
+		ret = exynos_ufs_ctrl_phy_pwr(ufs, true);
+		if (ret)
+			return ret;
+	}
 	exynos_ufs_config_smu(ufs);
 	exynos_ufs_ctrl_auto_hci_clk(ufs, false);
 
@@ -924,29 +990,40 @@ static int exynos_ufs_device_reset(struct ufs_hba *hba)
 {
 	struct exynos9810_ufs *ufs = to_exynos_ufs(hba);
 	struct ufs_vreg *vcc = hba->vreg_info.vcc;
+	int ret = 0;
 
 	/*
 	 * RST_n alone does not clear the state TWRP left the device in, so
 	 * cycle VCC as well. This is the only rail we own -- VCCQ/VCCQ2 come
 	 * from the PMIC and stay up.
 	 */
-	if (vcc && vcc->reg && regulator_is_enabled(vcc->reg)) {
-		int err = regulator_disable(vcc->reg);
-
-		dev_info(ufs->dev, "vcc off err=%d enabled=%d\n", err,
-			 regulator_is_enabled(vcc->reg));
-		usleep_range(20000, 21000);
-		err = regulator_enable(vcc->reg);
-		dev_info(ufs->dev, "vcc on err=%d enabled=%d\n", err,
-			 regulator_is_enabled(vcc->reg));
-		usleep_range(20000, 21000);
+	if (vcc && vcc->reg) {
+		ret = regulator_is_enabled(vcc->reg);
+		if (ret > 0) {
+			ret = regulator_disable(vcc->reg);
+			if (ret) {
+				dev_warn(ufs->dev, "could not disable UFS VCC: %d\n",
+					 ret);
+			} else {
+				usleep_range(20000, 21000);
+				ret = regulator_enable(vcc->reg);
+				if (ret)
+					dev_err(ufs->dev,
+						"could not enable UFS VCC: %d\n", ret);
+				else
+					usleep_range(20000, 21000);
+			}
+		} else if (ret < 0) {
+			dev_warn(ufs->dev, "could not query UFS VCC state: %d\n",
+				 ret);
+		}
 	}
 
 	exynos_ufs_dev_hw_reset(ufs);
 	dev_info(ufs->dev, "device reset done, gpio=%08x\n",
 		 hci_readl(ufs, HCI_GPIO_OUT));
 
-	return 0;
+	return ret < 0 ? ret : 0;
 }
 
 static void exynos_ufs_dump_state(struct exynos9810_ufs *ufs, const char *why)
@@ -974,7 +1051,8 @@ static void exynos_ufs_dump_state(struct exynos9810_ufs *ufs, const char *why)
 	dev_info(ufs->dev, "link clocks stop=%08x force=%08x refclk=%08x gpio=%08x phy=%08x vcc=%d\n",
 		 hci_readl(ufs, HCI_CLKSTOP_CTRL), hci_readl(ufs, HCI_FORCE_HCS),
 		 hci_readl(ufs, HCI_MPHY_REFCLK_SEL), hci_readl(ufs, HCI_GPIO_OUT),
-		 phy_control, sleepable && hba->vreg_info.vcc ?
+		 phy_control, sleepable && hba->vreg_info.vcc &&
+		 hba->vreg_info.vcc->reg ?
 		 regulator_is_enabled(hba->vreg_info.vcc->reg) : -1);
 	dev_info(ufs->dev, "PMA readback 74=%08x 8c=%08x lane0-134=%08x lane1-134=%08x\n",
 		 ufs_lld_pma_read(ufs, 0x74), ufs_lld_pma_read(ufs, 0x8c),

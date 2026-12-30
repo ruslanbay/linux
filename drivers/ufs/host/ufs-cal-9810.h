@@ -45,9 +45,9 @@ ufs_cal_errno ufs_cal_pre_link(struct ufs_cal_param *p);
 ufs_cal_errno ufs_cal_init(struct ufs_cal_param *p, int idx);
 
 /* Adaptor for UFS CAL */
-void ufs_lld_dme_set(void *h, u32 addr, u32 val);
-void ufs_lld_dme_get(void *h, u32 addr, u32 *val);
-void ufs_lld_dme_peer_set(void *h, u32 addr, u32 val);
+int ufs_lld_dme_set(void *h, u32 addr, u32 val);
+int ufs_lld_dme_get(void *h, u32 addr, u32 *val);
+int ufs_lld_dme_peer_set(void *h, u32 addr, u32 val);
 void ufs_lld_pma_write(void *h, u32 val, u32 addr);
 u32 ufs_lld_pma_read(void *h, u32 addr);
 void ufs_lld_unipro_write(void *h, u32 val, u32 addr);
