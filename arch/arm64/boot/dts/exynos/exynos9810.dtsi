@@ -102,6 +102,7 @@
 			compatible = "samsung,mongoose-m3";
 			reg = <0x100>;
 			enable-method = "psci";
+			dynamic-power-coefficient = <800>;
 		};
 
 		cpu5: cpu@101 {
@@ -109,6 +110,7 @@
 			compatible = "samsung,mongoose-m3";
 			reg = <0x101>;
 			enable-method = "psci";
+			dynamic-power-coefficient = <800>;
 		};
 
 		cpu6: cpu@102 {
@@ -116,6 +118,7 @@
 			compatible = "samsung,mongoose-m3";
 			reg = <0x102>;
 			enable-method = "psci";
+			dynamic-power-coefficient = <800>;
 		};
 
 		cpu7: cpu@103 {
@@ -123,6 +126,7 @@
 			compatible = "samsung,mongoose-m3";
 			reg = <0x103>;
 			enable-method = "psci";
+			dynamic-power-coefficient = <800>;
 		};
 	};
 
@@ -202,10 +206,33 @@
 			interrupts = <GIC_SPI 421 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
+		usbdrd: usb@10c00000 {
+			compatible = "snps,dwc3";
+			reg = <0x10c00000 0x10000>;
+			interrupts = <GIC_SPI 244 IRQ_TYPE_LEVEL_HIGH>;
+			phys = <&usbdrd_phy 0>;
+			phy-names = "usb2-phy";
+			dr_mode = "peripheral";
+			maximum-speed = "high-speed";
+			snps,dis_u2_susphy_quirk;
+			snps,dis_u3_susphy_quirk;
+			snps,dis-u2-freeclk-exists-quirk;
+			snps,quirk-frame-length-adjustment = <0x20>;
+			status = "disabled";
+		};
+
 		pinctrl_fsys0: pinctrl@11050000 {
 			compatible = "samsung,exynos9810-pinctrl";
 			reg = <0x11050000 0x1000>;
 			interrupts = <GIC_SPI 243 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		usbdrd_phy: phy@11100000 {
+			compatible = "samsung,exynos9810-usbdrd-phy";
+			reg = <0x11100000 0x200>;
+			samsung,pmu-syscon = <&pmu_system_controller>;
+			#phy-cells = <1>;
+			status = "disabled";
 		};
 
 		pinctrl_fsys1: pinctrl@11430000 {
