@@ -81,6 +81,7 @@ MODULE_PARM_DESC(sleep_offs, "TMU blocks switched off for a system suspend so fa
 struct exynos9810_tmu_block {
 	void __iomem *base;
 	u32 sleep_sensors;	/* stock's sensors of this block (all its DT nodes) */
+	struct exynos9810_tmu_zone *m3_zone;
 	bool saved;
 	u32 control;
 	u32 inten[TMU_SENSORS];
@@ -97,6 +98,7 @@ struct exynos9810_tmu_block {
 
 struct exynos9810_tmu_zone {
 	struct device *dev;
+	struct exynos9810_tmu_block *block;
 	void __iomem *base;
 	unsigned long mask;
 	/* stock's balance mode: these sensors less the offset */
@@ -239,14 +241,13 @@ static ssize_t all_temp_show(struct device *dev, struct device_attribute *attr,
 static DEVICE_ATTR_RO(all_temp);
 
 /* the M3 zone's state, for the bring-up's tests */
-static struct exynos9810_tmu_zone *exynos9810_tmu_m3;
-
 static ssize_t m3_state_show(struct device *dev, struct device_attribute *attr,
 			     char *buf)
 {
-	struct exynos9810_tmu_zone *z = READ_ONCE(exynos9810_tmu_m3);
+	struct exynos9810_tmu_block *blk = dev_get_drvdata(dev);
+	struct exynos9810_tmu_zone *z = READ_ONCE(blk->m3_zone);
 
-	if (!z || z->dev != dev)
+	if (!z)
 		return -ENODEV;
 	return sysfs_emit(buf, "zone %d core %d limit %u (%u) hotplug %u (%u) qos %d\n",
 			  READ_ONCE(z->zone_mc), READ_ONCE(z->core_mc),
@@ -256,9 +257,22 @@ static ssize_t m3_state_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(m3_state);
 
+static struct attribute *exynos9810_tmu_attrs[] = {
+	&dev_attr_all_temp.attr,
+	&dev_attr_m3_state.attr,
+	NULL,
+};
+
+static const struct attribute_group exynos9810_tmu_group = {
+	.attrs = exynos9810_tmu_attrs,
+};
+
 static void exynos9810_tmu_zone_release(void *data)
 {
 	struct exynos9810_tmu_zone *z = data;
+
+	if (z->block && READ_ONCE(z->block->m3_zone) == z)
+		WRITE_ONCE(z->block->m3_zone, NULL);
 
 	if (z->reqs_added) {
 		freq_qos_remove_request(&z->hp_req);
@@ -269,6 +283,7 @@ static void exynos9810_tmu_zone_release(void *data)
 /* stock's balance zone (see the top of the file) */
 static int exynos9810_tmu_zone_setup(struct device *dev,
 				     struct device_node *np,
+				     struct exynos9810_tmu_block *blk,
 				     struct exynos9810_tmu_zone *z)
 {
 	u32 v[3];
@@ -276,23 +291,33 @@ static int exynos9810_tmu_zone_setup(struct device *dev,
 
 	if (of_property_read_u32(np, "samsung,balance-sensors", v))
 		return 0;
-	z->balance_mask = v[0] & z->mask;
-	if (of_property_read_u32(np, "samsung,balance-offset", v))
+	if (!v[0] || (v[0] & ~z->mask))
+		return -EINVAL;
+	z->balance_mask = v[0];
+	if (of_property_read_u32(np, "samsung,balance-offset", v) ||
+	    v[0] > INT_MAX)
 		return -EINVAL;
 	z->balance_mc = v[0];
 
 	n = of_count_phandle_with_args(np, "samsung,cpus", NULL);
+	if (n <= 0)
+		return n ? n : -EINVAL;
 	for (i = 0; i < n; i++) {
 		struct device_node *cpu_np = of_parse_phandle(np, "samsung,cpus", i);
-		int cpu = of_cpu_node_to_id(cpu_np);
+		int cpu;
 
+		if (!cpu_np)
+			return -EINVAL;
+		cpu = of_cpu_node_to_id(cpu_np);
 		of_node_put(cpu_np);
-		if (cpu >= 0)
-			cpumask_set_cpu(cpu, &z->cpus);
+		if (cpu < 0)
+			return cpu;
+		cpumask_set_cpu(cpu, &z->cpus);
 	}
 	if (cpumask_empty(&z->cpus))
-		return 0;
-	WRITE_ONCE(exynos9810_tmu_m3, z);
+		return -EINVAL;
+	z->block = blk;
+	WRITE_ONCE(blk->m3_zone, z);
 
 	if (!of_property_read_u32_array(np, "samsung,core-limit", v, 3) &&
 	    v[1] <= v[0] && v[2]) {
@@ -356,13 +381,6 @@ static int exynos9810_tmu_probe(struct platform_device *pdev)
 	    blk->sleep_sensors >= BIT(TMU_SENSORS))
 		blk->sleep_sensors = 0;
 	platform_set_drvdata(pdev, blk);
-	ret = devm_device_add_group(dev, &(const struct attribute_group) {
-		.attrs = (struct attribute *[]) {
-			&dev_attr_all_temp.attr, &dev_attr_m3_state.attr, NULL
-		},
-	});
-	if (ret)
-		return ret;
 
 	zones = of_find_node_by_path("/thermal-zones");
 	if (!zones)
@@ -377,9 +395,11 @@ static int exynos9810_tmu_probe(struct platform_device *pdev)
 		if (of_parse_phandle_with_args(child, "thermal-sensors",
 					       "#thermal-sensor-cells", 0, &args))
 			continue;
-		of_node_put(args.np);
-		if (args.np != dev->of_node || args.args_count != 1)
+		if (args.np != dev->of_node || args.args_count != 1) {
+			of_node_put(args.np);
 			continue;
+		}
+		of_node_put(args.np);
 		if (!args.args[0] || args.args[0] >= BIT(TMU_SENSORS)) {
 			dev_warn(dev, "%pOFn: bad sensor mask %#x\n", child,
 				 args.args[0]);
@@ -393,22 +413,24 @@ static int exynos9810_tmu_probe(struct platform_device *pdev)
 			return -ENOMEM;
 		}
 		z->dev = dev;
+		z->block = blk;
 		z->base = base;
 		z->mask = args.args[0];
-		ret = exynos9810_tmu_zone_setup(dev, child, z);
+		ret = exynos9810_tmu_zone_setup(dev, child, blk, z);
 		if (ret) {
+			ret = dev_err_probe(dev, ret, "%pOFn: bad balance\n", child);
 			of_node_put(child);
 			of_node_put(zones);
-			return dev_err_probe(dev, ret, "%pOFn: bad balance\n", child);
+			return ret;
 		}
 
 		tzd = devm_thermal_of_zone_register(dev, args.args[0], z,
 						    &exynos9810_tmu_ops);
 		if (IS_ERR(tzd)) {
-			ret = PTR_ERR(tzd);
+			ret = dev_err_probe(dev, PTR_ERR(tzd), "%pOFn: no zone\n", child);
 			of_node_put(child);
 			of_node_put(zones);
-			return dev_err_probe(dev, ret, "%pOFn: no zone\n", child);
+			return ret;
 		}
 		exynos9810_tmu_ipa(dev, child, tzd);
 		devm_thermal_add_hwmon_sysfs(dev, tzd);
@@ -416,7 +438,15 @@ static int exynos9810_tmu_probe(struct platform_device *pdev)
 	}
 	of_node_put(zones);
 
-	return n ? 0 : -ENODEV;
+	if (!n)
+		return -ENODEV;
+
+	/* Register last: removal drains sysfs readers before freeing zones. */
+	ret = devm_device_add_group(dev, &exynos9810_tmu_group);
+	if (ret)
+		return ret;
+
+	return 0;
 }
 
 static int exynos9810_tmu_suspend(struct device *dev)

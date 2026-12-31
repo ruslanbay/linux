@@ -44,6 +44,13 @@ config EXYNOS_PMU
 	select MFD_CORE
 	select REGMAP_MMIO
 
+# Exynos 9810 CPU power sequencing is ARM64-specific. Keep it separate
+# from the generic PMU driver so 32-bit Exynos builds do not compile it.
+config EXYNOS9810_CPU_PM
+	bool
+	depends on ARCH_EXYNOS && ARM64 && EXYNOS_PMU
+	default y
+
 # There is no need to enable these drivers for ARMv8
 config EXYNOS_PMU_ARM_DRIVERS
 	bool "Exynos PMU ARMv7-specific driver extensions" if COMPILE_TEST
@@ -93,7 +100,7 @@ config S9P_ACPM
 	  S2MPS18 PMIC operations and ACPM-controlled DVFS clocks.
 config EXYNOS9810_PM
 	bool "Exynos 9810 suspend-to-RAM (Samsung's SYS_SLEEP)"
-	depends on ARCH_EXYNOS && ARM64 && PM_SLEEP && SUSPEND
+	depends on EXYNOS9810_CPU_PM && PM_SLEEP && SUSPEND
 	help
 	  Suspend-to-RAM ("deep" in /sys/power/mem_sleep) on the Exynos 9810
 	  (Galaxy S9, S9+, Note9), as Samsung's kernel does it: the PMU's

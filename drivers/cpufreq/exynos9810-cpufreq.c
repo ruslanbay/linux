@@ -159,6 +159,8 @@ static const unsigned int m3_mode_khz[] = { 1794000, 2314000, 2704000 };
 static struct workqueue_struct *m3_wq;
 static struct delayed_work m3_fast, m3_slow;	/* the second one deferrable */
 static struct freq_qos_request m3_qos;
+static bool m3_qos_added;
+static bool m3_stopping;
 static struct e9810_cluster *m3_big, *m3_little;
 static int m3_mode = M3_QUAD, m3_pending = M3_QUAD;
 static unsigned long m3_pending_since;
@@ -229,7 +231,12 @@ static int m3_mode_now(void)
 
 static void m3_limit_work(struct work_struct *work)
 {
-	int want = m3_mode_now();
+	int want;
+
+	if (READ_ONCE(m3_stopping) || !READ_ONCE(m3_wq))
+		return;
+
+	want = m3_mode_now();
 
 	if (want < m3_mode) {
 		WRITE_ONCE(m3_mode, want);		/* down: at once */
@@ -269,6 +276,8 @@ static void m3_limit_work(struct work_struct *work)
 		}
 	}
 	/* above 1794 MHz, or on the way there: a timer idle cannot defer */
+	if (READ_ONCE(m3_stopping) || !READ_ONCE(m3_wq))
+		return;
 	if (m3_mode != M3_QUAD || m3_pending != M3_QUAD) {
 		cancel_delayed_work(&m3_slow);
 		mod_delayed_work(m3_wq, &m3_fast, msecs_to_jiffies(M3_FAST_MS));
@@ -282,6 +291,7 @@ static void m3_limit_start(struct cpufreq_policy *policy)
 {
 	int ret;
 
+	WRITE_ONCE(m3_stopping, false);
 	m3_wq = alloc_ordered_workqueue("e9810-m3-limit", WQ_HIGHPRI);
 	if (!m3_wq)
 		goto fail;
@@ -291,6 +301,7 @@ static void m3_limit_start(struct cpufreq_policy *policy)
 		destroy_workqueue(m3_wq);
 		goto fail;
 	}
+	m3_qos_added = true;
 	INIT_DELAYED_WORK(&m3_fast, m3_limit_work);
 	INIT_DEFERRABLE_WORK(&m3_slow, m3_limit_work);
 	queue_delayed_work(m3_wq, &m3_slow, msecs_to_jiffies(M3_SLOW_MS));
@@ -301,6 +312,29 @@ fail:
 	/* no limit: target_index() refuses every step above 1794 MHz */
 	freq_qos_update_request(&policy->max_freq_req, m3_mode_khz[M3_QUAD]);
 	pr_err("exynos9810-cpufreq: no M3 multi-core limit: the M3s stay at 1794 MHz\n");
+}
+
+static void m3_limit_stop(void)
+{
+	struct workqueue_struct *wq = m3_wq;
+
+	WRITE_ONCE(m3_stopping, true);
+	if (wq) {
+		cancel_delayed_work_sync(&m3_fast);
+		cancel_delayed_work_sync(&m3_slow);
+		WRITE_ONCE(m3_wq, NULL);
+		destroy_workqueue(wq);
+	}
+	if (m3_qos_added) {
+		freq_qos_remove_request(&m3_qos);
+		m3_qos_added = false;
+	}
+	m3_big = NULL;
+	m3_little = NULL;
+	m3_mode = M3_QUAD;
+	m3_pending = M3_QUAD;
+	m3_limit_khz = m3_mode_khz[M3_QUAD];
+	WRITE_ONCE(m3_stopping, false);
 }
 
 static struct e9810_cluster *e9810_cluster_of(unsigned int cpu)
@@ -360,7 +394,7 @@ static bool e9810_wait(void __iomem *reg, u32 mask, u32 want, unsigned int us,
 	}
 }
 
-static void e9810_set_divs(struct e9810_cluster *c, const u8 *div)
+static int e9810_set_divs(struct e9810_cluster *c, const u8 *div)
 {
 	unsigned int i;
 
@@ -371,10 +405,14 @@ static void e9810_set_divs(struct e9810_cluster *c, const u8 *div)
 		if ((v & DIV_RATIO_MASK) == div[i])
 			continue;
 		writel_relaxed((v & ~DIV_RATIO_MASK) | div[i], reg);
-		if (!e9810_wait(reg, DIV_BUSY, 0, 1000, NULL))
-			pr_warn_ratelimited("exynos9810-cpufreq: %s divider %#x busy\n",
-					    c->name, c->div_off[i]);
+		if (!e9810_wait(reg, DIV_BUSY, 0, 1000, NULL)) {
+			pr_err_ratelimited("exynos9810-cpufreq: %s divider %#x did not settle\n",
+					   c->name, c->div_off[i]);
+			return -ETIMEDOUT;
+		}
 	}
+
+	return 0;
 }
 
 /* The PLL block passes its 26 MHz input to the cluster */
@@ -455,7 +493,20 @@ static int e9810_set_level(struct e9810_cluster *c, unsigned int idx)
 		ret = -EIO;
 		goto out;
 	}
-	e9810_set_divs(c, new->div);
+	ret = e9810_set_divs(c, new->div);
+	if (ret) {
+		int restore_ret = e9810_set_divs(c, old_div);
+
+		back = !restore_ret && e9810_relock(c, old_pms);
+		preempt_enable();
+		if (!back)
+			c->cur = -1;
+		pr_err_ratelimited("exynos9810-cpufreq: %s divider update failed; %s\n",
+				   c->name, back ? "old clock restored" :
+				   "cluster left on 26 MHz bypass");
+		ret = -ETIMEDOUT;
+		goto out;
+	}
 	if (e9810_relock(c, new->pms)) {
 		preempt_enable();
 		c->cur = idx;
@@ -509,7 +560,7 @@ static int e9810_target_index(struct cpufreq_policy *policy, unsigned int i)
 	 */
 	if (c != e9810_little() &&
 	    policy->freq_table[i].frequency > m3_mode_khz[M3_QUAD]) {
-		if (!m3_wq) {
+		if (READ_ONCE(m3_stopping) || !READ_ONCE(m3_wq)) {
 			m3_refused++;
 			return 0;
 		}
@@ -640,7 +691,8 @@ struct e9810_sram {
 
 static int sram_u32(struct e9810_sram *s, u32 off, u32 *val)
 {
-	if (off & 3 || off < s->start || off - s->start + 4 > s->size)
+	if ((off & 3) || s->size < sizeof(*val) || off < s->start ||
+	    off - s->start > s->size - sizeof(*val))
 		return -ERANGE;
 	*val = readl(s->base + off - s->start);
 	return 0;
@@ -651,8 +703,10 @@ static int sram_u8(struct e9810_sram *s, u32 off, u8 *val)
 	u32 w;
 	int ret = sram_u32(s, off & ~3u, &w);
 
+	if (ret)
+		return ret;
 	*val = w >> ((off & 3) * 8);
-	return ret;
+	return 0;
 }
 
 static int sram_u16(struct e9810_sram *s, u32 off, u16 *val)
@@ -663,8 +717,10 @@ static int sram_u16(struct e9810_sram *s, u32 off, u16 *val)
 	if (off & 1)
 		return -ERANGE;
 	ret = sram_u32(s, off & ~3u, &w);
+	if (ret)
+		return ret;
 	*val = w >> ((off & 2) * 8);
-	return ret;
+	return 0;
 }
 
 /* The DVFS plugin's base, from the APM framework's plugin list */
@@ -884,6 +940,7 @@ static int e9810_cpufreq_probe(struct platform_device *pdev)
 
 static void e9810_cpufreq_remove(struct platform_device *pdev)
 {
+	m3_limit_stop();
 	cpufreq_unregister_driver(&e9810_cpufreq_driver);
 }
 
