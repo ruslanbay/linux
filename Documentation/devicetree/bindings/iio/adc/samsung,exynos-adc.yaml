@@ -18,6 +18,7 @@ properties:
           - samsung,exynos3250-adc
           - samsung,exynos4212-adc                # Exynos4212 and Exynos4412
           - samsung,exynos7-adc
+          - samsung,exynos9810-adc
           - samsung,exynos990-adc
           - samsung,s3c6410-adc
           - samsung,s5pv210-adc
@@ -49,7 +50,10 @@ properties:
   "#io-channel-cells":
     const: 1
 
-  vdd-supply: true
+  vdd-supply:
+    description:
+      Supply used as the ADC reference voltage. Optional for Exynos9810,
+      whose ADCv3 integration does not describe a separate regulator.
 
   samsung,syscon-phandle:
     $ref: /schemas/types.yaml#/definitions/phandle
@@ -64,7 +68,6 @@ required:
   - clock-names
   - interrupts
   - "#io-channel-cells"
-  - vdd-supply
 
 additionalProperties:
   type: object
@@ -122,6 +125,15 @@ allOf:
       properties:
         interrupts:
           maxItems: 1
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: samsung,exynos9810-adc
+    else:
+      required:
+        - vdd-supply
 
 examples:
   - |
