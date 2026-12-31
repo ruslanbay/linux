@@ -142,12 +142,19 @@ allOf:
         - memory-region
     then:
       properties:
+        reg:
+          minItems: 6
+          maxItems: 6
+        reg-names:
+          minItems: 6
+          maxItems: 6
         memory-region:
           minItems: 2
           maxItems: 2
         memory-region-names:
           minItems: 2
           maxItems: 2
+      properties:
         reg-names:
           allOf:
             - contains:
