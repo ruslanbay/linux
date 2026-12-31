@@ -642,9 +642,13 @@ static int s9dp_power_on(struct s9dp *dp)
 
 	/* the SBU switch: polarity from the plug orientation, then on */
 	dp->port_val = gpiod_get_value_cansleep(dp->port);
-	if (dp->port_val < 0)
-		dp->port_val = 1;
-	gpiod_direction_output(dp->sbu_sel, dp->port_val);
+	if (dp->port_val < 0) {
+		ret = dp->port_val;
+		goto err_clk;
+	}
+	ret = gpiod_direction_output(dp->sbu_sel, dp->port_val);
+	if (ret)
+		goto err_clk;
 	gpiod_set_value_cansleep(dp->aux_en, 1);
 	msleep(100);
 
@@ -689,6 +693,7 @@ err_power:
 	s9dp_phy_off(dp);
 err_gpio:
 	gpiod_set_value_cansleep(dp->aux_en, 0);
+err_clk:
 	clk_disable_unprepare(dp->gtc);
 	return ret;
 }
@@ -1014,7 +1019,7 @@ static int s9dp_bridge_attach(struct drm_bridge *bridge, struct drm_encoder *enc
 		dp->aux.drm_dev = NULL;
 		return ret;
 	}
-	dp->aux_registered = true;
+	WRITE_ONCE(dp->aux_registered, true);
 
 	return 0;
 }
@@ -1022,17 +1027,21 @@ static int s9dp_bridge_attach(struct drm_bridge *bridge, struct drm_encoder *enc
 static void s9dp_bridge_detach(struct drm_bridge *bridge)
 {
 	struct s9dp *dp = bridge_to_dp(bridge);
+	bool aux_registered = READ_ONCE(dp->aux_registered);
 
+	WRITE_ONCE(dp->hpd_enabled, false);
+	WRITE_ONCE(dp->aux_registered, false);
+	cancel_work_sync(&dp->hpd_work);
+	cancel_delayed_work_sync(&dp->link_work);
 	WRITE_ONCE(dp->cec_registered, false);
 	cancel_delayed_work_sync(&dp->cec_work);
 	guard(mutex)(&dp->lock);
 	if (dp->cec_adapter)
 		drm_dp_cec_unregister_connector(&dp->aux);
 	dp->cec_adapter = false;
-	if (dp->aux_registered) {
+	s9dp_power_off(dp);
+	if (aux_registered)
 		drm_dp_aux_unregister(&dp->aux);
-		dp->aux_registered = false;
-	}
 	dp->aux.drm_dev = NULL;
 }
 
@@ -1060,6 +1069,7 @@ static const struct drm_edid *s9dp_read_edid(struct s9dp *dp,
 	was_on = dp->powered;
 	if (!was_on && s9dp_power_on(dp))
 		return NULL;
+	dp->dpcd_valid = false;
 	if (!drm_dp_read_dpcd_caps(&dp->aux, dp->dpcd))
 		dp->dpcd_valid = true;
 	edid = drm_edid_read_ddc(connector, &dp->aux.ddc);
@@ -1163,14 +1173,17 @@ static const struct drm_bridge_funcs s9dp_bridge_funcs = {
 static void s9dp_hpd_work(struct work_struct *work)
 {
 	struct s9dp *dp = container_of(work, struct s9dp, hpd_work);
-	bool connected = READ_ONCE(dp->port_state) & MAX77705_DP_CONFIGURED;
+	bool connected;
 
+	if (!READ_ONCE(dp->aux_registered))
+		return;
+	connected = READ_ONCE(dp->port_state) & MAX77705_DP_CONFIGURED;
 	if (!connected) {
 		dp->dpcd_valid = false;
 		if (READ_ONCE(dp->cec_registered))
 			drm_dp_cec_unset_edid(&dp->aux);
 	}
-	if (READ_ONCE(dp->hpd_enabled))
+	if (READ_ONCE(dp->hpd_enabled) && READ_ONCE(dp->aux_registered))
 		drm_bridge_hpd_notify(&dp->bridge, connected ? connector_status_connected :
 						     connector_status_disconnected);
 }
@@ -1188,7 +1201,9 @@ static void s9dp_link_work(struct work_struct *work)
 	int rate, ret;
 
 	guard(mutex)(&dp->lock);
-	if (!dp->powered || !dp->video)
+	if (!READ_ONCE(dp->aux_registered) ||
+	    !(READ_ONCE(dp->port_state) & MAX77705_DP_CONFIGURED) ||
+	    !dp->powered || !dp->video)
 		return;
 	ret = drm_dp_dpcd_read_link_status(&dp->aux, status);
 	if (ret)
@@ -1209,6 +1224,10 @@ static void s9dp_link_work(struct work_struct *work)
 		return;
 	}
 again:
+	/* Do not retry after the bridge or Type-C alt mode has gone away. */
+	if (!READ_ONCE(dp->aux_registered) ||
+	    !(READ_ONCE(dp->port_state) & MAX77705_DP_CONFIGURED))
+		return;
 	/* the dock still busy (no AUX answer, no lock): again a little later, a few times */
 	if (++dp->link_tries <= 5)
 		mod_delayed_work(system_dfl_wq, &dp->link_work, msecs_to_jiffies(250 << dp->link_tries));
@@ -1223,8 +1242,10 @@ static int s9dp_port_event(struct notifier_block *nb, unsigned long state, void 
 
 	dev_dbg(dp->dev, "port state %lx\n", state);
 	WRITE_ONCE(dp->port_state, state & ~MAX77705_DP_HPD_IRQ);
+	if (!READ_ONCE(dp->aux_registered))
+		return NOTIFY_OK;
 	schedule_work(&dp->hpd_work);
-	if (state & MAX77705_DP_HPD_IRQ)
+	if ((state & MAX77705_DP_HPD_IRQ) && READ_ONCE(dp->cec_registered))
 		mod_delayed_work(system_dfl_wq, &dp->cec_work, 0);
 	/* the sink's word that its link changed, or HPD back after a drop: the last of a burst decides */
 	if (state & MAX77705_DP_HPD_IRQ || state & ~old & MAX77705_DP_HPD)

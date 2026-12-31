@@ -1441,7 +1441,7 @@ static bool s9p_dsu_from_sboot(struct s9p_decon *priv)
 	void __iomem *ch;
 	u32 path;
 
-	if (priv->chan || !priv->dpp_ch0 || !priv->dsim || !priv->black_dma) {
+	if (priv->chan || !priv->dpp_ch0 || !priv->dsim || !priv->black_cpu) {
 		dev_warn(priv->drm.dev,
 			 "FHD+: needs channel 0, its DPP, DSIM0 and the black frame; staying at 1440x2960\n");
 		return false;
@@ -2047,7 +2047,7 @@ static void s9p_decon_blank(struct s9p_decon *priv)
 	struct drm_framebuffer *fb = priv->pipe.plane.state->fb;
 	struct drm_gem_dma_object *obj;
 
-	if (!priv->black_dma)
+	if (!priv->black_cpu)
 		return;
 	if (s9p_wait_shadow_idle(priv))
 		return;
@@ -2981,6 +2981,14 @@ static const struct drm_driver s9p_drm_driver = {
 
 /* ---------------------------------------------------------------- probe */
 
+static void s9p_black_frame_free(void *data)
+{
+	struct s9p_decon *priv = data;
+
+	dma_free_wc(priv->drm.dev, PANEL_W * PANEL_H * 4,
+		    priv->black_cpu, priv->black_dma);
+}
+
 static int s9p_decon_probe(struct platform_device *pdev)
 {
 	struct s9p_decon *priv;
@@ -3158,10 +3166,14 @@ static int s9p_decon_probe(struct platform_device *pdev)
 
 	priv->black_cpu = dma_alloc_wc(&pdev->dev, PANEL_W * PANEL_H * 4,
 				       &priv->black_dma, GFP_KERNEL);
-	if (priv->black_cpu)
+	if (priv->black_cpu) {
 		memset(priv->black_cpu, 0, PANEL_W * PANEL_H * 4);
-	else
+		ret = devm_add_action_or_reset(&pdev->dev, s9p_black_frame_free, priv);
+		if (ret)
+			return ret;
+	} else {
 		dev_warn(&pdev->dev, "no black frame: display-off keeps the last image\n");
+	}
 
 	aperture_remove_conflicting_devices(S9P_SBOOT_FB_BASE,
 					    PANEL_W * PANEL_H * 4, DRIVER_NAME);
@@ -3359,6 +3371,7 @@ static struct platform_driver s9p_decon_driver = {
 		.name = "s9p-decon",
 		.of_match_table = s9p_decon_of_match,
 		.pm = pm_sleep_ptr(&s9p_decon_pm_ops),
+		.suppress_bind_attrs = true,
 	},
 };
 /* after simpledrm (a device_initcall) has bound, so the eviction above
