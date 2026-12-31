@@ -33,6 +33,7 @@ properties:
       - samsung,exynos7-usbdrd-phy
       - samsung,exynos7870-usbdrd-phy
       - samsung,exynos850-usbdrd-phy
+      - samsung,exynos9810-usbdrd-phy
       - samsung,exynos990-usbdrd-phy
       - samsung,exynosautov920-usb31drd-combo-ssphy
       - samsung,exynosautov920-usbdrd-combo-hsphy
@@ -127,13 +128,46 @@ properties:
 
 required:
   - compatible
-  - clocks
-  - clock-names
   - "#phy-cells"
   - reg
   - samsung,pmu-syscon
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: samsung,exynos9810-usbdrd-phy
+    then:
+      properties:
+        clocks:
+          minItems: 1
+          maxItems: 2
+        clock-names:
+          minItems: 1
+          maxItems: 2
+          items:
+            enum:
+              - ref
+              - phy
+          uniqueItems: true
+        reg:
+          maxItems: 1
+      oneOf:
+        - required:
+            - clocks
+            - clock-names
+        - not:
+            anyOf:
+              - required:
+                  - clocks
+              - required:
+                  - clock-names
+    else:
+      required:
+        - clocks
+        - clock-names
+
   - if:
       properties:
         compatible:
