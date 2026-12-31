@@ -314,16 +314,16 @@ static int exynos9810_tmu_zone_setup(struct device *dev,
 		of_node_put(cpu_np);
 		if (cpu < 0)
 			return cpu;
+		if (cpu >= nr_cpu_ids || !cpu_possible(cpu))
+			return -EINVAL;
 		cpumask_set_cpu(cpu, &z->cpus);
 	}
 	if (cpumask_empty(&z->cpus))
 		return -EINVAL;
-	z->block = blk;
-	WRITE_ONCE(blk->m3_zone, z);
-
 	if (of_find_property(np, "samsung,core-limit", NULL)) {
 		if (of_property_read_u32_array(np, "samsung,core-limit", v, 3) ||
-		    v[1] > v[0] || !v[2] || v[2] > INT_MAX)
+		    v[0] > INT_MAX || v[1] > INT_MAX || v[1] > v[0] ||
+		    !v[2] || v[2] > INT_MAX)
 			return -EINVAL;
 		z->limit_on = v[0];
 		z->limit_off = v[1];
@@ -331,13 +331,20 @@ static int exynos9810_tmu_zone_setup(struct device *dev,
 	}
 	if (of_find_property(np, "samsung,hotplug", NULL)) {
 		if (of_property_read_u32_array(np, "samsung,hotplug", v, 3) ||
-		    v[1] > v[0] || !v[2] || v[2] > INT_MAX)
+		    v[0] > INT_MAX || v[1] > INT_MAX || v[1] > v[0] ||
+		    !v[2] || v[2] > INT_MAX)
 			return -EINVAL;
 		z->hp_out = v[0];
 		z->hp_in = v[1];
 		z->hp_khz = v[2];
 	}
-	return devm_add_action(dev, exynos9810_tmu_zone_release, z);
+	z->block = blk;
+	n = devm_add_action(dev, exynos9810_tmu_zone_release, z);
+	if (n)
+		return n;
+
+	WRITE_ONCE(blk->m3_zone, z);
+	return 0;
 }
 
 /*
