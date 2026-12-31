@@ -298,7 +298,7 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct ak7375_device *ak7375_dev = sd_to_ak7375_vcm(sd);
 	const struct ak73xx_chipdef *cdef = ak7375_dev->cdef;
-	int ret = 0, val;
+	int ret = 0, val, standby_ret;
 
 	v4l2_ctrl_lock(ak7375_dev->focus);
 	if (ak7375_dev->active)
@@ -326,13 +326,31 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 	     val += cdef->ctrl_steps) {
 		ret = ak7375_i2c_write(ak7375_dev, cdef->reg_position,
 				       val << cdef->shift_pos, 2);
-		if (ret)
+		if (ret) {
 			dev_err_ratelimited(dev, "%s I2C failure: %d\n",
 						__func__, ret);
+			goto err_power_off;
+		}
 		usleep_range(cdef->ctrl_delay_us, cdef->ctrl_delay_us + 10);
 	}
 
 	ak7375_dev->active = true;
+	goto out;
+
+err_power_off:
+	if (cdef->has_standby) {
+		standby_ret = ak7375_i2c_write(ak7375_dev, cdef->reg_cont,
+					       cdef->mode_standby, 1);
+		if (standby_ret)
+			dev_err(dev, "%s standby I2C failure: %d\n",
+				__func__, standby_ret);
+	}
+	standby_ret = regulator_bulk_disable(ARRAY_SIZE(ak7375_supply_names),
+					     ak7375_dev->supplies);
+	if (standby_ret)
+		dev_err(dev, "%s regulator disable failure: %d\n",
+			__func__, standby_ret);
+	ak7375_dev->active = false;
 out:
 	v4l2_ctrl_unlock(ak7375_dev->focus);
 

@@ -608,12 +608,13 @@ static int s5k_set_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
 
 	m = v4l2_find_nearest_size(s5k_modes(s->data), s5k_n_modes(s->data), width, height,
 				   fmt->format.width, fmt->format.height);
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && s->streaming)
+		return -EBUSY;
+
 	s5k_fill_fmt(s, m, &fmt->format);
 	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
-		if (s->streaming)
-			return -EBUSY;
 		s->mode = m;
 		s5k_update_mode_ctrls(s);
 	}
@@ -708,14 +709,19 @@ static int s5k_disable_streams(struct v4l2_subdev *sd, struct v4l2_subdev_state 
 			       u32 pad, u64 streams_mask)
 {
 	struct s5k *s = to_s5k(sd);
+	int ret;
 
-	s5k_write8(s, S5K_REG_STREAM, 0x00);
+	ret = s->data->stream_8bit ? s5k_write8(s, S5K_REG_STREAM, 0x00) :
+				     s5k_write16(s, S5K_REG_STREAM, 0x0000);
+	if (ret)
+		dev_err(&s->client->dev, "stream off failed: %d\n", ret);
+
 	/* stock stops after LN2 only once the next frames are out */
 	msleep(s->mode->post == s5k2l3_ln2 ? 300 : 20);
 	s->streaming = false;
 	s5k_lens_put(s);
 	s5k_power_off(s);
-	return 0;
+	return ret;
 }
 
 static int s5k_init_state(struct v4l2_subdev *sd, struct v4l2_subdev_state *state)

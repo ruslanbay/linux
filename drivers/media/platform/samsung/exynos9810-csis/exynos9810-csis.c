@@ -1430,10 +1430,8 @@ static int csis_start_streaming(struct vb2_queue *vq, unsigned int count)
 
 	ret = csis_dvfs(csis, div_u64(link_freq * 2 * csis->bus.num_data_lanes,
 				      csis->fmt->bpp));
-	if (ret == -ERANGE)
-		goto err_pipe;	/* the receiver would overflow every frame */
 	if (ret)
-		dev_warn(csis->dev, "camera DVFS request failed: %d\n", ret);
+		goto err_pipe;
 	/* the camera bus has to be at the streaming level before data comes */
 	msleep(dvfs_settle_ms);
 
@@ -1468,14 +1466,20 @@ static int csis_start_streaming(struct vb2_queue *vq, unsigned int count)
 	if (!csis->tpg)
 		csis_phy_config(csis, mbps);
 
+	/* A DMA left busy by an earlier stream must be idle before new buffers. */
+	if (readl(csis->vcdma + DMA_ACT_CTRL) & DMA_CTRL_ENABLE) {
+		ret = csis_dma_abort(csis);
+		if (ret) {
+			dev_err(csis->dev, "stale VC DMA did not stop: %d\n", ret);
+			csis_hw_stop(csis);
+			goto err_phy;
+		}
+	}
+
 	spin_lock_irqsave(&csis->slock, flags);
 	csis->active = NULL;
 	csis_program_next(csis);
 	spin_unlock_irqrestore(&csis->slock, flags);
-
-	/* a DMA left busy by an earlier stream never starts a frame */
-	if (readl(csis->vcdma + DMA_ACT_CTRL) & DMA_CTRL_ENABLE)
-		csis_dma_abort(csis);
 	csis->emb_dt = csis->tpg ? 0 : csis_embedded_dt(csis);
 	if (csis->emb_dt)
 		dev_info(csis->dev, "VC0 data type %#x besides the image: by VC and data type\n",
@@ -1493,6 +1497,7 @@ static int csis_start_streaming(struct vb2_queue *vq, unsigned int count)
 	return 0;
 
 err_hw:
+	csis_dma_abort(csis);
 	csis_hw_stop(csis);
 err_phy:
 	csis_phy_reset(csis, false);
