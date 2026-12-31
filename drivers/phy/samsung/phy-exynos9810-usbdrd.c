@@ -120,6 +120,9 @@
 #define S9P_HSP_TUNE_VAL	(HSP_TUNE_TXVREF(0xd) | HSP_TUNE_TXRISE(1) | \
 				 HSP_TUNE_TXRES(3) | HSP_TUNE_TXPREEMPA(3) | \
 				 HSP_TUNE_SQRX(4) | HSP_TUNE_COMPDIS(3))
+#define S9P_HSP_TUNE_HOST_VAL	(HSP_TUNE_TXVREF(7) | HSP_TUNE_TXRISE(1) | \
+				 HSP_TUNE_TXRES(1) | HSP_TUNE_TXPREEMPA(3) | \
+				 HSP_TUNE_SQRX(6) | HSP_TUNE_COMPDIS(7))
 
 static bool s9p_phy_tune = true;
 module_param_named(tune, s9p_phy_tune, bool, 0444);
@@ -141,6 +144,38 @@ struct s9p_usbphy {
 static inline void rmw(void __iomem *reg, u32 clear, u32 set)
 {
 	writel((readl(reg) & ~clear) | set, reg);
+}
+
+static int s9p_usbphy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
+{
+	struct s9p_usbphy *p = phy_get_drvdata(phy);
+	void __iomem *r = p->regs;
+	u32 utmi_clear, utmi_set, tune;
+
+	(void)submode;
+	switch (mode) {
+	case PHY_MODE_USB_HOST:
+		utmi_clear = UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID;
+		utmi_set = UTMI_DP_PULLDOWN | UTMI_DM_PULLDOWN;
+		tune = S9P_HSP_TUNE_HOST_VAL;
+		break;
+	case PHY_MODE_USB_DEVICE:
+		utmi_clear = UTMI_DP_PULLDOWN | UTMI_DM_PULLDOWN;
+		utmi_set = UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID;
+		tune = S9P_HSP_TUNE_VAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	rmw(r + USBCON_UTMI, utmi_clear, utmi_set);
+	rmw(r + USBCON_HSP, HSP_VBUSVLDEXTSEL | HSP_VBUSVLDEXT,
+	    mode == PHY_MODE_USB_HOST ? 0 :
+	    HSP_VBUSVLDEXTSEL | HSP_VBUSVLDEXT);
+	if (s9p_phy_tune)
+		rmw(r + USBCON_HSP_TUNE, S9P_HSP_TUNE_MASK, tune);
+
+	return 0;
 }
 
 static void s9p_usbphy_dump(struct s9p_usbphy *p, const char *when)
@@ -334,6 +369,7 @@ static const struct phy_ops s9p_usbphy_ops = {
 	.exit		= s9p_usbphy_exit,
 	.power_on	= s9p_usbphy_power_on,
 	.power_off	= s9p_usbphy_power_off,
+	.set_mode	= s9p_usbphy_set_mode,
 	.owner		= THIS_MODULE,
 };
 
