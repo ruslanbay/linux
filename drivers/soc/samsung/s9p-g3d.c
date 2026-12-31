@@ -783,6 +783,20 @@ static struct thermal_zone_device *g3d_tz;
 static void s9p_g3d_cold_fn(struct work_struct *work);
 static DECLARE_DEFERRABLE_WORK(g3d_cold_work, s9p_g3d_cold_fn);
 
+static void s9p_g3d_cleanup(void *data)
+{
+	cancel_delayed_work_sync(&g3d_cold_work);
+
+	mutex_lock(&g3d_lock);
+	g3d_con0 = NULL;
+	g3d_con2 = NULL;
+	g3d_locktime = NULL;
+	g3d_rail_set = false;
+	g3d_cur_vsel = 0;
+	g3d_tz = NULL;
+	mutex_unlock(&g3d_lock);
+}
+
 /* gpu-thermal every 4 s (freezable: not while the system sleeps) */
 static void s9p_g3d_cold_fn(struct work_struct *work)
 {
@@ -816,11 +830,21 @@ static int s9p_g3d_probe(struct platform_device *pdev)
 	int ret;
 
 	if (!g3d_con0) {
-		g3d_con0 = devm_ioremap(dev, PLL_CON0_PLL_G3D, 0x20);
-		g3d_con2 = devm_ioremap(dev, PLL_CON2_PLL_G3D, 0x10);
-		g3d_locktime = devm_ioremap(dev, PLL_LOCKTIME_PLL_G3D, 0x10);
-		if (!g3d_con0 || !g3d_con2 || !g3d_locktime)
+		void __iomem *con0, *con2, *locktime;
+
+		con0 = devm_ioremap(dev, PLL_CON0_PLL_G3D, 0x20);
+		con2 = devm_ioremap(dev, PLL_CON2_PLL_G3D, 0x10);
+		locktime = devm_ioremap(dev, PLL_LOCKTIME_PLL_G3D, 0x10);
+		if (!con0 || !con2 || !locktime)
 			return -ENOMEM;
+
+		g3d_con0 = con0;
+		g3d_con2 = con2;
+		g3d_locktime = locktime;
+		ret = devm_add_action_or_reset(dev, s9p_g3d_cleanup, NULL);
+		if (ret)
+			return ret;
+
 		/* whatever sboot left, reported truthfully so the OPP table
 		 * has something to match against */
 		g3d_cur_khz = s9p_g3d_pll_is(&s9p_g3d_steps[0]) ?
@@ -849,15 +873,19 @@ static int s9p_g3d_probe(struct platform_device *pdev)
 				 g3d_low260 ? "" : " (260 MHz on 455's until low260)",
 				 g3d_step_volt ? "" : "; step_volt off: 950 mV on every step",
 				 300000u + g3d_cur_vsel * 6250u);
-		queue_delayed_work(system_freezable_power_efficient_wq, &g3d_cold_work, 0);
 	}
 
 	ret = devm_clk_hw_register(dev, &s9p_g3d_clk_hw);
 	if (ret)
 		return dev_err_probe(dev, ret, "clk_hw_register\n");
 
-	return devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get,
-					   &s9p_g3d_clk_hw);
+	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get,
+					    &s9p_g3d_clk_hw);
+	if (ret)
+		return ret;
+
+	queue_delayed_work(system_freezable_power_efficient_wq, &g3d_cold_work, 0);
+	return 0;
 }
 
 /*
