@@ -2,7 +2,7 @@
 /*
  *  exynos_adc.c - Support for ADC in EXYNOS SoCs
  *
- *  8 ~ 10 channel, 10/12-bit ADC
+ *  8 ~ 12 channel, 10/12-bit ADC
  *
  *  Copyright (C) 2013 Naveen Krishna Chatradhi <ch.naveen@samsung.com>
  */
@@ -90,7 +90,7 @@
 #define MAX_EXYNOS4212_ADC_CHANNELS	4
 #define MAX_S5PV210_ADC_CHANNELS	10
 
-/* Bit definitions common for ADC_V1 and ADC_V2 */
+/* Bit definitions common for ADC_V1, ADC_V2 and ADC_V3 */
 #define ADC_CON_EN_START	(1u << 0)
 #define ADC_CON_EN_START_MASK	(0x3 << 0)
 #define ADC_DATX_PRESSED	(1u << 15)
