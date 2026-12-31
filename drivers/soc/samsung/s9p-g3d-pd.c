@@ -203,7 +203,13 @@ static int s9p_g3d_power_on(struct generic_pm_domain *pd)
 	}
 	g->initialized = true;
 	s9p_g3d_power_ons++;
-	s9p_g3d_domain_unlock(true);
+	ret = s9p_g3d_domain_unlock(true);
+	if (ret) {
+		WRITE_ONCE(s9p_g3d_always_on, true);
+		dev_err(g->dev,
+			"GPU clock/rail state is not safe after power-on; keeping G3D domain on\n");
+		return ret;
+	}
 
 	dev_dbg(g->dev, "on: STATUS=%08x con0=%08x con2=%08x user=%08x busd=%08x/%08x busp=%08x\n",
 		 readl(g->pmu + G3D_STATUS), readl(g->cmu + PLL_CON0_PLL_G3D),

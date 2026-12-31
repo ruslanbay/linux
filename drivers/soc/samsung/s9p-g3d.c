@@ -439,17 +439,28 @@ void s9p_g3d_domain_lock(void)
 }
 EXPORT_SYMBOL_GPL(s9p_g3d_domain_lock);
 
-void s9p_g3d_domain_unlock(bool powered)
+int s9p_g3d_domain_unlock(bool powered)
 {
-	int ret;
+	int ret = 0, apply_ret;
 
 	g3d_domain_powered = powered;
 	if (powered && g3d_con0 && g3d_rail_set) {
-		ret = s9p_g3d_apply();
-		if (ret)
-			pr_err_ratelimited("s9p-g3d: deferred clock request failed after power-on (%d)\n", ret);
+		apply_ret = s9p_g3d_apply();
+		if (apply_ret)
+			pr_err_ratelimited("s9p-g3d: deferred clock request failed after power-on (%d)\n",
+					   apply_ret);
+
+		/*
+		 * A failed rate change with a successful PLL rollback leaves the
+		 * previous operating point intact. Do not fail genpd for that
+		 * recoverable case. An unknown rail or failed PLL rollback is
+		 * different: Panfrost must not access the GPU in that state.
+		 */
+		if (!g3d_cur_vsel || !s9p_g3d_find(g3d_cur_khz))
+			ret = -EIO;
 	}
 	mutex_unlock(&g3d_lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(s9p_g3d_domain_unlock);
 
@@ -927,10 +938,10 @@ static int s9p_g3d_resume(struct device *dev)
 		dev_warn(dev, "BUCK6 reads %#x (%d) after the sleep, not %#x: set again\n",
 			 v, ret, g3d_cur_vsel);
 		g3d_cur_vsel = 0;
-		s9p_g3d_rail(was);
+		ret = s9p_g3d_rail(was);
 	}
 	mutex_unlock(&g3d_lock);
-	return 0;
+	return ret;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(s9p_g3d_pm, NULL, s9p_g3d_resume);
