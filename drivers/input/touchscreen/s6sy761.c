@@ -101,6 +101,7 @@ enum s6sy761_regulators {
 struct s6sy761_data {
 	struct i2c_client *client;
 	struct regulator_bulk_data regulators[2];
+	bool kept_power;
 	struct input_dev *input;
 	struct touchscreen_properties prop;
 
@@ -491,8 +492,19 @@ static int s6sy761_runtime_resume(struct device *dev)
 static int s6sy761_suspend(struct device *dev)
 {
 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+	int ret;
 
+	sdata->kept_power = false;
 	s6sy761_power_off(sdata);
+
+	if (regulator_is_enabled(sdata->regulators[S6SY761_REGULATOR_VDD].consumer) > 0 &&
+	    regulator_is_enabled(sdata->regulators[S6SY761_REGULATOR_AVDD].consumer) > 0) {
+		sdata->kept_power = true;
+		ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_OFF);
+		if (ret < 0)
+			dev_warn(&sdata->client->dev,
+				 "failed to stop sensing before suspend: %d\n", ret);
+	}
 
 	return 0;
 }
@@ -502,7 +514,12 @@ static int s6sy761_resume(struct device *dev)
 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
 	int err;
 
-	err = s6sy761_power_on(sdata);
+	if (sdata->kept_power) {
+		err = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
+					    sdata->regulators);
+	} else {
+		err = s6sy761_power_on(sdata);
+	}
 	if (err)
 		return err;
 
