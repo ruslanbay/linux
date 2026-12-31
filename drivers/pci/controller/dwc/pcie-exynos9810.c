@@ -684,6 +684,7 @@ static int exynos9810_pcie_resume_noirq(struct device *dev)
 		exynos9810_pcie_disable_intx(ep);
 		exynos9810_pcie_detach_irq_handler(ep);
 		exynos9810_pcie_power_off(ep);
+		ep->controller_accessible = false;
 	} else {
 		dev_info(dev, "link up again after the system sleep\n");
 	}
