@@ -165,9 +165,10 @@ config SND_SOC_SAMSUNG_EXYNOS9810_ABOX
 config SND_SOC_SAMSUNG_STARLTE_AUDIO
 	tristate "Galaxy S9 audio (MAX98512 amplifiers, CS47L93 codec)"
 	depends on SND_SOC_SAMSUNG_EXYNOS9810_ABOX && I2C
+	depends on MFD_MADERA_SPI && MFD_CS47L92
 	select MFD_SYSCON
 	select SND_SOC_MAX98512
-	imply SND_SOC_CS47L92
+	select SND_SOC_CS47L92
 	help
 	  Say Y or M for the sound card of the Samsung Galaxy S9 (starlte):
 	  the earpiece and loudspeaker amplifiers on A-Box UAIF1 and the

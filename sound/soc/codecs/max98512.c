@@ -35,6 +35,7 @@
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regmap.h>
 #include <sound/pcm.h>
@@ -74,6 +75,7 @@ enum { MAX98512_LEVEL_VOL, MAX98512_LEVEL_GAIN, MAX98512_LEVEL_RCV_VOL };
 struct max98512_priv {
 	struct i2c_client *i2c;
 	struct regmap *regmap;
+	struct mutex lock;
 	bool rev_b;
 	unsigned int input;
 	unsigned int mode;
@@ -269,7 +271,9 @@ static int max98512_level_get(struct snd_kcontrol *kcontrol,
 	struct soc_mixer_control *mc =
 		(struct soc_mixer_control *)kcontrol->private_value;
 
+	mutex_lock(&max98512->lock);
 	ucontrol->value.integer.value[0] = *max98512_level(max98512, mc->reg);
+	mutex_unlock(&max98512->lock);
 	return 0;
 }
 
@@ -282,16 +286,45 @@ static int max98512_level_put(struct snd_kcontrol *kcontrol,
 	struct soc_mixer_control *mc =
 		(struct soc_mixer_control *)kcontrol->private_value;
 	unsigned int *level = max98512_level(max98512, mc->reg);
+	unsigned int old;
+	bool active;
 	long val = ucontrol->value.integer.value[0];
-	int ret;
+	int ret, restore;
 
-	if (val < 0 || val > mc->max)
-		return -EINVAL;
-	if (val == *level)
-		return 0;
+	mutex_lock(&max98512->lock);
+	if (val < 0 || val > mc->max) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (val == *level) {
+		ret = 0;
+		goto out;
+	}
+
+	old = *level;
 	*level = val;
+	active = max98512->mode == MAX98512_MODE_RECEIVER ?
+		 mc->reg == MAX98512_LEVEL_RCV_VOL :
+		 mc->reg != MAX98512_LEVEL_RCV_VOL;
+	if (!active) {
+		ret = 1;
+		goto out;
+	}
+
 	ret = max98512_apply_levels(max98512);
-	return ret ?: 1;
+	if (ret < 0) {
+		*level = old;
+		restore = max98512_apply_levels(max98512);
+		if (restore < 0)
+			dev_err(component->dev,
+				"failed to restore amplifier levels: %d\n",
+				restore);
+		goto out;
+	}
+	ret = 1;
+out:
+	mutex_unlock(&max98512->lock);
+	return ret;
 }
 
 static const char * const max98512_input_text[] = { "Left", "Right", "Mono" };
@@ -306,7 +339,9 @@ static int max98512_input_get(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct max98512_priv *max98512 = snd_soc_component_get_drvdata(component);
 
+	mutex_lock(&max98512->lock);
 	ucontrol->value.enumerated.item[0] = max98512->input;
+	mutex_unlock(&max98512->lock);
 	return 0;
 }
 
@@ -316,15 +351,35 @@ static int max98512_input_put(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct max98512_priv *max98512 = snd_soc_component_get_drvdata(component);
 	unsigned int val = ucontrol->value.enumerated.item[0];
-	int ret;
+	unsigned int old;
+	int ret, restore;
 
-	if (val >= ARRAY_SIZE(max98512_input_text))
-		return -EINVAL;
-	if (val == max98512->input)
-		return 0;
+	mutex_lock(&max98512->lock);
+	if (val >= ARRAY_SIZE(max98512_input_text)) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (val == max98512->input) {
+		ret = 0;
+		goto out;
+	}
+
+	old = max98512->input;
 	max98512->input = val;
 	ret = max98512_apply_input(max98512);
-	return ret ?: 1;
+	if (ret < 0) {
+		max98512->input = old;
+		restore = max98512_apply_input(max98512);
+		if (restore < 0)
+			dev_err(component->dev,
+				"failed to restore input routing: %d\n",
+				restore);
+		goto out;
+	}
+	ret = 1;
+out:
+	mutex_unlock(&max98512->lock);
+	return ret;
 }
 
 static int max98512_mode_get(struct snd_kcontrol *kcontrol,
@@ -333,7 +388,9 @@ static int max98512_mode_get(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct max98512_priv *max98512 = snd_soc_component_get_drvdata(component);
 
+	mutex_lock(&max98512->lock);
 	ucontrol->value.enumerated.item[0] = max98512->mode;
+	mutex_unlock(&max98512->lock);
 	return 0;
 }
 
@@ -343,15 +400,35 @@ static int max98512_mode_put(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct max98512_priv *max98512 = snd_soc_component_get_drvdata(component);
 	unsigned int val = ucontrol->value.enumerated.item[0];
-	int ret;
+	unsigned int old;
+	int ret, restore;
 
-	if (val >= ARRAY_SIZE(max98512_mode_text))
-		return -EINVAL;
-	if (val == max98512->mode)
-		return 0;
+	mutex_lock(&max98512->lock);
+	if (val >= ARRAY_SIZE(max98512_mode_text)) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (val == max98512->mode) {
+		ret = 0;
+		goto out;
+	}
+
+	old = max98512->mode;
 	max98512->mode = val;
 	ret = max98512_apply_mode(max98512);
-	return ret ?: 1;
+	if (ret < 0) {
+		max98512->mode = old;
+		restore = max98512_apply_mode(max98512);
+		if (restore < 0)
+			dev_err(component->dev,
+				"failed to restore amplifier mode: %d\n",
+				restore);
+		goto out;
+	}
+	ret = 1;
+out:
+	mutex_unlock(&max98512->lock);
+	return ret;
 }
 
 /* ---- controls and DAPM -------------------------------------------------- */
@@ -380,27 +457,51 @@ static int max98512_dac_event(struct snd_soc_dapm_widget *w,
 			      struct snd_kcontrol *kcontrol, int event)
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct max98512_priv *max98512 = snd_soc_component_get_drvdata(component);
+	int ret, restore;
 
+	mutex_lock(&max98512->lock);
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
-		snd_soc_component_update_bits(component, MAX98512_R0038_AMP_EN,
-					      MAX98512_AMP_EN, MAX98512_AMP_EN);
-		/* out of shutdown: the chip starts once the clocks run */
-		snd_soc_component_update_bits(component,
-					      MAX98512_R0400_GLOBAL_SHDN,
-					      MAX98512_GLOBAL_EN,
-					      MAX98512_GLOBAL_EN);
+		ret = snd_soc_component_update_bits(component,
+						    MAX98512_R0038_AMP_EN,
+						    MAX98512_AMP_EN,
+						    MAX98512_AMP_EN);
+		if (ret < 0)
+			goto out;
+		ret = snd_soc_component_update_bits(component,
+						    MAX98512_R0400_GLOBAL_SHDN,
+						    MAX98512_GLOBAL_EN,
+						    MAX98512_GLOBAL_EN);
+		if (ret < 0) {
+			restore = snd_soc_component_update_bits(component,
+								MAX98512_R0038_AMP_EN,
+								MAX98512_AMP_EN, 0);
+			if (restore < 0)
+				dev_err(component->dev,
+					"failed to disable amplifier after power-up error: %d\n",
+					restore);
+			goto out;
+		}
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
-		snd_soc_component_update_bits(component,
-					      MAX98512_R0400_GLOBAL_SHDN,
-					      MAX98512_GLOBAL_EN, 0);
-		snd_soc_component_update_bits(component, MAX98512_R0038_AMP_EN,
-					      MAX98512_AMP_EN, 0);
+		ret = snd_soc_component_update_bits(component,
+						    MAX98512_R0400_GLOBAL_SHDN,
+						    MAX98512_GLOBAL_EN, 0);
+		restore = snd_soc_component_update_bits(component,
+							MAX98512_R0038_AMP_EN,
+							MAX98512_AMP_EN, 0);
+		if (ret >= 0)
+			ret = restore;
 		usleep_range(15000, 16000);
 		break;
+	default:
+		ret = 0;
+		break;
 	}
-	return 0;
+out:
+	mutex_unlock(&max98512->lock);
+	return ret < 0 ? ret : 0;
 }
 
 static const struct snd_soc_dapm_widget max98512_dapm_widgets[] = {
@@ -419,7 +520,9 @@ static const struct snd_soc_dapm_route max98512_dapm_routes[] = {
 static int max98512_dai_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 {
 	struct snd_soc_component *component = dai->component;
+	struct max98512_priv *max98512 = snd_soc_component_get_drvdata(component);
 	unsigned int format, invert = 0;
+	int ret;
 
 	/* the chip can provide the clocks from an MCLK; no board does that */
 	if ((fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) != SND_SOC_DAIFMT_CBC_CFC)
@@ -446,19 +549,26 @@ static int max98512_dai_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 		return -EINVAL;
 	}
 
-	snd_soc_component_update_bits(component, MAX98512_R0021_PCM_MASTER_MODE,
-				      MAX98512_PCM_MASTER_MODE_MASK, 0);
-	snd_soc_component_update_bits(component, MAX98512_R0020_PCM_MODE_CFG,
-				      MAX98512_PCM_MODE_CFG_PCM_BCLKEDGE |
-				      MAX98512_PCM_MODE_CFG_FORMAT_MASK,
-				      invert |
-				      format << MAX98512_PCM_MODE_CFG_FORMAT_SHIFT);
-	/* PCM in, not PDM */
-	snd_soc_component_update_bits(component, MAX98512_R0039_SPK_SRC_SEL,
-				      MAX98512_SPK_SRC_MASK, 0);
-	snd_soc_component_update_bits(component, MAX98512_R0034_PDM_RX_CTRL,
-				      BIT(0), 0);
-	return 0;
+	mutex_lock(&max98512->lock);
+	ret = snd_soc_component_update_bits(component, MAX98512_R0021_PCM_MASTER_MODE,
+					    MAX98512_PCM_MASTER_MODE_MASK, 0);
+	if (ret >= 0)
+		ret = snd_soc_component_update_bits(component,
+						    MAX98512_R0020_PCM_MODE_CFG,
+						    MAX98512_PCM_MODE_CFG_PCM_BCLKEDGE |
+						    MAX98512_PCM_MODE_CFG_FORMAT_MASK,
+						    invert |
+						    format << MAX98512_PCM_MODE_CFG_FORMAT_SHIFT);
+	if (ret >= 0)
+		ret = snd_soc_component_update_bits(component,
+						    MAX98512_R0039_SPK_SRC_SEL,
+						    MAX98512_SPK_SRC_MASK, 0);
+	if (ret >= 0)
+		ret = snd_soc_component_update_bits(component,
+						    MAX98512_R0034_PDM_RX_CTRL,
+						    BIT(0), 0);
+	mutex_unlock(&max98512->lock);
+	return ret < 0 ? ret : 0;
 }
 
 static const unsigned int max98512_rates[] = {
@@ -470,6 +580,7 @@ static int max98512_dai_hw_params(struct snd_pcm_substream *substream,
 				  struct snd_soc_dai *dai)
 {
 	struct snd_soc_component *component = dai->component;
+	struct max98512_priv *max98512 = snd_soc_component_get_drvdata(component);
 	unsigned int width = params_width(params);
 	unsigned int ratio, chansz, sr;
 	int ret;
@@ -505,21 +616,26 @@ static int max98512_dai_hw_params(struct snd_pcm_substream *substream,
 		return -EINVAL;
 	}
 
+	mutex_lock(&max98512->lock);
 	ret = snd_soc_component_update_bits(component,
 					    MAX98512_R0020_PCM_MODE_CFG,
 					    MAX98512_PCM_MODE_CFG_CHANSZ_MASK,
 					    chansz);
-	if (ret < 0)
-		return ret;
-	snd_soc_component_update_bits(component, MAX98512_R0022_PCM_CLK_SETUP,
-				      MAX98512_PCM_CLK_SETUP_BSEL_MASK,
-				      ratio / 16);
-	snd_soc_component_update_bits(component, MAX98512_R0023_PCM_SR_SETUP1,
-				      MAX98512_PCM_SR_SET1_SR_MASK, sr);
-	/* the current/voltage ADC at the same rate: nothing reads it */
-	snd_soc_component_write(component, MAX98512_R0024_PCM_SR_SETUP2,
-				sr << MAX98512_PCM_SR_SET2_SR_SHIFT | sr);
-	return 0;
+	if (ret >= 0)
+		ret = snd_soc_component_update_bits(component,
+						    MAX98512_R0022_PCM_CLK_SETUP,
+						    MAX98512_PCM_CLK_SETUP_BSEL_MASK,
+						    ratio / 16);
+	if (ret >= 0)
+		ret = snd_soc_component_update_bits(component,
+						    MAX98512_R0023_PCM_SR_SETUP1,
+						    MAX98512_PCM_SR_SET1_SR_MASK, sr);
+	if (ret >= 0)
+		ret = snd_soc_component_write(component,
+					       MAX98512_R0024_PCM_SR_SETUP2,
+					       sr << MAX98512_PCM_SR_SET2_SR_SHIFT | sr);
+	mutex_unlock(&max98512->lock);
+	return ret < 0 ? ret : 0;
 }
 
 static const struct snd_soc_dai_ops max98512_dai_ops = {
@@ -675,6 +791,7 @@ static int max98512_i2c_probe(struct i2c_client *i2c)
 	if (!max98512)
 		return -ENOMEM;
 	max98512->i2c = i2c;
+	mutex_init(&max98512->lock);
 	max98512->input = MAX98512_IN_MONO;
 	max98512->vol = MAX98512_VOL_DEFAULT;
 	max98512->gain = MAX98512_GAIN_DEFAULT;
@@ -706,8 +823,10 @@ static void max98512_i2c_remove(struct i2c_client *i2c)
 {
 	struct max98512_priv *max98512 = i2c_get_clientdata(i2c);
 
+	mutex_lock(&max98512->lock);
 	regmap_write(max98512->regmap, MAX98512_R0400_GLOBAL_SHDN, 0);
 	regmap_write(max98512->regmap, MAX98512_R0038_AMP_EN, 0);
+	mutex_unlock(&max98512->lock);
 }
 
 static const struct i2c_device_id max98512_i2c_id[] = {

@@ -92,24 +92,26 @@ static struct snd_soc_component *starlte_codec(struct snd_soc_card *card)
 	return rtd ? snd_soc_rtd_to_codec(rtd, 0)->component : NULL;
 }
 
-static void starlte_mclk1(struct starlte_audio *priv, bool on)
+static int starlte_mclk1(struct starlte_audio *priv, bool on)
 {
 	if (!priv->pmu)
-		return;	/* left as the bootloader set it */
+		return 0;
 
-	regmap_update_bits(priv->pmu, PMU_CLKOUT0,
-			   PMU_CLKOUT0_SEL | PMU_CLKOUT0_DISABLE,
-			   PMU_CLKOUT0_SEL_TCXO |
-			   (on ? 0 : PMU_CLKOUT0_DISABLE));
+	return regmap_update_bits(priv->pmu, PMU_CLKOUT0,
+				  PMU_CLKOUT0_SEL | PMU_CLKOUT0_DISABLE,
+				  PMU_CLKOUT0_SEL_TCXO |
+				  (on ? 0 : PMU_CLKOUT0_DISABLE));
 }
 
 static int starlte_start_sysclk(struct snd_soc_card *card)
 {
 	struct starlte_audio *priv = snd_soc_card_get_drvdata(card);
 	struct snd_soc_component *codec = starlte_codec(card);
-	int ret;
+	int ret, err;
 
-	starlte_mclk1(priv, true);
+	ret = starlte_mclk1(priv, true);
+	if (ret)
+		return ret;
 
 	ret = snd_soc_component_set_pll(codec, MADERA_FLL1_REFCLK,
 					MADERA_FLL_SRC_MCLK1,
@@ -117,15 +119,27 @@ static int starlte_start_sysclk(struct snd_soc_card *card)
 					STARLTE_SYSCLK_RATE);
 	if (ret) {
 		dev_err(card->dev, "FLL1: %d\n", ret);
-		return ret;
+		goto disable_mclk;
 	}
 
 	ret = snd_soc_component_set_sysclk(codec, MADERA_CLK_SYSCLK_1,
 					   MADERA_CLK_SRC_FLL1,
 					   STARLTE_SYSCLK_RATE,
 					   SND_SOC_CLOCK_IN);
-	if (ret)
+	if (ret) {
 		dev_err(card->dev, "SYSCLK: %d\n", ret);
+		err = snd_soc_component_set_pll(codec, MADERA_FLL1_REFCLK,
+						0, 0, 0);
+		if (err)
+			dev_err(card->dev, "FLL1 rollback: %d\n", err);
+		goto disable_mclk;
+	}
+	return 0;
+
+disable_mclk:
+	err = starlte_mclk1(priv, false);
+	if (err)
+		dev_err(card->dev, "MCLK1 rollback: %d\n", err);
 	return ret;
 }
 
@@ -133,7 +147,7 @@ static int starlte_stop_sysclk(struct snd_soc_card *card)
 {
 	struct starlte_audio *priv = snd_soc_card_get_drvdata(card);
 	struct snd_soc_component *codec = starlte_codec(card);
-	int ret;
+	int ret, err;
 
 	ret = snd_soc_component_set_sysclk(codec, MADERA_CLK_SYSCLK_1,
 					   MADERA_CLK_SRC_FLL1, 0,
@@ -141,11 +155,18 @@ static int starlte_stop_sysclk(struct snd_soc_card *card)
 	if (ret)
 		dev_err(card->dev, "SYSCLK off: %d\n", ret);
 
-	ret = snd_soc_component_set_pll(codec, MADERA_FLL1_REFCLK, 0, 0, 0);
-	if (ret)
-		dev_err(card->dev, "FLL1 off: %d\n", ret);
+	err = snd_soc_component_set_pll(codec, MADERA_FLL1_REFCLK, 0, 0, 0);
+	if (err)
+		dev_err(card->dev, "FLL1 off: %d\n", err);
+	if (!ret)
+		ret = err;
 
-	starlte_mclk1(priv, false);
+	err = starlte_mclk1(priv, false);
+	if (err)
+		dev_err(card->dev, "MCLK1 off: %d\n", err);
+	if (!ret)
+		ret = err;
+
 	return ret;
 }
 
@@ -292,57 +313,90 @@ static int starlte_jack_init(struct snd_soc_card *card,
 	if (ret)
 		return ret;
 
-	regmap_update_bits(map, MADERA_MICD_CLAMP_CONTROL,
-			   MADERA_MICD_CLAMP_MODE_MASK, STARLTE_MICD_CLAMP_MODE);
-	regmap_update_bits(map, MADERA_MIC_DETECT_1_CONTROL_0,
-			   MADERA_MICD1_SENSE_MASK | MADERA_MICD1_GND_MASK,
-			   STARLTE_MICD_SENSE << MADERA_MICD1_SENSE_SHIFT |
-			   STARLTE_MICD_GND << MADERA_MICD1_GND_SHIFT);
-	regmap_update_bits(map, MADERA_MIC_DETECT_1_CONTROL_1,
-			   MADERA_MICD_BIAS_STARTTIME_MASK |
-			   MADERA_MICD_RATE_MASK | MADERA_MICD_BIAS_SRC_MASK |
-			   MADERA_MICD_DBTIME | MADERA_MICD_ENA,
-			   STARLTE_MICD_BIAS_START <<
-			   MADERA_MICD_BIAS_STARTTIME_SHIFT |
-			   STARLTE_MICD_RATE << MADERA_MICD_RATE_SHIFT |
-			   STARLTE_MICD_BIAS << MADERA_MICD_BIAS_SRC_SHIFT |
-			   MADERA_MICD_DBTIME);
+	ret = regmap_update_bits(map, MADERA_MICD_CLAMP_CONTROL,
+				 MADERA_MICD_CLAMP_MODE_MASK,
+				 STARLTE_MICD_CLAMP_MODE);
+	if (ret < 0)
+		goto out;
+
+	ret = regmap_update_bits(map, MADERA_MIC_DETECT_1_CONTROL_0,
+				 MADERA_MICD1_SENSE_MASK | MADERA_MICD1_GND_MASK,
+				 STARLTE_MICD_SENSE << MADERA_MICD1_SENSE_SHIFT |
+				 STARLTE_MICD_GND << MADERA_MICD1_GND_SHIFT);
+	if (ret < 0)
+		goto out;
+
+	ret = regmap_update_bits(map, MADERA_MIC_DETECT_1_CONTROL_1,
+				 MADERA_MICD_BIAS_STARTTIME_MASK |
+				 MADERA_MICD_RATE_MASK | MADERA_MICD_BIAS_SRC_MASK |
+				 MADERA_MICD_DBTIME | MADERA_MICD_ENA,
+				 STARLTE_MICD_BIAS_START <<
+				 MADERA_MICD_BIAS_STARTTIME_SHIFT |
+				 STARLTE_MICD_RATE << MADERA_MICD_RATE_SHIFT |
+				 STARLTE_MICD_BIAS << MADERA_MICD_BIAS_SRC_SHIFT |
+				 MADERA_MICD_DBTIME);
+	if (ret < 0)
+		goto out;
+
 	for (i = 0; i < STARLTE_MICD_NUM_SLOTS; i++) {
 		unsigned int lvl = i < ARRAY_SIZE(starlte_micd_levels) ?
 				   starlte_micd_levels[i] : 0x3f;
 		unsigned int shift = i % 2 ? 0 : 8;
 
-		/* two slots a register, from LEVEL_4 down; even slots high */
-		regmap_update_bits(map, MADERA_MIC_DETECT_1_LEVEL_4 - i / 2,
-				   0x3f << shift, lvl << shift);
+		ret = regmap_update_bits(map,
+					 MADERA_MIC_DETECT_1_LEVEL_4 - i / 2,
+					 0x3f << shift, lvl << shift);
+		if (ret < 0)
+			goto out;
 	}
-	regmap_update_bits(map, MADERA_MIC_DETECT_1_CONTROL_2,
-			   MADERA_MICD_LVL_SEL_MASK, STARLTE_MICD_LVL_SEL);
-	regmap_update_bits(map, MADERA_INTERRUPT_DEBOUNCE_7,
-			   MADERA_JD1_DB | MADERA_JD2_DB,
-			   MADERA_JD1_DB | MADERA_JD2_DB);
-	regmap_update_bits(map, MADERA_JACK_DETECT_ANALOGUE,
-			   MADERA_JD1_ENA | MADERA_JD2_ENA,
-			   MADERA_JD1_ENA | MADERA_JD2_ENA);
+
+	ret = regmap_update_bits(map, MADERA_MIC_DETECT_1_CONTROL_2,
+				 MADERA_MICD_LVL_SEL_MASK, STARLTE_MICD_LVL_SEL);
+	if (ret < 0)
+		goto out;
+
+	ret = regmap_update_bits(map, MADERA_INTERRUPT_DEBOUNCE_7,
+				 MADERA_JD1_DB | MADERA_JD2_DB,
+				 MADERA_JD1_DB | MADERA_JD2_DB);
+	if (ret < 0)
+		goto out;
+
+	ret = regmap_update_bits(map, MADERA_JACK_DETECT_ANALOGUE,
+				 MADERA_JD1_ENA | MADERA_JD2_ENA,
+				 MADERA_JD1_ENA | MADERA_JD2_ENA);
+	if (ret < 0)
+		goto out;
 
 	ret = madera_request_irq(madera, MADERA_IRQ_MICD_CLAMP_RISE,
 				 "Jack out", starlte_jack_irq, priv);
 	if (ret)
 		goto out;
+
 	ret = madera_request_irq(madera, MADERA_IRQ_MICD_CLAMP_FALL,
 				 "Jack in", starlte_jack_irq, priv);
 	if (ret) {
 		madera_free_irq(madera, MADERA_IRQ_MICD_CLAMP_RISE, priv);
 		goto out;
 	}
-	madera_set_irq_wake(madera, MADERA_IRQ_MICD_CLAMP_RISE, 1);
-	madera_set_irq_wake(madera, MADERA_IRQ_MICD_CLAMP_FALL, 1);
+
+	ret = madera_set_irq_wake(madera, MADERA_IRQ_MICD_CLAMP_RISE, 1);
+	if (ret) {
+		madera_free_irq(madera, MADERA_IRQ_MICD_CLAMP_FALL, priv);
+		madera_free_irq(madera, MADERA_IRQ_MICD_CLAMP_RISE, priv);
+		goto out;
+	}
+	ret = madera_set_irq_wake(madera, MADERA_IRQ_MICD_CLAMP_FALL, 1);
+	if (ret) {
+		madera_set_irq_wake(madera, MADERA_IRQ_MICD_CLAMP_RISE, 0);
+		madera_free_irq(madera, MADERA_IRQ_MICD_CLAMP_FALL, priv);
+		madera_free_irq(madera, MADERA_IRQ_MICD_CLAMP_RISE, priv);
+		goto out;
+	}
 	priv->jack_irqs = true;
 
-	/* the state at boot */
 	ret = regmap_read(map, MADERA_IRQ1_RAW_STATUS_7, &priv->jack_status);
 	if (ret)
-		priv->jack_status = MADERA_MICD_CLAMP_RISE_STS1;	/* none */
+		priv->jack_status = MADERA_MICD_CLAMP_RISE_STS1;
 	ret = 0;
 	mod_delayed_work(system_power_efficient_wq, &priv->jack_work, 0);
 out:
