@@ -183,6 +183,15 @@ static void estimate_pid_constants(struct thermal_zone_device *tz,
 	 */
 }
 
+/*
+ * Platform PID constants use the unit selected by pid_err_div and must not
+ * be replaced by millicelsius-based estimates.
+ */
+static bool pid_constants_given(struct thermal_zone_device *tz)
+{
+	return tz->tzp->pid_err_div > 1;
+}
+
 /**
  * get_sustainable_power() - Get the right sustainable power
  * @tz:		thermal zone for which to estimate the constants
@@ -194,15 +203,6 @@ static void estimate_pid_constants(struct thermal_zone_device *tz,
  * happen the new value is going to be estimated and updated. It is also used
  * after thermal zone binding, where the initial values where set to 0.
  */
-/*
- * Platform PID constants use the unit selected by pid_err_div and must not
- * be replaced by millicelsius-based estimates.
- */
-static bool pid_constants_given(struct thermal_zone_device *tz)
-{
-	return tz->tzp->pid_err_div > 1;
-}
-
 static u32 get_sustainable_power(struct thermal_zone_device *tz,
 				 struct power_allocator_params *params,
 				 int control_temp)
