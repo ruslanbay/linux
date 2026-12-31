@@ -79,8 +79,9 @@
 #define ADC_V2_CON2_ACH_SEL(x)	(((x) & 0xF) << 0)
 #define ADC_V2_CON2_ACH_MASK	0xF
 
-/* Exynos9810 and Exynos990: conversion result register at offset 0x08 */
+/* Exynos9810 ADCv3 conversion result register at offset 0x08 */
 #define ADC_V3_DAT(x)		((x) + 0x08)
+/* The Exynos990 ADC uses the same result register offset. */
 #define ADC_EXYNOS990_DAT(x)	ADC_V3_DAT(x)
 
 #define MAX_ADC_V3_CHANNELS		12
