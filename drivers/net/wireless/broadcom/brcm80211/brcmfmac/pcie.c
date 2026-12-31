@@ -987,7 +987,8 @@ static int brcmf_pcie_request_irq(struct brcmf_pciedev_info *devinfo)
 }
 
 
-static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo)
+static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo,
+				  bool device_present)
 {
 	struct pci_dev *pdev = devinfo->pdev;
 	struct brcmf_bus *bus = dev_get_drvdata(&pdev->dev);
@@ -997,7 +998,8 @@ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo)
 	if (!devinfo->irq_allocated)
 		return;
 
-	brcmf_pcie_intr_disable(devinfo);
+	if (device_present)
+		brcmf_pcie_intr_disable(devinfo);
 	free_irq(pdev->irq, devinfo);
 	pci_disable_msi(pdev);
 
@@ -1010,8 +1012,10 @@ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo)
 	if (devinfo->in_irq)
 		brcmf_err(bus, "Still in IRQ (processing) !!!\n");
 
-	status = brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->mailboxint);
-	brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->mailboxint, status);
+	if (device_present) {
+		status = brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->mailboxint);
+		brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->mailboxint, status);
+	}
 
 	devinfo->irq_allocated = false;
 }
@@ -1516,6 +1520,9 @@ static int brcmf_pcie_get_memdump(struct device *dev, void *data, size_t len)
 	struct brcmf_pciedev *buspub = bus_if->bus_priv.pcie;
 	struct brcmf_pciedev_info *devinfo = buspub->devinfo;
 
+	if (!devinfo->ci || !pci_device_is_present(devinfo->pdev))
+		return -ENODEV;
+
 	brcmf_dbg(PCIE, "dump at 0x%08X: len=%zu\n", devinfo->ci->rambase, len);
 	brcmf_pcie_copy_dev_tomem(devinfo, devinfo->ci->rambase, data, len);
 	return 0;
@@ -1555,13 +1562,16 @@ static int brcmf_pcie_reset(struct device *dev)
 	struct brcmf_fw_request *fwreq;
 	int err;
 
+	if (!pci_device_is_present(devinfo->pdev))
+		return -ENODEV;
+
 	brcmf_pcie_intr_disable(devinfo);
 
 	brcmf_pcie_bus_console_read(devinfo, true);
 
 	brcmf_detach(dev);
 
-	brcmf_pcie_release_irq(devinfo);
+	brcmf_pcie_release_irq(devinfo, true);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
 	brcmf_pcie_reset_device(devinfo);
@@ -2584,6 +2594,7 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 {
 	struct brcmf_pciedev_info *devinfo;
 	struct brcmf_bus *bus;
+	bool device_present;
 
 	brcmf_dbg(PCIE, "Enter\n");
 
@@ -2592,17 +2603,19 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 		return;
 
 	devinfo = bus->bus_priv.pcie->devinfo;
-	brcmf_pcie_bus_console_read(devinfo, false);
-	brcmf_pcie_fwcon_timer(devinfo, false);
-
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
-	if (devinfo->ci)
-		brcmf_pcie_intr_disable(devinfo);
+	brcmf_pcie_fwcon_timer(devinfo, false);
+	brcmf_bus_cancel_reset_work(bus);
+
+	device_present = pci_device_is_present(pdev);
+	if (device_present) {
+		brcmf_pcie_bus_console_read(devinfo, false);
+		if (devinfo->ci)
+			brcmf_pcie_intr_disable(devinfo);
+	}
 
 	if (devinfo->irq_allocated)
 		synchronize_irq(pdev->irq);
-
-	brcmf_bus_cancel_reset_work(bus);
 
 	brcmf_detach(&pdev->dev);
 	brcmf_free(&pdev->dev);
@@ -2612,10 +2625,11 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	kfree(bus->msgbuf);
 	kfree(bus);
 
-	brcmf_pcie_release_irq(devinfo);
+	brcmf_pcie_release_irq(devinfo, device_present);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
-	brcmf_pcie_reset_device(devinfo);
+	if (device_present)
+		brcmf_pcie_reset_device(devinfo);
 	brcmf_pcie_release_resource(devinfo);
 	release_firmware(devinfo->clm_fw);
 	release_firmware(devinfo->txcap_fw);
@@ -2645,6 +2659,10 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 
 	brcmf_pcie_fwcon_timer(devinfo, false);
 	brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
+	if (!pci_device_is_present(devinfo->pdev)) {
+		devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+		return 0;
+	}
 
 	devinfo->mbdata_completed = false;
 	brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D3_INFORM);
@@ -2675,6 +2693,12 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	bus = dev_get_drvdata(dev);
 	devinfo = bus->bus_priv.pcie->devinfo;
 	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
+
+	if (!pci_device_is_present(devinfo->pdev)) {
+		brcmf_err(bus, "PCIe link is down after resume; Wi-Fi remains offline\n");
+		devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+		return 0;
+	}
 
 	/* Check if device is still up and running, if so we are ready */
 	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask) != 0) {

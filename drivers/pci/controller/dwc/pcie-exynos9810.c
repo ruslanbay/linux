@@ -490,6 +490,9 @@ static bool exynos9810_pcie_link_up(struct dw_pcie *pci)
 {
 	struct exynos9810_pcie *ep = to_exynos9810_pcie(pci);
 
+	if (!ep->controller_accessible)
+		return false;
+
 	return elb_readl(ep, PCIE_ELBI_RDLH_LINKUP) & PCIE_ELBI_XMLH_LINKUP;
 }
 
@@ -527,7 +530,8 @@ static void exynos9810_pcie_stop_link(struct dw_pcie *pci)
 	struct exynos9810_pcie *ep = to_exynos9810_pcie(pci);
 
 	exynos9810_pcie_disable_intx(ep);
-	elb_writel(ep, PCIE_ELBI_LTSSM_DISABLE, PCIE_APP_LTSSM_ENABLE);
+	if (ep->controller_accessible)
+		elb_writel(ep, PCIE_ELBI_LTSSM_DISABLE, PCIE_APP_LTSSM_ENABLE);
 	gpiod_set_value_cansleep(ep->perst, 1);
 }
 
@@ -680,7 +684,6 @@ static int exynos9810_pcie_resume_noirq(struct device *dev)
 		exynos9810_pcie_disable_intx(ep);
 		exynos9810_pcie_detach_irq_handler(ep);
 		exynos9810_pcie_power_off(ep);
-		ep->controller_accessible = false;
 	} else {
 		dev_info(dev, "link up again after the system sleep\n");
 	}
