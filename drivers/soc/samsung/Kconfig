@@ -91,4 +91,17 @@ config S9P_ACPM
 	help
 	  Provides the Galaxy S9 Exynos 9810 APM mailbox interface for
 	  S2MPS18 PMIC operations and ACPM-controlled DVFS clocks.
+config EXYNOS9810_PM
+	bool "Exynos 9810 suspend-to-RAM (Samsung's SYS_SLEEP)"
+	depends on ARCH_EXYNOS && ARM64 && PM_SLEEP && SUSPEND
+	help
+	  Suspend-to-RAM ("deep" in /sys/power/mem_sleep) on the Exynos 9810
+	  (Galaxy S9, S9+, Note9), as Samsung's kernel does it: the PMU's
+	  wake-up masks and power-mode hint, its SYS_SLEEP sequences (the
+	  flexpmu tables of Samsung's 4.9 cal-if) and the firmware's
+	  CPU_SUSPEND with PSCI_SYSTEM_SLEEP. It only acts for a
+	  "samsung,exynos9810-pm" node that is enabled. Once bound, "deep"
+	  becomes the default of "mem" unless the kernel is started with
+	  mem_sleep_default=s2idle.
+
 endif
