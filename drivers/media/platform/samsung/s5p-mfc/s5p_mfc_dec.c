@@ -932,6 +932,10 @@ static const struct v4l2_ioctl_ops s5p_mfc_dec_ioctl_ops = {
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
+static bool mfc_cached_capture;
+module_param_named(cached_capture, mfc_cached_capture, bool, 0644);
+MODULE_PARM_DESC(cached_capture, "decoded pictures in cached memory, synced around each decode (MMAP only)");
+
 static int s5p_mfc_queue_setup(struct vb2_queue *vq,
 			unsigned int *buf_count,
 			unsigned int *plane_count, unsigned int psize[],
@@ -970,6 +974,8 @@ static int s5p_mfc_queue_setup(struct vb2_queue *vq,
 			*buf_count = ctx->pb_count + MFC_MAX_EXTRA_DPB;
 		if (*buf_count > MFC_MAX_BUFFERS)
 			*buf_count = MFC_MAX_BUFFERS;
+		if (mfc_cached_capture && vq->memory == VB2_MEMORY_MMAP)
+			vq->non_coherent_mem = 1;
 	} else {
 		mfc_err("State seems invalid. State = %d, vq->type = %d\n",
 							ctx->state, vq->type);
@@ -1094,9 +1100,11 @@ static void s5p_mfc_stop_streaming(struct vb2_queue *q)
 		ctx->state ==  MFCINST_RUNNING) &&
 		dev->curr_ctx == ctx->num && dev->hw_lock) {
 		ctx->state = MFCINST_ABORT;
+		clear_work_bit(ctx);
 		spin_unlock_irqrestore(&dev->irqlock, flags);
-		s5p_mfc_wait_for_done_ctx(ctx,
-					S5P_MFC_R2H_CMD_FRAME_DONE_RET, 0);
+		if (!wait_event_timeout(ctx->queue, ctx->int_cond,
+				msecs_to_jiffies(MFC_INT_TIMEOUT)))
+			mfc_err("Timeout waiting for the running frame (stop)\n");
 		aborted = 1;
 		spin_lock_irqsave(&dev->irqlock, flags);
 	}
@@ -1120,6 +1128,8 @@ static void s5p_mfc_stop_streaming(struct vb2_queue *q)
 		s5p_mfc_cleanup_queue(&ctx->src_queue, &ctx->vq_src);
 		INIT_LIST_HEAD(&ctx->src_queue);
 		ctx->src_queue_cnt = 0;
+		ctx->consumed_stream = 0;
+		ctx->after_packed_pb = 0;
 	}
 	if (aborted)
 		ctx->state = MFCINST_RUNNING;
@@ -1137,14 +1147,14 @@ static void s5p_mfc_buf_queue(struct vb2_buffer *vb)
 
 	if (vq->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		mfc_buf = &ctx->src_bufs[vb->index];
-		mfc_buf->flags &= ~MFC_BUF_FLAG_USED;
+		mfc_buf->flags &= ~(MFC_BUF_FLAG_USED | MFC_BUF_FLAG_EOS);
 		spin_lock_irqsave(&dev->irqlock, flags);
 		list_add_tail(&mfc_buf->list, &ctx->src_queue);
 		ctx->src_queue_cnt++;
 		spin_unlock_irqrestore(&dev->irqlock, flags);
 	} else if (vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		mfc_buf = &ctx->dst_bufs[vb->index];
-		mfc_buf->flags &= ~MFC_BUF_FLAG_USED;
+		mfc_buf->flags &= ~(MFC_BUF_FLAG_USED | MFC_BUF_FLAG_EOS);
 		/* Mark destination as available for use by MFC */
 		spin_lock_irqsave(&dev->irqlock, flags);
 		set_bit(vb->index, &ctx->dec_dst_flag);

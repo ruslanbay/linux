@@ -546,7 +546,8 @@ static void s5p_mfc_handle_seq_done(struct s5p_mfc_ctx *ctx,
 			ctx->state = MFCINST_HEAD_PARSED;
 
 		if ((ctx->codec_mode == S5P_MFC_CODEC_H264_DEC ||
-			ctx->codec_mode == S5P_MFC_CODEC_H264_MVC_DEC) &&
+			ctx->codec_mode == S5P_MFC_CODEC_H264_MVC_DEC ||
+			IS_MFC_PHONE_FW(dev)) &&
 				!list_empty(&ctx->src_queue)) {
 			struct s5p_mfc_buf *src_buf;
 
@@ -663,7 +664,9 @@ static irqreturn_t s5p_mfc_irq(int irq, void *priv)
 	switch (reason) {
 	case S5P_MFC_R2H_CMD_ERR_RET:
 		/* An error has occurred */
-		if (ctx->state == MFCINST_RUNNING &&
+		if ((ctx->state == MFCINST_RUNNING ||
+		     (ctx->state == MFCINST_ABORT &&
+		      ctx->type == MFCINST_DECODER)) &&
 			(s5p_mfc_hw_call(dev->mfc_ops, err_dec, err) >=
 				dev->warn_start ||
 				err == S5P_FIMV_ERR_NO_VALID_SEQ_HDR ||
@@ -1219,6 +1222,7 @@ static int s5p_mfc_configure_common_memory(struct s5p_mfc_dev *mfc_dev)
 {
 	struct device *dev = &mfc_dev->plat_dev->dev;
 	unsigned long mem_size = SZ_4M;
+	dma_addr_t iova_start;
 
 	if (IS_ENABLED(CONFIG_DMA_CMA) || exynos_is_iommu_available(dev))
 		mem_size = SZ_8M;
@@ -1230,8 +1234,18 @@ static int s5p_mfc_configure_common_memory(struct s5p_mfc_dev *mfc_dev)
 	if (!mfc_dev->mem_bitmap)
 		return -ENOMEM;
 
+	iova_start = exynos_is_iommu_available(dev) ?
+		     mfc_dev->variant->iova_start : 0;
+	if (iova_start)
+		dma_set_mask_and_coherent(dev, iova_start + mem_size - 1);
 	mfc_dev->mem_virt = dma_alloc_coherent(dev, mem_size,
 					       &mfc_dev->mem_base, GFP_KERNEL);
+	if (iova_start) {
+		dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+		if (mfc_dev->mem_virt && mfc_dev->mem_base != iova_start)
+			dev_warn(dev, "firmware at IOVA %pad, not at the window start\n",
+				 &mfc_dev->mem_base);
+	}
 	if (!mfc_dev->mem_virt) {
 		bitmap_free(mfc_dev->mem_bitmap);
 		dev_err(dev, "failed to preallocate %ld MiB for the firmware and context buffers\n",
@@ -1705,6 +1719,25 @@ static struct s5p_mfc_variant mfc_drvdata_v12 = {
 	.num_clocks	= 1,
 };
 
+static struct s5p_mfc_buf_size buf_size_v12_9810 = {
+	.fw     = MAX_FW_SIZE_V12,
+	.cpb    = MAX_CPB_SIZE_EXYNOS9810,
+	.priv   = &mfc_buf_size_v12,
+};
+
+static struct s5p_mfc_variant mfc_drvdata_v12_9810 = {
+	.version        = MFC_VERSION_V12,
+	.version_bit    = MFC_V12_BIT,
+	.port_num       = MFC_NUM_PORTS_V12,
+	.buf_size       = &buf_size_v12_9810,
+	.fw_name[0]     = "s5p-mfc-v12-exynos9810.fw",
+	.clk_names      = {"mfc"},
+	.num_clocks     = 1,
+	.phone_fw       = true,
+	.hw_version     = MFC_HW_VERSION_EXYNOS9810,
+	.iova_start     = MFC_IOVA_START_EXYNOS,
+};
+
 static const struct of_device_id exynos_mfc_match[] = {
 	{
 		.compatible = "samsung,mfc-v5",
@@ -1730,6 +1763,9 @@ static const struct of_device_id exynos_mfc_match[] = {
 	}, {
 		.compatible = "tesla,fsd-mfc",
 		.data = &mfc_drvdata_v12,
+	}, {
+		.compatible = "samsung,exynos9810-mfc",
+		.data = &mfc_drvdata_v12_9810,
 	},
 	{},
 };

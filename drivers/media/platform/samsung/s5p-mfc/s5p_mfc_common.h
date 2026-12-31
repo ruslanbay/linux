@@ -234,6 +234,9 @@ struct s5p_mfc_variant {
 	const char	*clk_names[MFC_MAX_CLOCKS];
 	int		num_clocks;
 	bool		use_clock_gating;
+	bool		phone_fw;
+	unsigned int	hw_version;
+	dma_addr_t	iova_start;
 };
 
 /**
@@ -790,7 +793,13 @@ void s5p_mfc_cleanup_queue(struct list_head *lh, struct vb2_queue *vq);
 #define IS_MFCV8_PLUS(dev)	((dev)->variant->version >= 0x80)
 #define IS_MFCV10_PLUS(dev)	((dev)->variant->version >= 0xA0)
 #define IS_MFCV12(dev)		((dev)->variant->version >= 0xC0)
+#define IS_MFC_PHONE_FW(dev)	((dev)->variant->phone_fw)
 #define FW_HAS_E_MIN_SCRATCH_BUF(dev) (IS_MFCV10_PLUS(dev))
+
+static inline unsigned int s5p_mfc_enc_src_rows_v12(unsigned int height)
+{
+	return ALIGN(height, 16) + 32;
+}
 
 #define MFC_V5_BIT	BIT(0)
 #define MFC_V6_BIT	BIT(1)
