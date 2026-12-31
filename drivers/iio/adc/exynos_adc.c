@@ -427,14 +427,32 @@ static void exynos_adc_exynos990_init_hw(struct exynos_adc *info)
 	writel(1, ADC_V2_INT_EN(info->regs));
 }
 
+static void exynos_adc_exynos9810_init_hw(struct exynos_adc *info)
+{
+	writel(ADC_V2_CON1_SOFT_RESET, ADC_V2_CON1(info->regs));
+	writel(ADC_V2_CON1_SOFT_NON_RESET, ADC_V2_CON1(info->regs));
+	writel(ADC_V2_CON2_C_TIME(6), ADC_V2_CON2(info->regs));
+	writel(1, ADC_V2_INT_EN(info->regs));
+}
+
+static void exynos_adc_exynos9810_exit_hw(struct exynos_adc *info)
+{
+	u32 con2;
+
+	con2 = readl(ADC_V2_CON2(info->regs));
+	con2 &= ~ADC_V2_CON2_C_TIME(7);
+	writel(con2, ADC_V2_CON2(info->regs));
+	writel(0, ADC_V2_INT_EN(info->regs));
+}
+
 static const struct exynos_adc_data exynos9810_adc_data = {
 	.num_channels	= MAX_ADC_V3_CHANNELS,
 	.mask		= ADC_DATX_MASK, /* 12 bit ADC resolution */
 	.optional_vdd	= true,
 	.dat_offset	= ADC_V3_DAT(0),
 
-	.init_hw	= exynos_adc_exynos990_init_hw,
-	.exit_hw	= exynos_adc_v2_exit_hw,
+	.init_hw	= exynos_adc_exynos9810_init_hw,
+	.exit_hw	= exynos_adc_exynos9810_exit_hw,
 	.clear_irq	= exynos_adc_v2_clear_irq,
 	.start_conv	= exynos_adc_v2_start_conv,
 };
@@ -613,8 +631,9 @@ static int exynos_adc_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct device_node *np = pdev->dev.of_node;
 	struct iio_dev *indio_dev = NULL;
+	struct iio_chan_spec *channels;
 	int ret;
-	int irq;
+	int irq, i;
 
 	indio_dev = devm_iio_device_alloc(dev, sizeof(struct exynos_adc));
 	if (!indio_dev)
@@ -669,6 +688,21 @@ static int exynos_adc_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret, "failed getting regulator");
 	}
 
+	if (!info->vdd) {
+		channels = devm_kmemdup(dev, exynos_adc_iio_channels,
+					info->data->num_channels *
+					sizeof(*channels), GFP_KERNEL);
+		if (!channels)
+			return -ENOMEM;
+
+		for (i = 0; i < info->data->num_channels; i++)
+			channels[i].info_mask_shared_by_all &=
+				~BIT(IIO_CHAN_INFO_SCALE);
+		indio_dev->channels = channels;
+	} else {
+		indio_dev->channels = exynos_adc_iio_channels;
+	}
+
 	ret = exynos_adc_regulator_enable(info);
 	if (ret)
 		return ret;
@@ -686,7 +720,6 @@ static int exynos_adc_probe(struct platform_device *pdev)
 	indio_dev->name = dev_name(dev);
 	indio_dev->info = &exynos_adc_iio_info;
 	indio_dev->modes = INDIO_DIRECT_MODE;
-	indio_dev->channels = exynos_adc_iio_channels;
 	indio_dev->num_channels = info->data->num_channels;
 
 	mutex_init(&info->lock);
