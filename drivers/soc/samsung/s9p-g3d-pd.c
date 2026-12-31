@@ -280,7 +280,6 @@ static int s9p_g3d_power_off(struct generic_pm_domain *pd)
 		WRITE_ONCE(s9p_g3d_always_on, true);
 		WRITE_ONCE(s9p_g3d_fault_latched, true);
 		if (rollback) {
-			WRITE_ONCE(s9p_g3d_fault_latched, true);
 			s9p_g3d_domain_unlock(false);
 			/* Runtime callers cannot safely resume a partially powered
 			 * GPU. Preserve a precise pstore report instead of an SError. */
