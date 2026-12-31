@@ -53,7 +53,7 @@ properties:
   vdd-supply:
     description:
       Supply used as the ADC reference voltage. Optional for Exynos9810,
-      whose ADCv3 integration does not describe a separate regulator.
+      whose S9 device tree uses the ADCv3 without a supply phandle.
 
   samsung,syscon-phandle:
     $ref: /schemas/types.yaml#/definitions/phandle
