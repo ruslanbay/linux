@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/samsung,exynos9810-csis.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Exynos 9810 MIPI CSI-2 receiver
+
+properties:
+  compatible:
+    const: samsung,exynos9810-csis
+
+  reg:
+    minItems: 5
+    maxItems: 5
+
+  reg-names:
+    items:
+      - const: csis
+      - const: phy
+      - const: vcdma
+      - const: vcdma-common
+      - const: dma-common
+
+  interrupts:
+    minItems: 2
+    maxItems: 2
+
+  interrupt-names:
+    items:
+      - const: csis
+      - const: dma
+
+  samsung,sysreg:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description:
+      Syscon phandle and reset bit for the CSIS D-PHY.
+
+  samsung,pmu-syscon:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description:
+      Optional PMU syscon phandle and D-PHY isolation bit.
+
+  samsung,phy-bias:
+    type: boolean
+    description:
+      The receiver uses the shared D-PHY bias control registers.
+
+  port:
+    $ref: /schemas/graph.yaml#/$defs/port-base
+    unevaluatedProperties: false
+    properties:
+      endpoint:
+        $ref: /schemas/media/video-interfaces.yaml#
+        unevaluatedProperties: false
+        properties:
+          data-lanes:
+            minItems: 2
+            maxItems: 4
+        required:
+          - data-lanes
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - samsung,sysreg
+  - port
+
+additionalProperties: false

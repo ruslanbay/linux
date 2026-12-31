@@ -1,0 +1,1 @@
+obj-$(CONFIG_VIDEO_EXYNOS9810_CSIS) += exynos9810-csis.o
