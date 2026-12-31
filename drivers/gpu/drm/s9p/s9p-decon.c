@@ -2220,7 +2220,15 @@ static int s9p_decon_pipe_check(struct drm_simple_display_pipe *pipe,
 		return 0;
 	line = fb->pitches[0] / 4;
 	if (fb->pitches[0] % 4 || line < priv->width || line > 0x3fff ||
-	    fb->height < priv->height)
+	    fb->height < priv->height ||
+	    crtc_state->mode.hdisplay != priv->width ||
+	    crtc_state->mode.vdisplay != priv->height ||
+	    plane_state->src.x1 || plane_state->src.y1 ||
+	    plane_state->src.x2 != (priv->width << 16) ||
+	    plane_state->src.y2 != (priv->height << 16) ||
+	    plane_state->dst.x1 || plane_state->dst.y1 ||
+	    plane_state->dst.x2 != priv->width ||
+	    plane_state->dst.y2 != priv->height)
 		return -EINVAL;
 	return 0;
 }
