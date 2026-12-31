@@ -44,7 +44,7 @@ enum s3fwrn5_variant {
 
 struct s3fwrn5_phy_ops {
 	void (*set_wake)(void *id, bool sleep);
-	void (*set_mode)(void *id, enum s3fwrn5_mode);
+	int (*set_mode)(void *id, enum s3fwrn5_mode);
 	enum s3fwrn5_mode (*get_mode)(void *id);
 	int (*write)(void *id, struct sk_buff *skb);
 };
@@ -72,9 +72,7 @@ static inline int s3fwrn5_set_mode(struct s3fwrn5_info *info,
 	if (!info->phy_ops->set_mode)
 		return -EOPNOTSUPP;
 
-	info->phy_ops->set_mode(info->phy_id, mode);
-
-	return 0;
+	return info->phy_ops->set_mode(info->phy_id, mode);
 }
 
 static inline enum s3fwrn5_mode s3fwrn5_get_mode(struct s3fwrn5_info *info)

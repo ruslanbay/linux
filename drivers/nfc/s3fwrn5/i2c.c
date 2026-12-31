@@ -91,9 +91,15 @@ static void s3fwrn5_i2c_pvdd_off_action(void *data)
 
 	mutex_lock(&phy->common.mutex);
 	if (phy->common.pvdd_on) {
+		int ret;
+
 		gpiod_set_value_cansleep(phy->common.gpio_en, 1);
-		regulator_disable(phy->common.pvdd);
-		phy->common.pvdd_on = false;
+		ret = regulator_disable(phy->common.pvdd);
+		if (ret)
+			dev_warn(&phy->i2c_dev->dev,
+				 "failed to disable PVDD during removal (%d)\n", ret);
+		else
+			phy->common.pvdd_on = false;
 	}
 	mutex_unlock(&phy->common.mutex);
 }
@@ -105,19 +111,22 @@ static irqreturn_t s3fwrn5_i2c_clk_req_thread(int irq, void *phy_id)
 	return IRQ_HANDLED;
 }
 
-static void s3fwrn5_i2c_set_mode(void *phy_id, enum s3fwrn5_mode mode)
+static int s3fwrn5_i2c_set_mode(void *phy_id, enum s3fwrn5_mode mode)
 {
 	struct s3fwrn5_i2c_phy *phy = phy_id;
+	enum s3fwrn5_mode old_mode;
+	int ret;
 
 	mutex_lock(&phy->common.mutex);
 
-	if (s3fwrn5_phy_power_ctrl(&phy->common, mode) == false)
-		goto out;
+	old_mode = phy->common.mode;
+	ret = s3fwrn5_phy_power_ctrl(&phy->common, mode);
+	if (mode != old_mode)
+		phy->irq_skip = true;
 
-	phy->irq_skip = true;
-
-out:
 	mutex_unlock(&phy->common.mutex);
+
+	return ret;
 }
 
 static int s3fwrn5_i2c_write(void *phy_id, struct sk_buff *skb)

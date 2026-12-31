@@ -59,16 +59,23 @@ static int s3fwrn5_firmware_init(struct s3fwrn5_info *info)
 static int s3fwrn5_firmware_update(struct s3fwrn5_info *info)
 {
 	bool need_update;
+	int mode_ret;
 	int ret;
 
 	/* Update firmware */
 
 	s3fwrn5_set_wake(info, false);
-	s3fwrn5_set_mode(info, S3FWRN5_MODE_FW);
+	ret = s3fwrn5_set_mode(info, S3FWRN5_MODE_FW);
+	if (ret < 0) {
+		s3fwrn5_set_mode(info, S3FWRN5_MODE_COLD);
+		return ret;
+	}
 
 	ret = s3fwrn5_fw_setup(&info->fw_info);
-	if (ret < 0)
+	if (ret < 0) {
+		s3fwrn5_set_mode(info, S3FWRN5_MODE_COLD);
 		return ret;
+	}
 
 	need_update = s3fwrn5_fw_check_version(&info->fw_info,
 		info->ndev->manufact_specific_info);
@@ -83,14 +90,21 @@ static int s3fwrn5_firmware_update(struct s3fwrn5_info *info)
 
 	/* Update RF configuration */
 
-	s3fwrn5_set_mode(info, S3FWRN5_MODE_NCI);
+	ret = s3fwrn5_set_mode(info, S3FWRN5_MODE_NCI);
+	if (ret < 0)
+		goto out;
 
-	s3fwrn5_set_wake(info, true);
+	ret = s3fwrn5_set_wake(info, true);
+	if (ret < 0)
+		goto out;
+
 	ret = s3fwrn5_nci_rf_configure(info, "sec_s3fwrn5_rfreg.bin");
 	s3fwrn5_set_wake(info, false);
 
 out:
-	s3fwrn5_set_mode(info, S3FWRN5_MODE_COLD);
+	mode_ret = s3fwrn5_set_mode(info, S3FWRN5_MODE_COLD);
+	if (ret >= 0 && mode_ret < 0)
+		ret = mode_ret;
 	s3fwrn5_fw_cleanup(&info->fw_info);
 	return ret;
 }
@@ -98,24 +112,28 @@ out:
 static int s3fwrn5_nci_open(struct nci_dev *ndev)
 {
 	struct s3fwrn5_info *info = nci_get_drvdata(ndev);
+	int ret;
 
 	if (s3fwrn5_get_mode(info) != S3FWRN5_MODE_COLD)
 		return  -EBUSY;
 
-	s3fwrn5_set_mode(info, S3FWRN5_MODE_NCI);
-	s3fwrn5_set_wake(info, true);
+	ret = s3fwrn5_set_mode(info, S3FWRN5_MODE_NCI);
+	if (ret < 0)
+		return ret;
 
-	return 0;
+	return s3fwrn5_set_wake(info, true);
 }
 
 static int s3fwrn5_nci_close(struct nci_dev *ndev)
 {
 	struct s3fwrn5_info *info = nci_get_drvdata(ndev);
+	int ret;
 
-	s3fwrn5_set_wake(info, false);
-	s3fwrn5_set_mode(info, S3FWRN5_MODE_COLD);
+	ret = s3fwrn5_set_wake(info, false);
+	if (ret < 0)
+		return ret;
 
-	return 0;
+	return s3fwrn5_set_mode(info, S3FWRN5_MODE_COLD);
 }
 
 static int s3fwrn5_nci_send(struct nci_dev *ndev, struct sk_buff *skb)
@@ -218,8 +236,13 @@ static int s3fwrn5_nci_post_setup(struct nci_dev *ndev)
 
 	/* NCI core reset */
 
-	s3fwrn5_set_mode(info, S3FWRN5_MODE_NCI);
-	s3fwrn5_set_wake(info, true);
+	ret = s3fwrn5_set_mode(info, S3FWRN5_MODE_NCI);
+	if (ret < 0)
+		return ret;
+
+	ret = s3fwrn5_set_wake(info, true);
+	if (ret < 0)
+		return ret;
 
 	ret = nci_core_reset(info->ndev);
 	if (ret < 0)
@@ -281,8 +304,12 @@ EXPORT_SYMBOL(s3fwrn5_probe);
 void s3fwrn5_remove(struct nci_dev *ndev)
 {
 	struct s3fwrn5_info *info = nci_get_drvdata(ndev);
+	int ret;
 
-	s3fwrn5_set_mode(info, S3FWRN5_MODE_COLD);
+	ret = s3fwrn5_set_mode(info, S3FWRN5_MODE_COLD);
+	if (ret < 0)
+		dev_warn(&ndev->nfc_dev->dev,
+			 "failed to power down NFC controller (%d)\n", ret);
 
 	nci_unregister_device(ndev);
 	nci_free_device(ndev);
