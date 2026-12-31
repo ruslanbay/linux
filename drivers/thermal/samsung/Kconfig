@@ -15,6 +15,10 @@ config EXYNOS9810_THERMAL
 	bool "Exynos 9810 temperature sensors"
 	depends on THERMAL_OF
 	depends on HAS_IOMEM
+	depends on CPU_FREQ
+	select CPU_THERMAL
+	select ENERGY_MODEL
+	select THERMAL_GOV_POWER_ALLOCATOR
 	default ARCH_EXYNOS
 	help
 	  The Exynos 9810's temperature sensors (CPU clusters and GPU), read
