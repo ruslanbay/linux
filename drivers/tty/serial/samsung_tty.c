@@ -947,6 +947,9 @@ static irqreturn_t s3c64xx_serial_handle_irq(int irq, void *id)
 		ret = s3c24xx_serial_tx_irq(ourport);
 		wr_regl(port, S3C64XX_UINTP, S3C64XX_UINTM_TXD_MSK);
 	}
+	pend &= S3C64XX_UINTM_ERR_MSK | S3C64XX_UINTM_MODEM_MSK;
+	if (pend)
+		wr_regl(port, S3C64XX_UINTP, pend);
 	return ret;
 }
 
@@ -1213,6 +1216,8 @@ static int s3c64xx_serial_startup(struct uart_port *port)
 	int ret;
 
 	wr_regl(port, S3C64XX_UINTM, 0xf);
+	wr_regl(port, S3C64XX_UINTP, 0xf);
+	wr_regl(port, S3C64XX_UINTSP, 0xf);
 	if (ourport->dma) {
 		ret = s3c24xx_serial_request_dma(ourport);
 		if (ret < 0) {
@@ -2080,6 +2085,9 @@ static int s3c24xx_serial_resume(struct device *dev)
 		if (!IS_ERR(ourport->baudclk))
 			clk_prepare_enable(ourport->baudclk);
 		s3c24xx_serial_resetport(port, s3c24xx_port_to_cfg(port));
+		if (ourport->info->type == TYPE_S3C6400)
+			wr_regl(port, S3C64XX_UINTP,
+				S3C64XX_UINTM_ERR_MSK | S3C64XX_UINTM_MODEM_MSK);
 		if (!IS_ERR(ourport->baudclk))
 			clk_disable_unprepare(ourport->baudclk);
 		clk_disable_unprepare(ourport->clk);
