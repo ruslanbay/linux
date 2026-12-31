@@ -84,6 +84,12 @@ MODULE_PARM_DESC(smc, "restore the G3D TrustZone protection through EL3 after po
 static bool s9p_g3d_always_on;
 module_param_named(always_on, s9p_g3d_always_on, bool, 0644);
 MODULE_PARM_DESC(always_on, "veto domain power-off for recovery; default permits runtime PM");
+
+void s9p_g3d_domain_keep_on(void)
+{
+	WRITE_ONCE(s9p_g3d_always_on, true);
+}
+EXPORT_SYMBOL_GPL(s9p_g3d_domain_keep_on);
 static unsigned int s9p_g3d_power_ons, s9p_g3d_power_offs;
 module_param_named(power_ons, s9p_g3d_power_ons, uint, 0444);
 module_param_named(power_offs, s9p_g3d_power_offs, uint, 0444);

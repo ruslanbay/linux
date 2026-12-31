@@ -13,6 +13,7 @@
 #include <linux/iopoll.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/soc/samsung/s9p-acpm.h>
 
 #include <drm/drm_print.h>
 
@@ -622,7 +623,15 @@ int panfrost_gpu_init(struct panfrost_device *pfdev)
 
 void panfrost_gpu_fini(struct panfrost_device *pfdev)
 {
-	panfrost_gpu_power_off(pfdev);
+	int ret = panfrost_gpu_power_off(pfdev);
+
+	if (!ret)
+		return;
+
+	dev_err(pfdev->base.dev,
+		"GPU power-off failed during teardown; keeping power domain on\n");
+	if (pfdev->comp->vendor_quirk == panfrost_gpu_exynos9810_quirk)
+		s9p_g3d_domain_keep_on();
 }
 
 u32 panfrost_gpu_get_latest_flush_id(struct panfrost_device *pfdev)
