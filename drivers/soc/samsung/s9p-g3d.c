@@ -185,6 +185,7 @@ static int s9p_g3d_rail(u8 vsel)
 {
 	u8 back = 0;
 	int ret;
+	bool safe_fallback = false;
 
 	ret = s9p_acpm_pmic_write(G3D_BUCK6_REG, vsel) ?:
 	      s9p_acpm_pmic_read(G3D_BUCK6_REG, &back);
@@ -202,10 +203,11 @@ static int s9p_g3d_rail(u8 vsel)
 	    !s9p_acpm_pmic_read(G3D_BUCK6_REG, &back) && back == G3D_VSEL_950MV) {
 		udelay(200);
 		g3d_cur_vsel = G3D_VSEL_950MV;
+		safe_fallback = true;
 	}
 	pr_err("s9p-g3d: BUCK6 not set to %#x (%d): 950 mV on every step until reboot (%s)\n",
-	       vsel, ret, g3d_cur_vsel ? "BUCK6 on 950 mV" : "BUCK6 NOT CONFIRMED");
-	return ret;
+	       vsel, ret, safe_fallback ? "BUCK6 on 950 mV" : "BUCK6 NOT CONFIRMED");
+	return safe_fallback ? 0 : ret;
 }
 
 /* caller holds g3d_lock: the rail to what the current step wants, the clock staying */
@@ -366,8 +368,11 @@ static int s9p_g3d_set_pll(const struct s9p_g3d_step *st)
 	g3d_cur_khz = st->khz;
 
 	/* down: the rail follows the clock, never leads it */
-	if (g3d_rail_set && want < g3d_cur_vsel)
-		s9p_g3d_rail(want);
+	if (g3d_rail_set && want < g3d_cur_vsel) {
+		ret = s9p_g3d_rail(want);
+		if (ret)
+			return ret;
+	}
 	return 0;
 
 restore:
@@ -453,14 +458,15 @@ int s9p_g3d_set_khz(unsigned int khz)
 {
 	int ret;
 
-	if (!s9p_g3d_find(khz))
-		return -EINVAL;
-	if (!g3d_con0 || !g3d_rail_set)
-		return -EAGAIN;
-
 	mutex_lock(&g3d_lock);
-	g3d_thermal_khz = khz;
-	ret = s9p_g3d_apply();
+	if (!g3d_con0 || !g3d_rail_set)
+		ret = -EAGAIN;
+	else if (!s9p_g3d_find(khz))
+		ret = -EINVAL;
+	else {
+		g3d_thermal_khz = khz;
+		ret = s9p_g3d_apply();
+	}
 	mutex_unlock(&g3d_lock);
 	return ret;
 }
@@ -474,7 +480,7 @@ EXPORT_SYMBOL_GPL(s9p_g3d_set_khz);
 static int s9p_g3d_max_set(const char *val, const struct kernel_param *kp)
 {
 	unsigned int khz;
-	int ret;
+	int ret = 0;
 
 	ret = kstrtouint(val, 0, &khz);
 	if (ret)
@@ -497,7 +503,7 @@ MODULE_PARM_DESC(max_khz, "user ceiling on the G3D clock (kHz), rounded down to 
 
 unsigned int s9p_g3d_get_khz(void)
 {
-	return g3d_cur_khz;
+	return READ_ONCE(g3d_cur_khz);
 }
 EXPORT_SYMBOL_GPL(s9p_g3d_get_khz);
 
@@ -535,12 +541,14 @@ static int s9p_g3d_clk_set(struct clk_hw *hw, unsigned long rate,
 	 * clock sboot left it on. -EAGAIN makes devfreq keep the old rate
 	 * and come back, which is exactly right during the first seconds.
 	 */
-	if (!g3d_con0 || !g3d_rail_set)
-		return -EAGAIN;
-
 	mutex_lock(&g3d_lock);
+	if (!g3d_con0 || !g3d_rail_set) {
+		ret = -EAGAIN;
+		goto out;
+	}
 	g3d_req_khz = s9p_g3d_step_below(rate / 1000)->khz;
 	ret = s9p_g3d_apply();
+out:
 	mutex_unlock(&g3d_lock);
 	return ret;
 }
@@ -592,28 +600,33 @@ static int s9p_g3d_rail_up(struct device *dev)
 {
 	static unsigned int attempts;
 	unsigned int i;
+	u8 back = 0;
 	int ret = -ETIMEDOUT;
 
 	for (i = 0; i < G3D_RAIL_POLLS; i++) {
 		ret = s9p_acpm_pmic_write(G3D_BUCK6_REG, G3D_VSEL_950MV);
-		if (!ret)
-			break;
+		if (!ret) {
+			ret = s9p_acpm_pmic_read(G3D_BUCK6_REG, &back);
+			if (!ret && back == G3D_VSEL_950MV)
+				break;
+			if (!ret)
+				ret = -EIO;
+		}
 		msleep(G3D_RAIL_POLL_MS);
 	}
 	if (ret) {
 		if (++attempts < G3D_RAIL_ATTEMPTS)
 			return dev_err_probe(dev, -EPROBE_DEFER,
-					     "APM has not taken the BUCK6 write yet\n");
-		dev_err(dev, "BUCK6 write keeps failing (%d), GPU clock not published\n",
+					     "APM has not confirmed BUCK6 at 950 mV yet\n");
+		dev_err(dev, "BUCK6 cannot be confirmed at 950 mV (%d), GPU clock not published\n",
 			ret);
 		return ret;
 	}
 
 	udelay(200);
+	mutex_lock(&g3d_lock);
 	g3d_cur_vsel = G3D_VSEL_950MV;
 	g3d_rail_set = true;
-
-	mutex_lock(&g3d_lock);
 	ret = s9p_g3d_apply();
 	mutex_unlock(&g3d_lock);
 	if (!ret)
@@ -847,8 +860,10 @@ static int s9p_g3d_probe(struct platform_device *pdev)
 
 		/* whatever sboot left, reported truthfully so the OPP table
 		 * has something to match against */
+		mutex_lock(&g3d_lock);
 		g3d_cur_khz = s9p_g3d_pll_is(&s9p_g3d_steps[0]) ?
 			      s9p_g3d_steps[0].khz : s9p_g3d_steps[2].khz;
+		mutex_unlock(&g3d_lock);
 	}
 
 	ret = s9p_g3d_rail_up(dev);
@@ -858,14 +873,17 @@ static int s9p_g3d_probe(struct platform_device *pdev)
 	/* the APM answers (950 mV is set): the steps' own voltages */
 	if (!fv_read) {
 		fv_read = true;
-		ret = s9p_g3d_read_fvmap(dev);
 		mutex_lock(&g3d_lock);
+		ret = s9p_g3d_read_fvmap(dev);
 		g3d_fv_ok = !ret;
 		ret = s9p_g3d_rail_sync();
 		mutex_unlock(&g3d_lock);
 		if (!g3d_fv_ok)
 			dev_warn(dev, "no fvmap voltages: 950 mV on every step\n");
-		else if (!ret)
+		else if (ret)
+			return dev_err_probe(dev, ret,
+					     "could not confirm a safe BUCK6 voltage\n");
+		else
 			dev_info(dev, "steps (kHz:uV) 572000:%u 455000:%u 260000:%u%s%s, now %u uV\n",
 				 300000u + s9p_g3d_steps[0].vsel * 6250u,
 				 300000u + s9p_g3d_steps[1].vsel * 6250u,
@@ -898,9 +916,11 @@ static int s9p_g3d_resume(struct device *dev)
 	u8 v = 0, was;
 	int ret;
 
-	if (!g3d_rail_set)
-		return 0;
 	mutex_lock(&g3d_lock);
+	if (!g3d_rail_set) {
+		mutex_unlock(&g3d_lock);
+		return 0;
+	}
 	ret = s9p_acpm_pmic_read(G3D_BUCK6_REG, &v);
 	if (ret || v != g3d_cur_vsel) {
 		was = g3d_cur_vsel ? g3d_cur_vsel : G3D_VSEL_950MV;

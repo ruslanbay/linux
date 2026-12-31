@@ -229,6 +229,10 @@ static int s9p_g3d_power_off(struct generic_pm_domain *pd)
 	if (READ_ONCE(s9p_g3d_always_on))
 		return -EBUSY;
 	s9p_g3d_domain_lock();
+	if (READ_ONCE(s9p_g3d_always_on)) {
+		s9p_g3d_domain_unlock(true);
+		return -EBUSY;
+	}
 	s9p_g3d_low_power_init(g);
 
 	/* pmucal_local_disable() saves secure protection BEFORE cutting power;
