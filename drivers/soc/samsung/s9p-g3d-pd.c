@@ -254,8 +254,17 @@ static int s9p_g3d_power_off(struct generic_pm_domain *pd)
 		arm_smccc_smc(SMC_CMD_PREPARE_PD_ONOFF, EXYNOS_GET_IN_PD_DOWN,
 			      G3D_TZPC_RESTORE_ADDR, 0, 0, 0, 0, 0, &res);
 		if (res.a0) {
+			int unlock_ret;
+
 			dev_err(g->dev, "TZPC save failed: %ld\n", (long)res.a0);
-			s9p_g3d_domain_unlock(true);
+			unlock_ret = s9p_g3d_domain_unlock(true);
+			if (unlock_ret) {
+				s9p_g3d_domain_keep_on();
+				dev_err(g->dev,
+					"G3D clock/rail state is unsafe after TZPC save failure (%d)\n",
+					unlock_ret);
+				return unlock_ret;
+			}
 			return -EIO;
 		}
 	}
