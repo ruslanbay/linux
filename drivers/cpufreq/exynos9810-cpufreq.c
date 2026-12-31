@@ -159,6 +159,7 @@ static const unsigned int m3_mode_khz[] = { 1794000, 2314000, 2704000 };
 static struct workqueue_struct *m3_wq;
 static struct delayed_work m3_fast, m3_slow;	/* the second one deferrable */
 static struct freq_qos_request m3_qos;
+static DEFINE_MUTEX(m3_lifecycle_lock);
 static bool m3_qos_added;
 static bool m3_stopping;
 static struct e9810_cluster *m3_big, *m3_little;
@@ -275,56 +276,85 @@ static void m3_limit_work(struct work_struct *work)
 			}
 		}
 	}
-	/* above 1794 MHz, or on the way there: a timer idle cannot defer */
-	if (READ_ONCE(m3_stopping) || !READ_ONCE(m3_wq))
-		return;
-	if (m3_mode != M3_QUAD || m3_pending != M3_QUAD) {
-		cancel_delayed_work(&m3_slow);
-		mod_delayed_work(m3_wq, &m3_fast, msecs_to_jiffies(M3_FAST_MS));
-	} else {
-		cancel_delayed_work(&m3_fast);
-		mod_delayed_work(m3_wq, &m3_slow, msecs_to_jiffies(M3_SLOW_MS));
+	/*
+	 * Keep the workqueue pointer stable while queuing. The remove path
+	 * first closes this gate, then drains both works before destroying it.
+	 */
+	mutex_lock(&m3_lifecycle_lock);
+	if (!m3_stopping && m3_wq) {
+		if (m3_mode != M3_QUAD || m3_pending != M3_QUAD) {
+			cancel_delayed_work(&m3_slow);
+			mod_delayed_work(m3_wq, &m3_fast,
+					 msecs_to_jiffies(M3_FAST_MS));
+		} else {
+			cancel_delayed_work(&m3_fast);
+			mod_delayed_work(m3_wq, &m3_slow,
+					 msecs_to_jiffies(M3_SLOW_MS));
+		}
 	}
+	mutex_unlock(&m3_lifecycle_lock);
 }
 
 static void m3_limit_start(struct cpufreq_policy *policy)
 {
+	struct workqueue_struct *wq;
 	int ret;
 
-	WRITE_ONCE(m3_stopping, false);
-	m3_wq = alloc_ordered_workqueue("e9810-m3-limit", WQ_HIGHPRI);
-	if (!m3_wq)
-		goto fail;
-	ret = freq_qos_add_request(&policy->constraints, &m3_qos,
-				   FREQ_QOS_MAX, m3_mode_khz[M3_QUAD]);
-	if (ret < 0) {
-		destroy_workqueue(m3_wq);
-		goto fail;
+	mutex_lock(&m3_lifecycle_lock);
+	if (m3_stopping || m3_wq) {
+		mutex_unlock(&m3_lifecycle_lock);
+		return;
 	}
-	m3_qos_added = true;
+
+	/*
+	 * Install the conservative four-core cap before starting the monitor.
+	 * If workqueue allocation fails, the cap remains in force.
+	 */
+	if (!m3_qos_added) {
+		ret = freq_qos_add_request(&policy->constraints, &m3_qos,
+					   FREQ_QOS_MAX, m3_mode_khz[M3_QUAD]);
+		if (ret < 0) {
+			mutex_unlock(&m3_lifecycle_lock);
+			pr_err("exynos9810-cpufreq: cannot install M3 safety cap: %d\n",
+			       ret);
+			return;
+		}
+		m3_qos_added = true;
+	}
+
+	wq = alloc_ordered_workqueue("e9810-m3-limit", WQ_HIGHPRI);
+	if (!wq) {
+		mutex_unlock(&m3_lifecycle_lock);
+		pr_err("exynos9810-cpufreq: M3 monitor unavailable; keeping 1794 MHz cap\n");
+		return;
+	}
+
 	INIT_DELAYED_WORK(&m3_fast, m3_limit_work);
 	INIT_DEFERRABLE_WORK(&m3_slow, m3_limit_work);
-	queue_delayed_work(m3_wq, &m3_slow, msecs_to_jiffies(M3_SLOW_MS));
+	m3_wq = wq;
+	queue_delayed_work(wq, &m3_slow, msecs_to_jiffies(M3_SLOW_MS));
+	mutex_unlock(&m3_lifecycle_lock);
+
 	pr_info("exynos9810-cpufreq: M3 multi-core limit on: 2704/2314/1794 MHz for 1/2/3+ busy cores\n");
-	return;
-fail:
-	m3_wq = NULL;
-	/* no limit: target_index() refuses every step above 1794 MHz */
-	freq_qos_update_request(&policy->max_freq_req, m3_mode_khz[M3_QUAD]);
-	pr_err("exynos9810-cpufreq: no M3 multi-core limit: the M3s stay at 1794 MHz\n");
 }
 
 static void m3_limit_stop(void)
 {
-	struct workqueue_struct *wq = m3_wq;
+	struct workqueue_struct *wq;
 
+	/* Prevent new target/work callbacks from queueing onto the workqueue. */
+	mutex_lock(&m3_lifecycle_lock);
 	WRITE_ONCE(m3_stopping, true);
+	wq = m3_wq;
+	mutex_unlock(&m3_lifecycle_lock);
+
 	if (wq) {
 		cancel_delayed_work_sync(&m3_fast);
 		cancel_delayed_work_sync(&m3_slow);
-		WRITE_ONCE(m3_wq, NULL);
-		destroy_workqueue(wq);
 	}
+
+	mutex_lock(&m3_lifecycle_lock);
+	m3_wq = NULL;
 	if (m3_qos_added) {
 		freq_qos_remove_request(&m3_qos);
 		m3_qos_added = false;
@@ -335,6 +365,10 @@ static void m3_limit_stop(void)
 	m3_pending = M3_QUAD;
 	m3_limit_khz = m3_mode_khz[M3_QUAD];
 	WRITE_ONCE(m3_stopping, false);
+	mutex_unlock(&m3_lifecycle_lock);
+
+	if (wq)
+		destroy_workqueue(wq);
 }
 
 static struct e9810_cluster *e9810_cluster_of(unsigned int cpu)
@@ -475,10 +509,16 @@ static int e9810_set_level(struct e9810_cluster *c, unsigned int idx)
 	old_pms = readl_relaxed(c->cmu + c->pll_con0) & PLL_CON0_PMS_MASK;
 	for (i = 0; i < c->ndiv; i++)
 		old_div[i] = readl_relaxed(c->cmu + c->div_off[i]) & DIV_RATIO_MASK;
-	if (c->cur >= 0)
+	if (c->cur >= 0) {
 		cur_vsel = c->levels[c->cur].vsel;
-	else if (s9p_acpm_pmic_read(c->buck_reg, &cur_vsel))
-		cur_vsel = 0;		/* unreadable: raise first */
+	} else {
+		ret = s9p_acpm_pmic_read(c->buck_reg, &cur_vsel);
+		if (ret) {
+			pr_err_ratelimited("exynos9810-cpufreq: %s cannot read rail selector: %d; refusing transition\n",
+					   c->name, ret);
+			goto out;
+		}
+	}
 	/* the rail first when it has to rise, after the clock when it falls */
 	up = new->vsel > cur_vsel;
 
@@ -526,13 +566,13 @@ static int e9810_set_level(struct e9810_cluster *c, unsigned int idx)
 	}
 
 	e9810_pll_failed++;
-	e9810_set_divs(c, old_div);
-	back = e9810_relock(c, old_pms);
+	ret = e9810_set_divs(c, old_div);
+	back = !ret && e9810_relock(c, old_pms);
 	preempt_enable();
 	pr_err_ratelimited("exynos9810-cpufreq: %s PLL did not lock at %u kHz (con0 %08x); %s\n",
 			   c->name, new->khz, readl_relaxed(c->cmu + c->pll_con0),
 			   back ? "back on the old setting" :
-				  "that did not lock either: the cluster stays on 26 MHz");
+				  "rollback failed; cluster stays on 26 MHz bypass");
 	if (!back)
 		c->cur = -1;
 	ret = -ETIMEDOUT;	/* a raised rail stays: higher is safe */
@@ -553,34 +593,42 @@ static int e9810_target_index(struct cpufreq_policy *policy, unsigned int i)
 		.old = policy->cur,
 		.new = policy->freq_table[i].frequency,
 	};
+	bool m3_locked = false;
 	int ret;
 
 	/*
 	 * A step above 1794 MHz with more busy cores than the limit was set
 	 * for: refuse it and have the limit follow now rather than in 2 ms.
 	 * The cluster stays where it is; schedutil asks again under the new
-	 * limit. Without the limit (before ready(), which the core calls
-	 * after the governor has started, or if it could not start) every
-	 * such step is refused. A refusal is not a failure: the driver does
-	 * its own transition notifications (CPUFREQ_ASYNC_NOTIFICATION), so
-	 * a refused step makes none and leaves policy->cur as it is, and the
-	 * core has nothing to report as an error.
+	 * limit. Without the limit (before ready(), or if it could not start)
+	 * every such step is refused. Hold the lifecycle lock through an
+	 * allowed high-frequency transition so driver removal cannot tear
+	 * down the limit monitor midway through the decision or transition.
 	 */
 	if (c != e9810_little() &&
 	    policy->freq_table[i].frequency > m3_mode_khz[M3_QUAD]) {
-		if (READ_ONCE(m3_stopping) || !READ_ONCE(m3_wq)) {
+		mutex_lock(&m3_lifecycle_lock);
+		if (m3_stopping || !m3_wq) {
+			mutex_unlock(&m3_lifecycle_lock);
 			m3_refused++;
 			return 0;
 		}
-		if (policy->freq_table[i].frequency > m3_mode_khz[m3_mode_now()]) {
+		if (policy->freq_table[i].frequency >
+		    m3_mode_khz[m3_mode_now()]) {
 			m3_refused++;
 			mod_delayed_work(m3_wq, &m3_fast, 0);
+			mutex_unlock(&m3_lifecycle_lock);
 			return 0;
 		}
+		m3_locked = true;
 	}
+
 	cpufreq_freq_transition_begin(policy, &freqs);
 	ret = e9810_set_level(c, policy->freq_table[i].driver_data);
 	cpufreq_freq_transition_end(policy, &freqs, ret);
+
+	if (m3_locked)
+		mutex_unlock(&m3_lifecycle_lock);
 	return ret;
 }
 
