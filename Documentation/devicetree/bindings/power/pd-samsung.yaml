@@ -15,15 +15,32 @@ description: |+
 
 allOf:
   - $ref: power-domain.yaml#
+  - if:
+      properties:
+        compatible:
+          const: samsung,exynos9810-mfc-pd
+      required:
+        - compatible
+    then:
+      properties:
+        reg:
+          minItems: 4
+          maxItems: 4
+    else:
+      properties:
+        reg:
+          maxItems: 1
 
 properties:
   compatible:
     enum:
       - samsung,exynos4210-pd
       - samsung,exynos5433-pd
+      - samsung,exynos9810-mfc-pd
 
   reg:
-    maxItems: 1
+    minItems: 1
+    maxItems: 4
 
   clocks:
     deprecated: true

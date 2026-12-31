@@ -16,6 +16,7 @@ obj-$(CONFIG_EXYNOS_REGULATOR_COUPLER) += exynos-regulator-coupler.o
 obj-$(CONFIG_S9P_CLKGATE)	+= s9p-clkgate.o
 obj-$(CONFIG_S9P_ACPM)	+= s9p-acpm.o s9p-g3d.o s9p-g3d-pd.o
 
+obj-$(CONFIG_EXYNOS9810_MFC_PD)	+= exynos9810-mfc-pd.o
 obj-$(CONFIG_EXYNOS9810_PM)	+= exynos9810-pm.o
 
 obj-$(CONFIG_SAMSUNG_PM_CHECK)	+= s3c-pm-check.o
