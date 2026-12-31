@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/cpufreq/samsung,exynos9810-cpufreq.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Exynos 9810 CPU frequency controller
+
+maintainers:
+  - pulpoff <40654959+pulpoff@users.noreply.github.com>
+
+description: |
+  The Exynos 9810 CPU frequency driver uses the two cluster CMU register
+  ranges and the APM SRAM region containing the per-chip frequency-voltage map.
+
+properties:
+  compatible:
+    const: samsung,exynos9810-cpufreq
+
+  reg:
+    items:
+      - description: CPU cluster 0 CMU registers
+      - description: CPU cluster 1 CMU registers
+      - description: APM SRAM region containing the frequency-voltage map
+    minItems: 3
+    maxItems: 3
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    cpufreq@1d000000 {
+        compatible = "samsung,exynos9810-cpufreq";
+        reg = <0x1d000000 0x2000>, <0x1d100000 0x2000>,
+              <0x0203c000 0x1d000>;
+    };

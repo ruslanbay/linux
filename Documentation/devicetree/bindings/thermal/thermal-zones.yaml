@@ -122,6 +122,40 @@ patternProperties:
           sustainable power of a 4-inch phone is typically 2000mW, while on a
           10-inch tablet is around 4500mW.
 
+      samsung,balance-sensors:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description: Sensor mask used to calculate the balanced M3 cluster temperature.
+
+      samsung,balance-offset:
+        $ref: /schemas/types.yaml#/definitions/int32
+        description: Temperature offset in millicelsius applied to balance sensors.
+
+      samsung,cpus:
+        $ref: /schemas/types.yaml#/definitions/phandle-array
+        minItems: 1
+        maxItems: 4
+        items:
+          maxItems: 0
+        description: CPUs controlled by this thermal zone's cluster limits.
+
+      samsung,core-limit:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        minItems: 3
+        maxItems: 3
+        description: Temperature thresholds and frequency limit for M3 core throttling.
+
+      samsung,hotplug:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        minItems: 3
+        maxItems: 3
+        description: Temperature thresholds and frequency limit for M3 cluster hotplug mitigation.
+
+      samsung,ipa:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        minItems: 5
+        maxItems: 5
+        description: Power allocator proportional, integral, cutoff and integral ceiling parameters.
+
       trips:
         type: object
         description:
