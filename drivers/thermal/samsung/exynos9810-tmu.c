@@ -289,8 +289,10 @@ static int exynos9810_tmu_zone_setup(struct device *dev,
 	u32 v[3];
 	int i, n;
 
-	if (of_property_read_u32(np, "samsung,balance-sensors", v))
+	if (!of_find_property(np, "samsung,balance-sensors", NULL))
 		return 0;
+	if (of_property_read_u32(np, "samsung,balance-sensors", v))
+		return -EINVAL;
 	if (!v[0] || (v[0] & ~z->mask))
 		return -EINVAL;
 	z->balance_mask = v[0];
@@ -319,14 +321,18 @@ static int exynos9810_tmu_zone_setup(struct device *dev,
 	z->block = blk;
 	WRITE_ONCE(blk->m3_zone, z);
 
-	if (!of_property_read_u32_array(np, "samsung,core-limit", v, 3) &&
-	    v[1] <= v[0] && v[2]) {
+	if (of_find_property(np, "samsung,core-limit", NULL)) {
+		if (of_property_read_u32_array(np, "samsung,core-limit", v, 3) ||
+		    v[1] > v[0] || !v[2] || v[2] > INT_MAX)
+			return -EINVAL;
 		z->limit_on = v[0];
 		z->limit_off = v[1];
 		z->limit_khz = v[2];
 	}
-	if (!of_property_read_u32_array(np, "samsung,hotplug", v, 3) &&
-	    v[1] <= v[0] && v[2]) {
+	if (of_find_property(np, "samsung,hotplug", NULL)) {
+		if (of_property_read_u32_array(np, "samsung,hotplug", v, 3) ||
+		    v[1] > v[0] || !v[2] || v[2] > INT_MAX)
+			return -EINVAL;
 		z->hp_out = v[0];
 		z->hp_in = v[1];
 		z->hp_khz = v[2];
@@ -341,14 +347,21 @@ static int exynos9810_tmu_zone_setup(struct device *dev,
  * Given in whole degrees, they are kept when the governor binds (also again,
  * after a policy change through sysfs).
  */
-static void exynos9810_tmu_ipa(struct device *dev, struct device_node *np,
-			       struct thermal_zone_device *tzd)
+static int exynos9810_tmu_ipa(struct device *dev, struct device_node *np,
+			      struct thermal_zone_device *tzd)
 {
 	u32 v[5];
 	int ret;
 
-	if (of_property_read_u32_array(np, "samsung,ipa", v, 5))
-		return;
+	if (!of_find_property(np, "samsung,ipa", NULL))
+		return 0;
+	if (of_property_read_u32_array(np, "samsung,ipa", v, 5) ||
+	    !tzd->tzp || v[0] > (INT_MAX >> TMU_IPA_FRAC_BITS) ||
+	    v[1] > (INT_MAX >> TMU_IPA_FRAC_BITS) ||
+	    v[2] > (INT_MAX >> TMU_IPA_FRAC_BITS) ||
+	    v[3] > INT_MAX || v[4] > INT_MAX)
+		return -EINVAL;
+
 	tzd->tzp->pid_err_div = 1000;
 	tzd->tzp->k_po = v[0] << TMU_IPA_FRAC_BITS;
 	tzd->tzp->k_pu = v[1] << TMU_IPA_FRAC_BITS;
@@ -358,6 +371,8 @@ static void exynos9810_tmu_ipa(struct device *dev, struct device_node *np,
 	ret = thermal_zone_device_set_policy(tzd, "power_allocator");
 	if (ret)
 		dev_warn(dev, "%pOFn: no power_allocator (%d)\n", np, ret);
+
+	return 0;
 }
 
 static int exynos9810_tmu_probe(struct platform_device *pdev)
@@ -432,7 +447,14 @@ static int exynos9810_tmu_probe(struct platform_device *pdev)
 			of_node_put(zones);
 			return ret;
 		}
-		exynos9810_tmu_ipa(dev, child, tzd);
+		ret = exynos9810_tmu_ipa(dev, child, tzd);
+		if (ret) {
+			ret = dev_err_probe(dev, ret, "%pOFn: invalid samsung,ipa\n",
+					    child);
+			of_node_put(child);
+			of_node_put(zones);
+			return ret;
+		}
 		devm_thermal_add_hwmon_sysfs(dev, tzd);
 		n++;
 	}

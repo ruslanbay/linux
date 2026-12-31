@@ -402,6 +402,14 @@ static int e9810_set_divs(struct e9810_cluster *c, const u8 *div)
 		void __iomem *reg = c->cmu + c->div_off[i];
 		u32 v = readl_relaxed(reg);
 
+		if (v & DIV_BUSY) {
+			if (!e9810_wait(reg, DIV_BUSY, 0, 1000, NULL)) {
+				pr_err_ratelimited("exynos9810-cpufreq: %s divider %#x remained busy\n",
+						   c->name, c->div_off[i]);
+				return -ETIMEDOUT;
+			}
+			v = readl_relaxed(reg);
+		}
 		if ((v & DIV_RATIO_MASK) == div[i])
 			continue;
 		writel_relaxed((v & ~DIV_RATIO_MASK) | div[i], reg);
@@ -701,7 +709,12 @@ static int sram_u32(struct e9810_sram *s, u32 off, u32 *val)
 static int sram_u8(struct e9810_sram *s, u32 off, u8 *val)
 {
 	u32 w;
-	int ret = sram_u32(s, off & ~3u, &w);
+	int ret;
+
+	if (off < s->start || off - s->start >= s->size)
+		return -ERANGE;
+
+	ret = sram_u32(s, off & ~3u, &w);
 
 	if (ret)
 		return ret;
@@ -714,7 +727,8 @@ static int sram_u16(struct e9810_sram *s, u32 off, u16 *val)
 	u32 w;
 	int ret;
 
-	if (off & 1)
+	if ((off & 1) || off < s->start || off - s->start > s->size ||
+	    sizeof(*val) > s->size - (off - s->start))
 		return -ERANGE;
 	ret = sram_u32(s, off & ~3u, &w);
 	if (ret)
