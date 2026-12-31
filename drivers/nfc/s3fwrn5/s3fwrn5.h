@@ -21,6 +21,27 @@ enum s3fwrn5_mode {
 	S3FWRN5_MODE_FW,
 };
 
+enum s3fwrn5_variant {
+	/* S3FWRN5 / S3FWRN82: firmware is downloaded by this driver */
+	S3FWRN5_VARIANT_FWDL,
+	/*
+	 * S3NRN4V: ships with working firmware behind a bootloader protocol
+	 * this driver does not implement; skip the download, configure the
+	 * clock (FW_CFG) and load the RF calibration data via the DUAL_OPTION
+	 * cmd.
+	 */
+	S3FWRN5_VARIANT_S3NRN4V,
+	/*
+	 * S3NRN82 on I2C (the Galaxy S9's and S10's): it runs the firmware in
+	 * its own flash, which the phone's stock stack keeps current, with
+	 * the RF registers stored next to it. Its bootloader takes images
+	 * signed with SHA-256 at 0x2000, not the S3FWRN5 protocol this driver
+	 * speaks, so it never enters firmware mode here; nothing is uploaded.
+	 * The FW_CFG clock selector is sent only when asked (s3nrn82_fw_cfg).
+	 */
+	S3FWRN5_VARIANT_S3NRN82,
+};
+
 struct s3fwrn5_phy_ops {
 	void (*set_wake)(void *id, bool sleep);
 	void (*set_mode)(void *id, enum s3fwrn5_mode);
@@ -36,6 +57,11 @@ struct s3fwrn5_info {
 	const struct s3fwrn5_phy_ops *phy_ops;
 
 	struct s3fwrn5_fw_info fw_info;
+	enum s3fwrn5_variant variant;
+
+	/* the last DUAL_OPTION response, as the chip sent it */
+	u8 dual_rsp[32];
+	unsigned int dual_rsp_len;
 
 	struct mutex mutex;
 };
@@ -78,7 +104,7 @@ static inline int s3fwrn5_write(struct s3fwrn5_info *info, struct sk_buff *skb)
 }
 
 int s3fwrn5_probe(struct nci_dev **ndev, void *phy_id, struct device *pdev,
-	const struct s3fwrn5_phy_ops *phy_ops);
+	const struct s3fwrn5_phy_ops *phy_ops, enum s3fwrn5_variant variant);
 void s3fwrn5_remove(struct nci_dev *ndev);
 
 int s3fwrn5_recv_frame(struct nci_dev *ndev, struct sk_buff *skb,
