@@ -1460,6 +1460,14 @@ config SND_SOC_MAX98927
 	tristate "Maxim Integrated MAX98927 Speaker Amplifier"
 	depends on I2C
 
+config SND_SOC_MAX98512
+	tristate "Maxim Integrated MAX98512 Speaker Amplifier"
+	depends on I2C
+	help
+	  Enable support for the Maxim Integrated MAX98512 speaker
+	  amplifier, as used for the earpiece and the loudspeaker of the
+	  Samsung Galaxy S9.
+
 config SND_SOC_MAX98520
 	tristate "Maxim Integrated MAX98520 Speaker Amplifier"
 	depends on I2C
