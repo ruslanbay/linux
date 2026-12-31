@@ -12,6 +12,28 @@
 #include "core.h"
 #include "commonring.h"
 
+#define BRCMF_H2D_EPOCH_MODULO	253
+#define BRCMF_H2D_EPOCH_INIT	(BRCMF_H2D_EPOCH_MODULO + 1)
+#define BRCMF_H2D_PHASE_BIT	0x80
+
+static void brcmf_commonring_stamp(struct brcmf_commonring *commonring)
+{
+	u8 *item;
+
+	while (commonring->stamp_ptr != commonring->w_ptr) {
+		if (commonring->stamp_ptr == 0)
+			commonring->phase ^= BRCMF_H2D_PHASE_BIT;
+		item = commonring->buf_addr +
+		       commonring->stamp_ptr * commonring->item_len;
+		item[2] = (item[2] & ~BRCMF_H2D_PHASE_BIT) | commonring->phase;
+		item[3] = commonring->seqnum % BRCMF_H2D_EPOCH_MODULO;
+		commonring->seqnum++;
+		commonring->stamp_ptr++;
+		if (commonring->stamp_ptr == commonring->depth)
+			commonring->stamp_ptr = 0;
+	}
+}
+
 void brcmf_commonring_register_cb(struct brcmf_commonring *commonring,
 				  int (*cr_ring_bell)(void *ctx),
 				  int (*cr_update_rptr)(void *ctx),
@@ -45,6 +67,9 @@ void brcmf_commonring_config(struct brcmf_commonring *commonring, u16 depth,
 	if (commonring->cr_write_wptr)
 		commonring->cr_write_wptr(commonring->cr_ctx);
 	commonring->f_ptr = 0;
+	commonring->stamp_ptr = 0;
+	commonring->phase = 0;
+	commonring->seqnum = BRCMF_H2D_EPOCH_INIT;
 }
 
 
@@ -180,6 +205,8 @@ again:
 
 int brcmf_commonring_write_complete(struct brcmf_commonring *commonring)
 {
+	brcmf_commonring_stamp(commonring);
+
 	if (commonring->f_ptr > commonring->w_ptr)
 		commonring->f_ptr = 0;
 

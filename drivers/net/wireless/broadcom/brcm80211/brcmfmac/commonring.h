@@ -28,6 +28,10 @@ struct brcmf_commonring {
 	bool inited;
 	bool was_full;
 
+	u16 stamp_ptr;
+	u8 phase;
+	u32 seqnum;
+
 	atomic_t outstanding_tx;
 };
 
