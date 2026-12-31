@@ -148,4 +148,18 @@ config SND_SOC_SAMSUNG_MIDAS_WM1811
 	help
 	  Say Y if you want to add support for SoC audio on the Midas boards.
 
+config SND_SOC_SAMSUNG_EXYNOS9810_ABOX
+	tristate "Exynos9810 A-Box audio subsystem (firmware-less)"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on HAS_DMA && ARM64
+	select MFD_SYSCON
+	help
+	  Say Y or M to drive the Exynos9810 A-Box UAIF I2S ports with its
+	  RDMA/WDMA engines directly from Linux, without the Calliope DSP
+	  firmware. Effects, offload and the voice DSP are not supported.
+
+	  With SysMMU_AUD and the firmware memory regions in the device
+	  tree, it can also boot the Calliope DSP with Samsung's firmware
+	  from debugfs, for bring-up of call audio.
+
 endif #SND_SOC_SAMSUNG
