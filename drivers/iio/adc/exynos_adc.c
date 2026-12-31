@@ -151,7 +151,7 @@ static int exynos_adc_regulator_enable(struct exynos_adc *info)
 static void exynos_adc_regulator_disable(struct exynos_adc *info)
 {
 	if (info->vdd)
-		exynos_adc_regulator_disable(info);
+		regulator_disable(info->vdd);
 }
 
 static void exynos_adc_unprepare_clk(struct exynos_adc *info)
@@ -602,6 +602,8 @@ static const struct iio_chan_spec exynos_adc_iio_channels[] = {
 	ADC_CHANNEL(7, "adc7"),
 	ADC_CHANNEL(8, "adc8"),
 	ADC_CHANNEL(9, "adc9"),
+	ADC_CHANNEL(10, "adc10"),
+	ADC_CHANNEL(11, "adc11"),
 };
 
 static int exynos_adc_probe(struct platform_device *pdev)
@@ -721,7 +723,7 @@ err_disable_clk:
 err_unprepare_clk:
 	exynos_adc_unprepare_clk(info);
 err_disable_reg:
-	regulator_disable(info->vdd);
+	exynos_adc_regulator_disable(info);
 	return ret;
 }
 
@@ -737,7 +739,7 @@ static void exynos_adc_remove(struct platform_device *pdev)
 		info->data->exit_hw(info);
 	exynos_adc_disable_clk(info);
 	exynos_adc_unprepare_clk(info);
-	regulator_disable(info->vdd);
+	exynos_adc_regulator_disable(info);
 }
 
 static int exynos_adc_suspend(struct device *dev)
@@ -748,7 +750,7 @@ static int exynos_adc_suspend(struct device *dev)
 	if (info->data->exit_hw)
 		info->data->exit_hw(info);
 	exynos_adc_disable_clk(info);
-	regulator_disable(info->vdd);
+	exynos_adc_regulator_disable(info);
 
 	return 0;
 }
