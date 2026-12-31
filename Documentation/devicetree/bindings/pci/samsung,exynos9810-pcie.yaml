@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/pci/samsung,exynos9810-pcie.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Exynos 9810 PCIe host controller
+
+maintainers:
+  - Marek Szyprowski <m.szyprowski@samsung.com>
+  - Jaehoon Chung <jh80.chung@samsung.com>
+
+description:
+  DesignWare PCIe root complex used by Exynos 9810 channel 0.
+
+select:
+  properties:
+    compatible:
+      const: samsung,exynos9810-pcie
+  required:
+    - compatible
+
+allOf:
+  - $ref: /schemas/pci/snps,dw-pcie.yaml#
+
+properties:
+  compatible:
+    const: samsung,exynos9810-pcie
+
+  reg:
+    minItems: 7
+    maxItems: 7
+    items:
+      - description: ELBI registers
+      - description: PHY PMA registers
+      - description: PCS registers
+      - description: DesignWare DBI registers
+      - description: PCI configuration space
+      - description: CMU_TOP clock-gate registers
+      - description: FSYS1 clock-gate registers
+
+  reg-names:
+    minItems: 7
+    maxItems: 7
+    items:
+      - const: elbi
+      - const: phy
+      - const: pcs
+      - const: dbi
+      - const: config
+      - const: cmu-top
+      - const: fsys1-gates
+
+  interrupts:
+    maxItems: 1
+
+  samsung,pmu-syscon:
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  samsung,fsys-sysreg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  perst-gpios:
+    maxItems: 1
+
+  enable-gpios:
+    maxItems: 1
+
+  num-lanes:
+    const: 1
+
+  max-link-speed:
+    const: 2
+
+  device_type:
+    const: pci
+
+  pinctrl-names:
+    minItems: 1
+    maxItems: 1
+    items:
+      - const: default
+
+  pinctrl-0:
+    maxItems: 2
+
+  legacy-interrupt-controller:
+    type: object
+    properties:
+      interrupt-controller: true
+      '#address-cells':
+        const: 0
+      '#interrupt-cells':
+        const: 1
+    required:
+      - interrupt-controller
+      - '#address-cells'
+      - '#interrupt-cells'
+    additionalProperties: false
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - '#address-cells'
+  - '#size-cells'
+  - '#interrupt-cells'
+  - device_type
+  - ranges
+  - interrupt-map
+  - interrupt-map-mask
+  - num-lanes
+  - max-link-speed
+  - samsung,pmu-syscon
+  - samsung,fsys-sysreg
+  - perst-gpios
+  - enable-gpios
+  - pinctrl-names
+  - pinctrl-0
+  - legacy-interrupt-controller
+
+unevaluatedProperties: false

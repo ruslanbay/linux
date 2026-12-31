@@ -96,7 +96,7 @@ properties:
             region, but mainly these registers are indirectly accessible
             either by means of the embedded PHY viewport schema or by some
             platform-specific method.
-          const: phy
+          enum: [ phy, pcs ]
         - description:
             Outbound iATU-capable memory-region which will be used to access
             the peripheral PCIe devices configuration space.
@@ -113,6 +113,8 @@ properties:
               enum: [ atu_dma ]
             - description: Syscon-related CSR regions.
               enum: [ smu, mpu ]
+            - description: Exynos system clock and gate register regions.
+              enum: [ cmu-top, fsys1-gates ]
             - description: Tegra234 aperture
               enum: [ ecam ]
             - description: AMD MDB PCIe SLCR region

@@ -1397,10 +1397,12 @@
 		      <0x116d0000 0x1000>,	/* phy (PMA) */
 		      <0x116c0000 0x1fc>,	/* pcs */
 		      <0x11700000 0x1000>,	/* dbi */
-		      <0x127fe000 0x2000>;	/* config window */
-		reg-names = "elbi", "phy", "pcs", "dbi", "config";
+		      <0x127fe000 0x2000>,	/* config window */
+		      <0x1a240000 0x4000>,	/* CMU_TOP */
+		      <0x11402000 0x100>;	/* FSYS1 clock gates */
+		reg-names = "elbi", "phy", "pcs", "dbi", "config",
+			    "cmu-top", "fsys1-gates";
 		interrupts = <GIC_SPI 253 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "intr";
 		#address-cells = <3>;
 		#size-cells = <2>;
 		device_type = "pci";
