@@ -175,6 +175,29 @@ allOf:
 
   - if:
       required:
+        - memory-region-names
+    then:
+      required:
+        - memory-region
+
+  - if:
+      required:
+        - samsung,vss-window
+    then:
+      required:
+        - memory-region
+        - samsung,vparam-window
+
+  - if:
+      required:
+        - samsung,vparam-window
+    then:
+      required:
+        - memory-region
+        - samsung,vss-window
+
+  - if:
+      required:
         - samsung,cmu-bringup
     then:
       properties:
@@ -202,6 +225,13 @@ allOf:
     then:
       required:
         - pinctrl-0
+
+  - if:
+      required:
+        - pinctrl-0
+    then:
+      required:
+        - pinctrl-names
 
   - if:
       properties:
