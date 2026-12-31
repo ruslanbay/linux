@@ -105,6 +105,15 @@ config ARM_IMX6Q_CPUFREQ
 
 	  If in doubt, say N.
 
+config ARM_EXYNOS9810_CPUFREQ
+	tristate "Exynos 9810 CPU clusters"
+	depends on ARCH_EXYNOS && S9P_ACPM
+	default ARCH_EXYNOS
+	help
+	  Frequency scaling for the Exynos 9810's A55 and M3 clusters: the
+	  cluster PLL relocked with the vendor's table entries and the
+	  cluster rail set through the APM firmware.
+
 config ARM_IMX_CPUFREQ_DT
 	tristate "Freescale i.MX8M cpufreq support"
 	depends on CPUFREQ_DT
