@@ -1223,6 +1223,7 @@ static int s5p_mfc_configure_common_memory(struct s5p_mfc_dev *mfc_dev)
 	struct device *dev = &mfc_dev->plat_dev->dev;
 	unsigned long mem_size = SZ_4M;
 	dma_addr_t iova_start;
+	int ret;
 
 	if (IS_ENABLED(CONFIG_DMA_CMA) || exynos_is_iommu_available(dev))
 		mem_size = SZ_8M;
@@ -1234,32 +1235,59 @@ static int s5p_mfc_configure_common_memory(struct s5p_mfc_dev *mfc_dev)
 	if (!mfc_dev->mem_bitmap)
 		return -ENOMEM;
 
-	iova_start = exynos_is_iommu_available(dev) ?
-		     mfc_dev->variant->iova_start : 0;
-	if (iova_start)
-		dma_set_mask_and_coherent(dev, iova_start + mem_size - 1);
+	iova_start = mfc_dev->variant->iova_start;
+	if (iova_start) {
+		if (!exynos_is_iommu_available(dev)) {
+			dev_err(dev, "Exynos 9810 MFC requires its IOMMU\n");
+			ret = -ENODEV;
+			goto err_bitmap;
+		}
+		if (mem_size > 0xd0000000ULL - iova_start) {
+			dev_err(dev, "MFC memory size exceeds its firmware IOVA window\n");
+			ret = -EINVAL;
+			goto err_bitmap;
+		}
+		ret = dma_set_mask_and_coherent(dev, iova_start + mem_size - 1);
+		if (ret) {
+			dev_err(dev, "failed to constrain firmware IOVA: %d\n", ret);
+			goto err_bitmap;
+		}
+	}
+
 	mfc_dev->mem_virt = dma_alloc_coherent(dev, mem_size,
 					       &mfc_dev->mem_base, GFP_KERNEL);
+
 	if (iova_start) {
-		dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
-		if (mfc_dev->mem_virt && mfc_dev->mem_base != iova_start)
-			dev_warn(dev, "firmware at IOVA %pad, not at the window start\n",
-				 &mfc_dev->mem_base);
+		ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+		if (ret) {
+			dev_err(dev, "failed to restore the MFC DMA mask: %d\n", ret);
+			if (mfc_dev->mem_virt)
+				dma_free_coherent(dev, mem_size, mfc_dev->mem_virt,
+						  mfc_dev->mem_base);
+			mfc_dev->mem_virt = NULL;
+			goto err_bitmap;
+		}
+		if (mfc_dev->mem_virt && mfc_dev->mem_base != iova_start) {
+			dev_err(dev, "firmware allocated at IOVA %pad, expected %pad\n",
+				&mfc_dev->mem_base, &iova_start);
+			dma_free_coherent(dev, mem_size, mfc_dev->mem_virt,
+					  mfc_dev->mem_base);
+			mfc_dev->mem_virt = NULL;
+			ret = -ERANGE;
+			goto err_bitmap;
+		}
 	}
+
 	if (!mfc_dev->mem_virt) {
-		bitmap_free(mfc_dev->mem_bitmap);
 		dev_err(dev, "failed to preallocate %ld MiB for the firmware and context buffers\n",
 			(mem_size / SZ_1M));
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_bitmap;
 	}
 	mfc_dev->mem_size = mem_size;
 	mfc_dev->dma_base[BANK_L_CTX] = mfc_dev->mem_base;
 	mfc_dev->dma_base[BANK_R_CTX] = mfc_dev->mem_base;
 
-	/*
-	 * MFC hardware cannot handle 0 as a base address, so mark first 128K
-	 * as used (to keep required base alignment) and adjust base address
-	 */
 	if (mfc_dev->mem_base == (dma_addr_t)0) {
 		unsigned int offset = 1 << MFC_BASE_ALIGN_ORDER;
 
@@ -1278,6 +1306,11 @@ static int s5p_mfc_configure_common_memory(struct s5p_mfc_dev *mfc_dev)
 		 (mem_size / SZ_1M));
 
 	return 0;
+
+err_bitmap:
+	bitmap_free(mfc_dev->mem_bitmap);
+	mfc_dev->mem_bitmap = NULL;
+	return ret;
 }
 
 static void s5p_mfc_unconfigure_common_memory(struct s5p_mfc_dev *mfc_dev)

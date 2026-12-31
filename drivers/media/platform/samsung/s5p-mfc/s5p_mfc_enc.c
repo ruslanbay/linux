@@ -1414,7 +1414,7 @@ static int vidioc_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		/* This is run on capture (encoder src) */
 		pix_fmt_mp->width = ctx->img_width;
-		pix_fmt_mp->height = IS_MFCV12(ctx->dev) ?
+		pix_fmt_mp->height = IS_MFC_PHONE_FW(ctx->dev) ?
 			s5p_mfc_enc_src_rows_v12(ctx->img_height) :
 			ctx->img_height;
 
@@ -1516,7 +1516,7 @@ static int vidioc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 			ctx->img_width, ctx->img_height);
 
 		s5p_mfc_hw_call(dev->mfc_ops, enc_calc_src_size, ctx);
-		if (IS_MFCV12(dev))
+		if (IS_MFC_PHONE_FW(dev))
 			pix_fmt_mp->height = s5p_mfc_enc_src_rows_v12(ctx->img_height);
 		pix_fmt_mp->plane_fmt[0].sizeimage = ctx->luma_size;
 		pix_fmt_mp->plane_fmt[0].bytesperline = ctx->stride[0];
@@ -1920,7 +1920,7 @@ static int s5p_mfc_enc_s_ctrl(struct v4l2_ctrl *ctrl)
 		p->num_b_frame = ctrl->val;
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_PROFILE:
-		if (IS_MFCV12(dev)) {
+		if (IS_MFC_PHONE_FW(dev)) {
 			switch (ctrl->val) {
 			case V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE:
 				p->codec.h264.profile = 0;
@@ -2748,7 +2748,7 @@ int s5p_mfc_enc_ctrls_setup(struct s5p_mfc_ctx *ctx)
 				s32 def = controls[i].default_value;
 
 				if (controls[i].id == V4L2_CID_MPEG_VIDEO_HEADER_MODE &&
-				    IS_MFCV12(ctx->dev))
+				    IS_MFC_PHONE_FW(ctx->dev))
 					def = V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME;
 				ctx->ctrls[i] = v4l2_ctrl_new_std_menu(
 					&ctx->ctrl_handler,
