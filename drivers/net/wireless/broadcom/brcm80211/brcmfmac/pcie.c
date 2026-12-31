@@ -991,7 +991,6 @@ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo,
 				  bool device_present)
 {
 	struct pci_dev *pdev = devinfo->pdev;
-	struct brcmf_bus *bus = dev_get_drvdata(&pdev->dev);
 	u32 status;
 	u32 count;
 
@@ -1010,7 +1009,7 @@ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo,
 		count++;
 	}
 	if (devinfo->in_irq)
-		brcmf_err(bus, "Still in IRQ (processing) !!!\n");
+		dev_err(&pdev->dev, "Still in IRQ (processing) !!!\n");
 
 	if (device_present) {
 		status = brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->mailboxint);
