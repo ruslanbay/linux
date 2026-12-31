@@ -20,8 +20,8 @@
  * where the rail starts and what it falls back to; each step then runs on
  * its fvmap voltage (step_volt, below).
  *
- * The APM answers only some time after boot, so the initial step is retried
- * from a delayed work until it goes through.
+ * The APM can take time to answer after boot. Probe briefly retries the
+ * BUCK6 operation and defers the clock provider until 950 mV is confirmed.
  *
  * The block is also a clock provider, which is what lets Panfrost run its own
  * devfreq on the GPU: without it the DT could only describe a fixed 26 MHz
@@ -599,9 +599,10 @@ static struct clk_hw s9p_g3d_clk_hw = {
  * 0.9 s, reset and read the GPU on that combination, and the SoC never came
  * back. The same builds with a late clock booted fine.
  *
- * The APM mailbox is not answering yet when this first runs, hence the short
- * in-probe retry and then -EPROBE_DEFER: the ACPM driver's own probe kicks
- * the deferred queue and the next attempt goes through.
+ * ACPM is initialized by an early initcall rather than a supplier device.
+ * If firmware is not answering yet, the short in-probe retry is followed by
+ * -EPROBE_DEFER; the generic deferred-probe machinery retries this provider
+ * when probing is triggered again.
  */
 #define G3D_RAIL_POLL_MS	20
 #define G3D_RAIL_POLLS		25	/* half a second inside one probe */
@@ -862,16 +863,18 @@ static int s9p_g3d_probe(struct platform_device *pdev)
 		if (!con0 || !con2 || !locktime)
 			return -ENOMEM;
 
-		g3d_con0 = con0;
-		g3d_con2 = con2;
-		g3d_locktime = locktime;
 		ret = devm_add_action_or_reset(dev, s9p_g3d_cleanup, NULL);
 		if (ret)
 			return ret;
 
+		/* Publish the mappings under the lock used by genpd and DVFS. */
+		mutex_lock(&g3d_lock);
+		g3d_con0 = con0;
+		g3d_con2 = con2;
+		g3d_locktime = locktime;
+
 		/* whatever sboot left, reported truthfully so the OPP table
 		 * has something to match against */
-		mutex_lock(&g3d_lock);
 		g3d_cur_khz = s9p_g3d_pll_is(&s9p_g3d_steps[0]) ?
 			      s9p_g3d_steps[0].khz : s9p_g3d_steps[2].khz;
 		mutex_unlock(&g3d_lock);
