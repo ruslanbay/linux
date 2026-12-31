@@ -1067,9 +1067,9 @@ static const struct drm_edid *s9dp_read_edid(struct s9dp *dp,
 
 	guard(mutex)(&dp->lock);
 	was_on = dp->powered;
+	dp->dpcd_valid = false;
 	if (!was_on && s9dp_power_on(dp))
 		return NULL;
-	dp->dpcd_valid = false;
 	if (!drm_dp_read_dpcd_caps(&dp->aux, dp->dpcd))
 		dp->dpcd_valid = true;
 	edid = drm_edid_read_ddc(connector, &dp->aux.ddc);
