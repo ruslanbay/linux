@@ -1,0 +1,33 @@
+config DRM_S9P_DECON
+	tristate "DECON scanout takeover for the Galaxy S9 and S9+ (Exynos 9810)"
+	depends on DRM && OF && ARM64
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	select DRM_GEM_DMA_HELPER
+	select DRM_KMS_HELPER
+	select DRM_MIPI_DSI
+	select DRM_CLIENT_SELECTION
+	default y if ARCH_EXYNOS
+	help
+	  Takes over the DECON0 scanout Samsung's bootloader leaves running
+	  behind DSIM0 with the panel fully configured. Dumb buffers are
+	  contiguous, so a page flip is one base-address write into the
+	  window's DPU_DMA channel plus the shadow update request; the
+	  frame-start interrupt provides vblank. No DECON or DSIM state is
+	  programmed. The driver name is "exynos" so Mesa pairs it with
+	  Panfrost through kmsro.
+
+config DRM_S9P_DP
+	bool "DisplayPort over USB-C for the Galaxy S9 (Exynos 9810)"
+	depends on DRM_S9P_DECON=y && CHARGER_MAX77705_USBC=y
+	select DRM_DISPLAY_HELPER
+	select DRM_DISPLAY_DP_HELPER
+	select DRM_DISPLAY_DP_AUX_CEC
+	select DRM_BRIDGE_CONNECTOR
+	help
+	  The Exynos 9810's DisplayPort link controller and the DP half of
+	  its USB/DP combo PHY, for USB-C to HDMI adapters and docks in
+	  DisplayPort alternate mode (entered by the MAX77705's USB-C
+	  driver). It is the bridge behind DRM_S9P_DECON's second output
+	  (DECON2): HPD, EDID, link training, CEC over AUX and the video
+	  stream. Built in, as the DECON driver is and calls it; debugfs
+	  s9dp/ keeps the bring-up controls (power, train, bist, video).
