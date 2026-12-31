@@ -596,6 +596,20 @@ config PKVM_IOMMU_TEMPLATE
 
 	  Say N here unless you know what you are doing.
 
+config EXYNOS9810_CP
+	tristate "Exynos 9810 CP (Shannon modem) boot and control"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on HAVE_ARM_SMCCC
+	depends on WWAN
+	depends on GPIOLIB
+	select MFD_SYSCON
+	help
+	  Boots and controls the Shannon modem built into the Exynos 9810
+	  (Galaxy S9/S9+): loads the images the EL3 monitor verifies,
+	  starts the CP through the PMU's sequencer and exposes the stock
+	  modem_v1 character devices, a WWAN AT port bridge and rmnet0 to
+	  userspace.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"
