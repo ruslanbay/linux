@@ -85,9 +85,14 @@ static bool s9p_g3d_always_on;
 module_param_named(always_on, s9p_g3d_always_on, bool, 0644);
 MODULE_PARM_DESC(always_on, "veto domain power-off for recovery; default permits runtime PM");
 
+/* A fault-triggered veto cannot be cleared through the writable parameter. */
+static bool s9p_g3d_fault_latched;
+module_param_named(fault_latched, s9p_g3d_fault_latched, bool, 0444);
+MODULE_PARM_DESC(fault_latched, "a GPU/clock recovery failure permanently vetoed domain power-off");
+
 void s9p_g3d_domain_keep_on(void)
 {
-	WRITE_ONCE(s9p_g3d_always_on, true);
+	WRITE_ONCE(s9p_g3d_fault_latched, true);
 }
 EXPORT_SYMBOL_GPL(s9p_g3d_domain_keep_on);
 static unsigned int s9p_g3d_power_ons, s9p_g3d_power_offs;
@@ -205,7 +210,7 @@ static int s9p_g3d_power_on(struct generic_pm_domain *pd)
 	s9p_g3d_power_ons++;
 	ret = s9p_g3d_domain_unlock(true);
 	if (ret) {
-		WRITE_ONCE(s9p_g3d_always_on, true);
+		WRITE_ONCE(s9p_g3d_fault_latched, true);
 		dev_err(g->dev,
 			"GPU clock/rail state is not safe after power-on; keeping G3D domain on\n");
 		return ret;
@@ -231,11 +236,13 @@ static int s9p_g3d_power_off(struct generic_pm_domain *pd)
 	u32 v;
 	int ret, rollback;
 
-	/* A runtime recovery override can veto subsequent power-off attempts. */
-	if (READ_ONCE(s9p_g3d_always_on))
+	/* A user override or a fault-triggered latch can veto power-off. */
+	if (READ_ONCE(s9p_g3d_always_on) ||
+	    READ_ONCE(s9p_g3d_fault_latched))
 		return -EBUSY;
 	s9p_g3d_domain_lock();
-	if (READ_ONCE(s9p_g3d_always_on)) {
+	if (READ_ONCE(s9p_g3d_always_on) ||
+	    READ_ONCE(s9p_g3d_fault_latched)) {
 		s9p_g3d_domain_unlock(true);
 		return -EBUSY;
 	}
@@ -271,7 +278,9 @@ static int s9p_g3d_power_off(struct generic_pm_domain *pd)
 				rollback = -EIO;
 		}
 		WRITE_ONCE(s9p_g3d_always_on, true);
+		WRITE_ONCE(s9p_g3d_fault_latched, true);
 		if (rollback) {
+			WRITE_ONCE(s9p_g3d_fault_latched, true);
 			s9p_g3d_domain_unlock(false);
 			/* Runtime callers cannot safely resume a partially powered
 			 * GPU. Preserve a precise pstore report instead of an SError. */

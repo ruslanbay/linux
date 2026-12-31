@@ -531,7 +531,7 @@ EXPORT_SYMBOL_GPL(s9p_g3d_get_khz);
  */
 static unsigned long s9p_g3d_clk_recalc(struct clk_hw *hw, unsigned long parent)
 {
-	return (unsigned long)g3d_cur_khz * 1000;
+	return (unsigned long)READ_ONCE(g3d_cur_khz) * 1000;
 }
 
 static int s9p_g3d_clk_determine(struct clk_hw *hw,
