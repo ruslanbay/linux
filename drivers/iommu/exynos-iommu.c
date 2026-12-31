@@ -16,10 +16,12 @@
 #include <linux/interrupt.h>
 #include <linux/kmemleak.h>
 #include <linux/list.h>
+#include <linux/mfd/syscon.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 #include <linux/slab.h>
 
 #include "dma-iommu.h"
@@ -724,12 +726,47 @@ static void sysmmu_tlb_invalidate_entry(struct sysmmu_drvdata *data,
 
 static const struct iommu_ops exynos_iommu_ops;
 
+/*
+ * The audio SysMMU has no managed power domain. Avoid touching its registers
+ * if the bootloader did not leave the AUD domain powered.
+ */
+static int exynos_sysmmu_check_power(struct device *dev)
+{
+	struct regmap *pmu;
+	unsigned int args[2], val;
+	int ret;
+
+	if (!of_property_present(dev->of_node, "samsung,pmu-status"))
+		return 0;
+
+	pmu = syscon_regmap_lookup_by_phandle_args(dev->of_node,
+						   "samsung,pmu-status", 2, args);
+	if (IS_ERR(pmu))
+		return dev_err_probe(dev, PTR_ERR(pmu),
+				     "no PMU to check its power\n");
+
+	ret = regmap_read(pmu, args[0], &val);
+	if (ret)
+		return ret;
+	if ((val & args[1]) != args[1]) {
+		dev_err(dev, "its power domain is off (PMU %#x = %#x): not used\n",
+			args[0], val);
+		return -ENODEV;
+	}
+
+	return 0;
+}
+
 static int exynos_sysmmu_probe(struct platform_device *pdev)
 {
 	int irq, ret;
 	struct device *dev = &pdev->dev;
 	struct sysmmu_drvdata *data;
 	struct resource *res;
+
+	ret = exynos_sysmmu_check_power(dev);
+	if (ret)
+		return ret;
 
 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
 	if (!data)
@@ -1471,9 +1508,19 @@ static int exynos_iommu_of_xlate(struct device *dev,
 	return 0;
 }
 
+static int exynos_iommu_def_domain_type(struct device *dev)
+{
+	if (of_property_read_bool(dev->of_node,
+				  "samsung,iommu-identity-default"))
+		return IOMMU_DOMAIN_IDENTITY;
+
+	return 0;
+}
+
 static const struct iommu_ops exynos_iommu_ops = {
 	.identity_domain = &exynos_identity_domain,
 	.release_domain = &exynos_identity_domain,
+	.def_domain_type = exynos_iommu_def_domain_type,
 	.domain_alloc_paging = exynos_iommu_domain_alloc_paging,
 	.device_group = generic_device_group,
 	.probe_device = exynos_iommu_probe_device,
