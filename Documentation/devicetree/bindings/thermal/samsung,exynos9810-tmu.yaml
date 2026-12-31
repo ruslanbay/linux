@@ -22,6 +22,7 @@ properties:
 
   '#thermal-sensor-cells':
     const: 1
+    description: A bit mask selecting the TMU sensors represented by this thermal sensor.
 
   samsung,sleep-sensors:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -31,6 +32,9 @@ required:
   - compatible
   - reg
   - '#thermal-sensor-cells'
+
+allOf:
+  - $ref: /schemas/thermal/thermal-sensor.yaml
 
 additionalProperties: false
 
