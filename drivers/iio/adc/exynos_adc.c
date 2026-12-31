@@ -439,6 +439,7 @@ static void exynos_adc_exynos9810_exit_hw(struct exynos_adc *info)
 {
 	u32 con2;
 
+	/* Preserve ADCv3 CON2 bits other than the conversion time. */
 	con2 = readl(ADC_V2_CON2(info->regs));
 	con2 &= ~ADC_V2_CON2_C_TIME(7);
 	writel(con2, ADC_V2_CON2(info->regs));
@@ -800,8 +801,10 @@ static int exynos_adc_resume(struct device *dev)
 		return ret;
 
 	ret = exynos_adc_enable_clk(info);
-	if (ret)
+	if (ret) {
+		exynos_adc_regulator_disable(info);
 		return ret;
+	}
 
 	if (info->data->init_hw)
 		info->data->init_hw(info);
