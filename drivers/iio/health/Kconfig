@@ -62,7 +62,7 @@ config MAX30102
 
 config MAX86915
 	tristate "MAX86915 optical heart-rate sensor"
-	depends on I2C
+	depends on I2C && GPIOLIB && REGULATOR
 	select REGMAP_I2C
 	select IIO_BUFFER
 	select IIO_KFIFO_BUF

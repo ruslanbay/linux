@@ -2396,14 +2396,25 @@ static int shub_probe(struct spi_device *spi)
 		return -ENOMEM;
 
 	h->pwr_en = devm_gpiod_get(dev, "pwr-en", GPIOD_OUT_LOW);
+	if (IS_ERR(h->pwr_en))
+		return dev_err_probe(dev, PTR_ERR(h->pwr_en), "no power-enable GPIO\n");
+
 	h->mcu_req = devm_gpiod_get(dev, "mcu-req", GPIOD_OUT_LOW);
+	if (IS_ERR(h->mcu_req))
+		return dev_err_probe(dev, PTR_ERR(h->mcu_req), "no MCU request GPIO\n");
+
 	h->mcu_resp = devm_gpiod_get(dev, "mcu-resp", GPIOD_IN);
+	if (IS_ERR(h->mcu_resp))
+		return dev_err_probe(dev, PTR_ERR(h->mcu_resp), "no MCU response GPIO\n");
+
 	/* optional: without it the hub is never told the AP sleeps (NULL is a no-op) */
 	h->ap_sleep = devm_gpiod_get_optional(dev, "ap-sleep", GPIOD_OUT_HIGH);
+	if (IS_ERR(h->ap_sleep))
+		return dev_err_probe(dev, PTR_ERR(h->ap_sleep), "no AP sleep GPIO\n");
+
 	h->host_req = devm_gpiod_get(dev, "host-req", GPIOD_IN);
-	if (IS_ERR(h->pwr_en) || IS_ERR(h->mcu_req) || IS_ERR(h->mcu_resp) ||
-	    IS_ERR(h->ap_sleep) || IS_ERR(h->host_req))
-		return dev_err_probe(dev, -EINVAL, "missing GPIOs\n");
+	if (IS_ERR(h->host_req))
+		return dev_err_probe(dev, PTR_ERR(h->host_req), "no host request GPIO\n");
 
 	h->board = spi_get_device_match_data(spi) ?: &shub_beyond0;
 	h->fw_name = h->board->fw_name;
@@ -2455,17 +2466,25 @@ static int shub_probe(struct spi_device *spi)
 	h->ws = wakeup_source_register(dev, "bcm4775-shub-reset");
 	if (!h->ws) {
 		ret = -ENOMEM;
-		goto err_reg;
+		goto err_clk;
 	}
 
 	h->irq = gpiod_to_irq(h->host_req);
+	if (h->irq == -EPROBE_DEFER) {
+		ret = h->irq;
+		goto err_ws;
+	}
 	if (h->irq > 0) {
 		ret = devm_request_irq(dev, h->irq, shub_irq, IRQF_TRIGGER_RISING,
 				       "bcm4775-shub", h);
+		if (ret == -EPROBE_DEFER)
+			goto err_ws;
 		if (ret) {
 			dev_warn(dev, "no HOST_REQ irq (%d), polling\n", ret);
 			h->irq = 0;
 		}
+	} else {
+		h->irq = 0;
 	}
 
 	/* the sensors do without GNSS */
@@ -2483,6 +2502,11 @@ static int shub_probe(struct spi_device *spi)
 err_ws:
 	shub_gnss_exit(h);
 	wakeup_source_unregister(h->ws);
+err_clk:
+	if (h->ctl_clk[0])
+		clk_put(h->ctl_clk[0]);
+	if (h->ctl_clk[1])
+		clk_put(h->ctl_clk[1]);
 err_reg:
 	regulator_disable(h->vdd);
 	return ret;
@@ -2502,8 +2526,10 @@ static void shub_remove(struct spi_device *spi)
 	gpiod_set_value(h->mcu_req, 0);
 	gpiod_set_value(h->pwr_en, 0);
 	regulator_disable(h->vdd);
-	clk_put(h->ctl_clk[0]);
-	clk_put(h->ctl_clk[1]);
+	if (h->ctl_clk[0])
+		clk_put(h->ctl_clk[0]);
+	if (h->ctl_clk[1])
+		clk_put(h->ctl_clk[1]);
 	wakeup_source_unregister(h->ws);
 }
 
