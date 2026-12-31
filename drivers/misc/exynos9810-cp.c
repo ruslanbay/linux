@@ -459,27 +459,34 @@ static int cp_ctrl_update(struct exynos_cp *cp, unsigned int reg, u32 mask,
  * The CAL's waits give up after about 1 ms and carry on; these wait longer
  * and only warn, so a slow sequencer does not turn into a different order.
  */
-static void cp_wait_pmu(struct exynos_cp *cp, unsigned int reg, u32 mask,
-			u32 want, const char *what)
+static int cp_wait_pmu(struct exynos_cp *cp, unsigned int reg, u32 mask,
+		       u32 want, const char *what)
 {
 	u32 val;
+	int ret;
 
-	if (regmap_read_poll_timeout(cp->pmu, reg, val, (val & mask) == want,
-				     100, 100000))
-		dev_warn(cp->dev, "%s: 0x%08x, not 0x%08x\n", what, val & mask,
-			 want);
+	ret = regmap_read_poll_timeout(cp->pmu, reg, val, (val & mask) == want,
+				       100, 100000);
+	if (ret)
+		dev_warn(cp->dev, "%s: wait failed (%d)\n", what, ret);
+
+	return ret;
 }
 
-static void cp_wait_gic(struct exynos_cp *cp)
+static int cp_wait_gic(struct exynos_cp *cp)
 {
 	u32 val;
+	int ret;
 
 	if (!cp->gicd_pend)
-		return;
-	if (readl_poll_timeout_atomic(cp->gicd_pend, val, val & GICD_CP_PENDING,
-				      1, 2000))
-		dev_info(cp->dev, "SPI 444 not pending (GICD_ISPENDR14 0x%08x)\n",
+		return 0;
+	ret = readl_poll_timeout_atomic(cp->gicd_pend, val, val & GICD_CP_PENDING,
+					1, 2000);
+	if (ret)
+		dev_warn(cp->dev, "SPI 444 not pending (GICD_ISPENDR14 0x%08x)\n",
 			 val);
+
+	return ret;
 }
 
 /* cp_init: the first start after the SoC's power-on */
@@ -494,9 +501,14 @@ static int cp_pmu_init(struct exynos_cp *cp)
 	if (ret)
 		return ret;
 	usleep_range(1024, 1500);
-	cp_wait_pmu(cp, PMU_RESET_SEQUENCER_STATUS, RESET_SEQ_STATUS,
-		    RESET_SEQ_CP_ON, "reset sequencer");
-	cp_wait_gic(cp);
+	ret = cp_wait_pmu(cp, PMU_RESET_SEQUENCER_STATUS, RESET_SEQ_STATUS,
+			  RESET_SEQ_CP_ON, "reset sequencer");
+	if (ret)
+		return ret;
+	ret = cp_wait_gic(cp);
+	if (ret)
+		return ret;
+
 	return cp_powered(cp) ? 0 : -ETIMEDOUT;
 }
 
@@ -519,10 +531,9 @@ static int cp_pmu_reset_assert(struct exynos_cp *cp)
 	regmap_update_bits(cp->pmu, PMU_CENTRAL_SEQ_CP_CONFIG,
 			   CENTRAL_SEQ_CP_PWR_CFG, 0);
 	usleep_range(1024, 1500);
-	cp_wait_pmu(cp, PMU_CENTRAL_SEQ_CP_STATUS, CENTRAL_SEQ_CP_STATE,
-		    FIELD_PREP(CENTRAL_SEQ_CP_STATE, CENTRAL_SEQ_CP_STATE_DOWN),
-		    "CP down");
-	return 0;
+	return cp_wait_pmu(cp, PMU_CENTRAL_SEQ_CP_STATUS, CENTRAL_SEQ_CP_STATE,
+			   FIELD_PREP(CENTRAL_SEQ_CP_STATE, CENTRAL_SEQ_CP_STATE_DOWN),
+			   "CP down");
 }
 
 /* cp_reset_release */
@@ -534,10 +545,12 @@ static int cp_pmu_reset_release(struct exynos_cp *cp)
 			     CP_CTRL_S_START);
 	if (ret)
 		return ret;
-	cp_wait_pmu(cp, PMU_CENTRAL_SEQ_CP_STATUS, CENTRAL_SEQ_CP_STATE, 0,
-		    "CP up");
-	cp_wait_gic(cp);
-	return 0;
+	ret = cp_wait_pmu(cp, PMU_CENTRAL_SEQ_CP_STATUS, CENTRAL_SEQ_CP_STATE, 0,
+			  "CP up");
+	if (ret)
+		return ret;
+
+	return cp_wait_gic(cp);
 }
 
 static void cp_pmu_dump_pc_no_pg(struct exynos_cp *cp, bool enable)
@@ -747,7 +760,7 @@ static void cp_phone_start(struct exynos_cp *cp)
 		return;
 	}
 	WRITE_ONCE(cp->ipc_up, true);
-	cp->state = CP_ONLINE;
+	WRITE_ONCE(cp->state, CP_ONLINE);
 	dev_info(cp->dev, "CP_START: online\n");
 	cp_try_init_end(cp);
 }
@@ -1122,6 +1135,8 @@ static void cp_ps_setup(struct net_device *ndev)
 
 static void cp_handle_msg(struct exynos_cp *cp, u32 msg)
 {
+	unsigned int i;
+
 	if (!(msg & MSG_INT_VALID))
 		return;
 	if (!(msg & MSG_CMD_VALID)) {
@@ -1141,9 +1156,11 @@ static void cp_handle_msg(struct exynos_cp *cp, u32 msg)
 	case CMD_CRASH_EXIT:
 		dev_err(cp->dev, "CP crashed (cmd 0x%02x), cp_status 0x%08x\n",
 			msg & MSG_CMD_FIELD, mbox_get(cp, MBX_CP2AP_STATUS));
-		cp->state = CP_CRASHED;
+		WRITE_ONCE(cp->state, CP_CRASHED);
 		WRITE_ONCE(cp->ipc_up, false);
 		WRITE_ONCE(cp->sbd_up, false);
+		for (i = 0; i < CP_NUM_IODS; i++)
+			wake_up_interruptible(&cp->iod[i].wq);
 		break;
 	default:
 		dev_info(cp->dev, "unhandled CP cmd 0x%02x\n", msg & MSG_CMD_FIELD);
@@ -1317,7 +1334,7 @@ static int cp_reset(struct exynos_cp *cp)
 {
 	int ret = 0;
 
-	cp->state = CP_OFFLINE;
+	WRITE_ONCE(cp->state, CP_OFFLINE);
 	cp->mem_ok = false;
 	WRITE_ONCE(cp->sbd_up, false);
 	WRITE_ONCE(cp->ipc_up, false);
@@ -1366,7 +1383,7 @@ static int cp_boot_on(struct exynos_cp *cp)
 {
 	int cnt = 100;
 
-	cp->state = CP_BOOTING;
+	WRITE_ONCE(cp->state, CP_BOOTING);
 	while (!cp_status_field(cp)) {
 		if (!--cnt) {
 			dev_err(cp->dev, "CP status never came up\n");
@@ -1389,7 +1406,7 @@ static int cp_dl_start(struct exynos_cp *cp)
 	void __iomem *ipc = cp_ipc(cp);
 	u32 st;
 
-	if (cp->state != CP_BOOTING)
+	if (READ_ONCE(cp->state) != CP_BOOTING)
 		return -EPERM;
 	writel(0, ipc + IPC_RAW_TX_HEAD);
 	writel(0, ipc + IPC_RAW_TX_TAIL);
@@ -1478,7 +1495,7 @@ static long cp_boot_ioctl(struct file *file, unsigned int cmd,
 		mutex_unlock(&cp->lock);
 		return cp_boot_off(cp);
 	case IOCTL_MODEM_STATUS:
-		ret = cp->state;
+		ret = READ_ONCE(cp->state);
 		break;
 	default:
 		ret = -ENOTTY;
@@ -1500,9 +1517,9 @@ static ssize_t cp_boot_write(struct file *file, const char __user *data,
 					    struct exynos_cp, boot);
 	void __iomem *ipc = cp_ipc(cp);
 	u8 frm[4 + 64];
-	unsigned int len, in, out, i;
+	unsigned int len, in, out, avail, i;
 
-	if (cp->state != CP_BOOTING)
+	if (READ_ONCE(cp->state) != CP_BOOTING)
 		return -EPERM;
 	if (!count || count > sizeof(frm) - 4)
 		return -EINVAL;
@@ -1518,7 +1535,11 @@ static ssize_t cp_boot_write(struct file *file, const char __user *data,
 	out = readl(ipc + IPC_RAW_TX_TAIL);
 	if (in >= IPC_RAW_TX_SIZE || out >= IPC_RAW_TX_SIZE)
 		return -EIO;
-	if ((out - in - 1 + IPC_RAW_TX_SIZE) % IPC_RAW_TX_SIZE < ALIGN(len, 4))
+	if (out > in)
+		avail = out - in - 1;
+	else
+		avail = IPC_RAW_TX_SIZE - in + out - 1;
+	if (avail < ALIGN(len, 4))
 		return -ENOSPC;
 	for (i = 0; i < ALIGN(len, 4); i++)
 		writeb(i < len ? frm[i] : 0,
@@ -1538,7 +1559,7 @@ static ssize_t cp_boot_read(struct file *file, char __user *data,
 	unsigned int in, out, len, hdr, i, tries = 0;
 	u8 frm[4 + 64];
 
-	if (cp->state != CP_BOOTING)
+	if (READ_ONCE(cp->state) != CP_BOOTING)
 		return -EPERM;
 	for (;;) {
 		in = readl(ipc + IPC_RAW_RX_HEAD);
@@ -1624,13 +1645,13 @@ static ssize_t cp_iod_read(struct file *file, char __user *data, size_t count,
 		skb = skb_dequeue(&iod->rxq);
 		if (skb)
 			break;
-		if (cp->state == CP_CRASHED)
+		if (READ_ONCE(cp->state) == CP_CRASHED)
 			return -EIO;
 		if (file->f_flags & O_NONBLOCK)
 			return -EAGAIN;
 		ret = wait_event_interruptible(iod->wq,
 					       !skb_queue_empty(&iod->rxq) ||
-					       cp->state == CP_CRASHED);
+					       READ_ONCE(cp->state) == CP_CRASHED);
 		if (ret)
 			return ret;
 	}
@@ -1649,7 +1670,7 @@ static ssize_t cp_iod_write(struct file *file, const char __user *data,
 	struct cp_iod *iod = file->private_data;
 	struct exynos_cp *cp = iod->cp;
 
-	if (!READ_ONCE(cp->ipc_up) || cp->state != CP_ONLINE)
+	if (!READ_ONCE(cp->ipc_up) || READ_ONCE(cp->state) != CP_ONLINE)
 		return -EPERM;
 	if (!count)
 		return 0;
@@ -1665,9 +1686,9 @@ static __poll_t cp_iod_poll(struct file *file, poll_table *wait)
 	poll_wait(file, &iod->wq, wait);
 	if (!skb_queue_empty(&iod->rxq))
 		mask |= EPOLLIN | EPOLLRDNORM;
-	if (cp->state == CP_ONLINE)
+	if (READ_ONCE(cp->state) == CP_ONLINE)
 		mask |= EPOLLOUT | EPOLLWRNORM;
-	if (cp->state == CP_CRASHED)
+	if (READ_ONCE(cp->state) == CP_CRASHED)
 		mask |= EPOLLHUP | EPOLLERR;
 	return mask;
 }
@@ -1838,7 +1859,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
 
 	return sysfs_emit(buf,
 			  "state %d pmu %d mem_ok %d ap_status 0x%08x cp_status 0x%08x msg 0x%04x count %lu sbd %d ipc %d init_end %d rx %lu dropped %lu\n",
-			  cp->state, cp_powered(cp), cp->mem_ok,
+			  READ_ONCE(cp->state), cp_powered(cp), cp->mem_ok,
 			  mbox_get(cp, MBX_AP2CP_STATUS),
 			  mbox_get(cp, MBX_CP2AP_STATUS),
 			  READ_ONCE(cp->cp2ap_msg), cp->msg_count,
@@ -2013,7 +2034,16 @@ static int exynos_cp_probe(struct platform_device *pdev)
 	ret = dev_pm_set_wake_irq(dev, irq);
 	if (ret)
 		return ret;
-	cp_mbox_unmask_ours(cp);
+
+	for (i = 0; i < CP_NUM_IODS; i++) {
+		struct cp_iod *iod = &cp->iod[i];
+
+		iod->cp = cp;
+		iod->ch = cp_iod_cfg[i].ch;
+		iod->link = cp_iod_cfg[i].link;
+		skb_queue_head_init(&iod->rxq);
+		init_waitqueue_head(&iod->wq);
+	}
 
 	cp->boot.minor = MISC_DYNAMIC_MINOR;
 	cp->boot.name = "umts_boot0";
@@ -2038,11 +2068,6 @@ static int exynos_cp_probe(struct platform_device *pdev)
 	for (i = 0; i < CP_NUM_IODS; i++) {
 		struct cp_iod *iod = &cp->iod[i];
 
-		iod->cp = cp;
-		iod->ch = cp_iod_cfg[i].ch;
-		iod->link = cp_iod_cfg[i].link;
-		skb_queue_head_init(&iod->rxq);
-		init_waitqueue_head(&iod->wq);
 		iod->misc.minor = MISC_DYNAMIC_MINOR;
 		iod->misc.name = cp_iod_cfg[i].name;
 		iod->misc.fops = &cp_iod_fops;
@@ -2070,6 +2095,7 @@ static int exynos_cp_probe(struct platform_device *pdev)
 	if (!cp->ps_dev)
 		dev_warn(dev, "no PS netdev\n");
 
+	cp_mbox_unmask_ours(cp);
 	dev_info(dev, "CP carve-out %pa + 0x%zx, board rev %d, PMU says %s\n",
 		 &cp->phys, cp->size, cp->rev, cp_powered(cp) ? "running" : "off");
 	return 0;
