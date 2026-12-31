@@ -194,6 +194,15 @@ static void estimate_pid_constants(struct thermal_zone_device *tz,
  * happen the new value is going to be estimated and updated. It is also used
  * after thermal zone binding, where the initial values where set to 0.
  */
+/*
+ * Platform PID constants use the unit selected by pid_err_div and must not
+ * be replaced by millicelsius-based estimates.
+ */
+static bool pid_constants_given(struct thermal_zone_device *tz)
+{
+	return tz->tzp->pid_err_div > 1;
+}
+
 static u32 get_sustainable_power(struct thermal_zone_device *tz,
 				 struct power_allocator_params *params,
 				 int control_temp)
@@ -207,8 +216,9 @@ static u32 get_sustainable_power(struct thermal_zone_device *tz,
 
 	/* Check if it's init value 0 or there was update via sysfs */
 	if (sustainable_power != params->sustainable_power) {
-		estimate_pid_constants(tz, sustainable_power,
-				       params->trip_switch_on, control_temp);
+		if (!pid_constants_given(tz))
+			estimate_pid_constants(tz, sustainable_power,
+					       params->trip_switch_on, control_temp);
 
 		/* Do the estimation only once and make available in sysfs */
 		tz->tzp->sustainable_power = sustainable_power;
@@ -250,6 +260,8 @@ static u32 pid_controller(struct thermal_zone_device *tz,
 	sustainable_power = get_sustainable_power(tz, params, control_temp);
 
 	err = control_temp - tz->temperature;
+	if (tz->tzp->pid_err_div > 1)
+		err /= (s32)tz->tzp->pid_err_div;
 	err = int_to_frac(err);
 
 	/* Calculate the proportional term */
@@ -266,7 +278,21 @@ static u32 pid_controller(struct thermal_zone_device *tz,
 	if (err < int_to_frac(tz->tzp->integral_cutoff)) {
 		s64 i_next = i + mul_frac(tz->tzp->k_i, err);
 
-		if (abs(i_next) < max_power_frac) {
+		if (tz->tzp->integral_max && tz->tzp->k_i > 0) {
+			s64 i_max = int_to_frac((s64)tz->tzp->integral_max);
+			s64 i_min = int_to_frac(-(s64)sustainable_power);
+
+			if (i_next > i_max) {
+				i = i_max;
+				params->err_integral = div_frac(i, tz->tzp->k_i);
+			} else if (i_next <= i_min) {
+				i = i_min;
+				params->err_integral = div_frac(i, tz->tzp->k_i);
+			} else {
+				i = i_next;
+				params->err_integral += err;
+			}
+		} else if (abs(i_next) < max_power_frac) {
 			i = i_next;
 			params->err_integral += err;
 		}
@@ -536,9 +562,14 @@ static void get_governor_trips(struct thermal_zone_device *tz,
 	}
 }
 
-static void reset_pid_controller(struct power_allocator_params *params)
+static void reset_pid_controller(struct thermal_zone_device *tz,
+				 struct power_allocator_params *params)
 {
 	params->err_integral = 0;
+	if (tz->tzp->integral_max && tz->tzp->k_i > 0)
+		params->err_integral =
+			div_frac(int_to_frac((s64)tz->tzp->integral_max),
+				 tz->tzp->k_i);
 	params->prev_err = 0;
 }
 
@@ -738,12 +769,12 @@ static int power_allocator_bind(struct thermal_zone_device *tz)
 	else
 		params->sustainable_power = tz->tzp->sustainable_power;
 
-	if (params->trip_max)
+	if (params->trip_max && !pid_constants_given(tz))
 		estimate_pid_constants(tz, tz->tzp->sustainable_power,
 				       params->trip_switch_on,
 				       params->trip_max->temperature);
 
-	reset_pid_controller(params);
+	reset_pid_controller(tz, params);
 
 	tz->governor_data = params;
 
@@ -782,7 +813,7 @@ static void power_allocator_manage(struct thermal_zone_device *tz)
 	lockdep_assert_held(&tz->lock);
 
 	if (trip && tz->temperature < trip->temperature) {
-		reset_pid_controller(params);
+		reset_pid_controller(tz, params);
 		allow_maximum_power(tz);
 		params->update_cdevs = false;
 		return;

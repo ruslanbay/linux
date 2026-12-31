@@ -10,3 +10,18 @@ config EXYNOS_THERMAL
 	  the TMU, reports temperature and handles cooling action if defined.
 	  This driver uses the Exynos core thermal APIs and TMU configuration
 	  data from the supported SoCs.
+
+config EXYNOS9810_THERMAL
+	bool "Exynos 9810 temperature sensors"
+	depends on THERMAL_OF
+	depends on HAS_IOMEM
+	default ARCH_EXYNOS
+	help
+	  The Exynos 9810's temperature sensors (CPU clusters and GPU), read
+	  directly as the bootloader left them running, for thermal zones
+	  described in the device tree.
+	  A zone may read stock's "balance" mode and act as the vendor
+	  kernel does on the M3 cluster (a frequency limit from the cores'
+	  own sensors, the cluster's hotplug), with power_allocator set up
+	  from stock's constants; that uses the thermal core's own policy
+	  call, so the driver is built in.
