@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/samsung,exynos9810-abox.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Exynos9810 A-Box Audio Subsystem
+
+maintainers:
+  - Krzysztof Kozlowski <krzk@kernel.org>
+  - Sylwester Nawrocki <s.nawrocki@samsung.com>
+
+description: |
+  The A-Box audio subsystem on Samsung Exynos9810. The controller supports
+  direct audio operation and can optionally use the AUD System MMU and the
+  Calliope firmware resources. The firmware mode requires the reserved memory,
+  CP windows, register regions, interrupt and PMU syscon described below.
+
+properties:
+  compatible:
+    const: samsung,exynos9810-abox
+
+  reg:
+    minItems: 1
+    maxItems: 6
+
+  reg-names:
+    minItems: 1
+    maxItems: 6
+    items:
+      enum:
+        - sfr
+        - sysreg
+        - cmu
+        - sram
+        - gicd
+        - gicc
+    uniqueItems: true
+    contains:
+      const: sfr
+
+  interrupts:
+    maxItems: 1
+
+  "#sound-dai-cells":
+    const: 1
+
+  iommus:
+    maxItems: 1
+
+  samsung,iommu-identity-default:
+    type: boolean
+    description:
+      Use an identity-mapped default IOMMU domain for the A-Box consumer.
+
+  memory-region:
+    maxItems: 2
+
+  memory-region-names:
+    minItems: 1
+    maxItems: 2
+    items:
+      enum:
+        - firmware
+        - cp
+    uniqueItems: true
+
+  samsung,vss-window:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 2
+    description:
+      Offset and size of the VSS firmware window in the reserved CP region.
+
+  samsung,vparam-window:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 2
+    description:
+      Offset and size of the VSS parameter window in the reserved CP region.
+
+  samsung,pmu-syscon:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Phandle to the PMU system controller syscon.
+
+  samsung,cmu-bringup:
+    type: boolean
+    description:
+      The driver maps the CMU region and performs its Exynos9810 audio clock
+      bring-up sequence.
+
+  samsung,dtzpc-smc:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Address argument supplied to the secure monitor call that restores the
+      A-Box TrustZone protection configuration.
+
+  clocks:
+    maxItems: 5
+
+  clock-names:
+    minItems: 1
+    maxItems: 5
+    items:
+      enum:
+        - bclk0
+        - bclk1
+        - bclk2
+        - bclk3
+        - dvfs_aud
+    uniqueItems: true
+
+  pinctrl-names:
+    minItems: 1
+    maxItems: 2
+    items:
+      - const: default
+      - const: sleep
+
+  pinctrl-0: true
+
+  pinctrl-1: true
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - "#sound-dai-cells"
+
+allOf:
+  - if:
+      required:
+        - samsung,iommu-identity-default
+    then:
+      required:
+        - iommus
+
+  - if:
+      required:
+        - memory-region
+    then:
+      properties:
+        memory-region:
+          minItems: 2
+          maxItems: 2
+        memory-region-names:
+          minItems: 2
+          maxItems: 2
+        reg-names:
+          allOf:
+            - contains:
+                const: sysreg
+            - contains:
+                const: cmu
+            - contains:
+                const: sram
+            - contains:
+                const: gicd
+            - contains:
+                const: gicc
+      required:
+        - iommus
+        - memory-region-names
+        - samsung,vss-window
+        - samsung,vparam-window
+        - samsung,pmu-syscon
+        - interrupts
+
+  - if:
+      required:
+        - samsung,cmu-bringup
+    then:
+      properties:
+        reg-names:
+          contains:
+            const: cmu
+
+  - if:
+      required:
+        - clocks
+    then:
+      required:
+        - clock-names
+
+  - if:
+      required:
+        - clock-names
+    then:
+      required:
+        - clocks
+
+  - if:
+      required:
+        - pinctrl-names
+    then:
+      required:
+        - pinctrl-0
+
+  - if:
+      required:
+        - pinctrl-1
+    then:
+      properties:
+        pinctrl-names:
+          contains:
+            const: sleep
+      required:
+        - pinctrl-names
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    audio-controller@17c50000 {
+        compatible = "samsung,exynos9810-abox";
+        reg = <0x17c50000 0x10000>;
+        reg-names = "sfr";
+        #sound-dai-cells = <1>;
+    };
