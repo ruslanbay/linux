@@ -1173,7 +1173,16 @@ static int max77705_usbc_update(struct max77705_usbc *u)
 
 	/* VBUS from a source; as a source ourselves we are not supplied */
 	online = (st[ST_BC] & BC_VBUSDET) && ccstat != CCSTAT_SOURCE;
-	max77705_usbc_set_role(u, ccstat == CCSTAT_SOURCE || (online && (st[ST_PD1] & PD1_DFP)));
+	{
+		bool host = ccstat == CCSTAT_SOURCE;
+
+		/* A negotiated PD data-role swap is independent of power role. */
+		if ((ccstat == CCSTAT_SINK || ccstat == CCSTAT_SOURCE) &&
+		    (st[ST_PD1] & PD1_PSRDY))
+			host = !!(st[ST_PD1] & PD1_DFP);
+
+		max77705_usbc_set_role(u, host);
+	}
 	if (ccstat == CCSTAT_SOURCE)
 		max77705_usbc_dpdm(u, CONTROL1_COM_USB);
 	else if (online)
