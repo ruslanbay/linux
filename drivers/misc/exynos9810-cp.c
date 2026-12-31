@@ -456,8 +456,8 @@ static int cp_ctrl_update(struct exynos_cp *cp, unsigned int reg, u32 mask,
 }
 
 /*
- * The CAL's waits give up after about 1 ms and carry on; these wait longer
- * and only warn, so a slow sequencer does not turn into a different order.
+ * The CAL uses 1 ms waits. Give the sequence longer here, but stop if a
+ * requested state is not reached.
  */
 static int cp_wait_pmu(struct exynos_cp *cp, unsigned int reg, u32 mask,
 		       u32 want, const char *what)
@@ -1432,12 +1432,19 @@ static int cp_dl_start(struct exynos_cp *cp)
 static int cp_boot_off(struct exynos_cp *cp)
 {
 	cp_pmu_dump_pc_no_pg(cp, false);
-	if (!wait_event_timeout(cp->wq, READ_ONCE(cp->ipc_up),
+	if (!wait_event_timeout(cp->wq,
+				READ_ONCE(cp->ipc_up) ||
+				READ_ONCE(cp->state) == CP_CRASHED,
 				msecs_to_jiffies(15000))) {
 		dev_err(cp->dev, "CP not up: init_start %d sbd %d msg 0x%04x cp_status 0x%08x\n",
 			READ_ONCE(cp->init_start), READ_ONCE(cp->sbd_up),
 			READ_ONCE(cp->cp2ap_msg), mbox_get(cp, MBX_CP2AP_STATUS));
 		return -ETIMEDOUT;
+	}
+	if (READ_ONCE(cp->state) == CP_CRASHED || !READ_ONCE(cp->ipc_up)) {
+		dev_err(cp->dev, "CP stopped before IPC startup (state %d)\n",
+			READ_ONCE(cp->state));
+		return -EIO;
 	}
 	dev_info(cp->dev, "CP up, cp_status 0x%08x\n",
 		 mbox_get(cp, MBX_CP2AP_STATUS));
@@ -2031,7 +2038,7 @@ static int exynos_cp_probe(struct platform_device *pdev)
 	ret = devm_device_init_wakeup(dev);
 	if (ret)
 		return ret;
-	ret = dev_pm_set_wake_irq(dev, irq);
+	ret = devm_pm_set_wake_irq(dev, irq);
 	if (ret)
 		return ret;
 
@@ -2124,7 +2131,6 @@ static void exynos_cp_remove(struct platform_device *pdev)
 	for (i = 0; i < CP_NUM_LINKS; i++)
 		for (d = UL; d <= DL; d++)
 			kfree(cp->ring[i][d].frm);
-	dev_pm_clear_wake_irq(&pdev->dev);
 	if (cp->cp_wakelock)
 		pm_relax(&pdev->dev);
 }
