@@ -97,6 +97,7 @@ properties:
       A-Box TrustZone protection configuration.
 
   clocks:
+    minItems: 1
     maxItems: 5
 
   clock-names:
@@ -196,6 +197,15 @@ allOf:
     then:
       required:
         - pinctrl-0
+
+  - if:
+      properties:
+        pinctrl-names:
+          contains:
+            const: sleep
+    then:
+      required:
+        - pinctrl-1
 
   - if:
       required:
