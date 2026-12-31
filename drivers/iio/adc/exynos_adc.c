@@ -79,9 +79,11 @@
 #define ADC_V2_CON2_ACH_SEL(x)	(((x) & 0xF) << 0)
 #define ADC_V2_CON2_ACH_MASK	0xF
 
-/* Exynos990: ADC_V2 registers, with the conversion result at this offset */
-#define ADC_EXYNOS990_DAT(x)	((x) + 0x08)
+/* Exynos9810 and Exynos990: conversion result register at offset 0x08 */
+#define ADC_V3_DAT(x)		((x) + 0x08)
+#define ADC_EXYNOS990_DAT(x)	ADC_V3_DAT(x)
 
+#define MAX_ADC_V3_CHANNELS		12
 #define MAX_ADC_V2_CHANNELS		10
 #define MAX_ADC_V1_CHANNELS		8
 #define MAX_EXYNOS3250_ADC_CHANNELS	2
@@ -130,6 +132,7 @@ struct exynos_adc_data {
 	int num_channels;
 	bool needs_sclk;
 	bool needs_adc_phy;
+	bool optional_vdd;
 	int phy_offset;
 	u32 mask;
 	unsigned int dat_offset;	/* result register, if not ADC_V1_DATX */
@@ -139,6 +142,17 @@ struct exynos_adc_data {
 	void (*clear_irq)(struct exynos_adc *info);
 	void (*start_conv)(struct exynos_adc *info, unsigned long addr);
 };
+
+static int exynos_adc_regulator_enable(struct exynos_adc *info)
+{
+	return info->vdd ? regulator_enable(info->vdd) : 0;
+}
+
+static void exynos_adc_regulator_disable(struct exynos_adc *info)
+{
+	if (info->vdd)
+		exynos_adc_regulator_disable(info);
+}
 
 static void exynos_adc_unprepare_clk(struct exynos_adc *info)
 {
@@ -412,6 +426,18 @@ static void exynos_adc_exynos990_init_hw(struct exynos_adc *info)
 	writel(1, ADC_V2_INT_EN(info->regs));
 }
 
+static const struct exynos_adc_data exynos9810_adc_data = {
+	.num_channels	= MAX_ADC_V3_CHANNELS,
+	.mask		= ADC_DATX_MASK, /* 12 bit ADC resolution */
+	.optional_vdd	= true,
+	.dat_offset	= ADC_V3_DAT(0),
+
+	.init_hw	= exynos_adc_exynos990_init_hw,
+	.exit_hw	= exynos_adc_v2_exit_hw,
+	.clear_irq	= exynos_adc_v2_clear_irq,
+	.start_conv	= exynos_adc_v2_start_conv,
+};
+
 static const struct exynos_adc_data exynos990_adc_data = {
 	.num_channels	= MAX_ADC_V2_CHANNELS,
 	.mask		= ADC_DATX_MASK, /* 12 bit ADC resolution */
@@ -446,6 +472,9 @@ static const struct of_device_id exynos_adc_match[] = {
 		.compatible = "samsung,exynos7-adc",
 		.data = &exynos7_adc_data,
 	}, {
+		.compatible = "samsung,exynos9810-adc",
+		.data = &exynos9810_adc_data,
+	}, {
 		.compatible = "samsung,exynos990-adc",
 		.data = &exynos990_adc_data,
 	},
@@ -472,6 +501,9 @@ static int exynos_read_raw(struct iio_dev *indio_dev,
 	int ret;
 
 	if (mask == IIO_CHAN_INFO_SCALE) {
+		if (!info->vdd)
+			return -EOPNOTSUPP;
+
 		ret = regulator_get_voltage(info->vdd);
 		if (ret < 0)
 			return ret;
@@ -622,11 +654,19 @@ static int exynos_adc_probe(struct platform_device *pdev)
 					     "failed getting sclk clock\n");
 	}
 
-	info->vdd = devm_regulator_get(dev, "vdd");
-	if (IS_ERR(info->vdd))
-		return dev_err_probe(dev, PTR_ERR(info->vdd), "failed getting regulator");
+	if (info->data->optional_vdd)
+		info->vdd = devm_regulator_get_optional(dev, "vdd");
+	else
+		info->vdd = devm_regulator_get(dev, "vdd");
+	if (IS_ERR(info->vdd)) {
+		ret = PTR_ERR(info->vdd);
+		if (info->data->optional_vdd && ret == -ENODEV)
+			info->vdd = NULL;
+		else
+			return dev_err_probe(dev, ret, "failed getting regulator");
+	}
 
-	ret = regulator_enable(info->vdd);
+	ret = exynos_adc_regulator_enable(info);
 	if (ret)
 		return ret;
 
@@ -719,7 +759,7 @@ static int exynos_adc_resume(struct device *dev)
 	struct exynos_adc *info = iio_priv(indio_dev);
 	int ret;
 
-	ret = regulator_enable(info->vdd);
+	ret = exynos_adc_regulator_enable(info);
 	if (ret)
 		return ret;
 
