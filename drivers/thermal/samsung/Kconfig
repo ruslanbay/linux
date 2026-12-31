@@ -17,6 +17,7 @@ config EXYNOS9810_THERMAL
 	depends on HAS_IOMEM
 	depends on CPU_FREQ
 	select CPU_THERMAL
+	select CPU_FREQ_THERMAL
 	select ENERGY_MODEL
 	select THERMAL_GOV_POWER_ALLOCATOR
 	default ARCH_EXYNOS
