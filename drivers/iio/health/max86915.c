@@ -174,13 +174,19 @@ static irqreturn_t max86915_irq(int irq, void *private)
 	struct iio_dev *indio_dev = private;
 	struct max86915 *st = iio_priv(indio_dev);
 	unsigned int status;
-	int i, n, pushed = 0;
+	int i, n, pushed = 0, ret;
 
 	mutex_lock(&st->lock);
-	if (!st->streaming ||
-	    regmap_read(st->regmap, MAX86915_REG_INT_STATUS1, &status)) {
+	if (!st->streaming) {
 		mutex_unlock(&st->lock);
-		return IRQ_NONE;
+		return IRQ_HANDLED;
+	}
+	ret = regmap_read(st->regmap, MAX86915_REG_INT_STATUS1, &status);
+	if (ret) {
+		dev_err_ratelimited(regmap_get_device(st->regmap),
+				    "failed to read interrupt status: %d\n", ret);
+		mutex_unlock(&st->lock);
+		return IRQ_HANDLED;
 	}
 	n = max86915_fifo_read(st, status & MAX86915_INT_A_FULL);
 	for (i = 0; i < n; i++) {
