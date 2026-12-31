@@ -35,6 +35,8 @@
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 
+#include <asm/barrier.h>
+
 #include <media/media-device.h>
 #include <media/mipi-csi2.h>
 #include <media/v4l2-async.h>
@@ -1383,11 +1385,20 @@ static u8 csis_embedded_dt(struct csis_device *csis)
 static int csis_start_streaming(struct vb2_queue *vq, unsigned int count)
 {
 	struct csis_device *csis = vb2_get_drv_priv(vq);
-	struct media_pad *spad = &csis->sensor->entity.pads[csis->sensor_pad];
+	struct v4l2_subdev *sensor;
+	struct media_pad *spad;
 	unsigned long flags;
 	s64 link_freq;
 	u32 mbps;
 	int ret;
+
+	sensor = smp_load_acquire(&csis->sensor);
+	if (!sensor) {
+		dev_dbg(csis->dev, "sensor not bound yet\n");
+		ret = -ENODEV;
+		goto err_return;
+	}
+	spad = &sensor->entity.pads[csis->sensor_pad];
 
 	ret = pm_runtime_resume_and_get(csis->dev);
 	if (ret)
@@ -1740,17 +1751,21 @@ static int csis_notify_bound(struct v4l2_async_notifier *n,
 			     struct v4l2_async_connection *asc)
 {
 	struct csis_device *csis = container_of(n, struct csis_device, notifier);
-	int pad;
+	int ret, pad;
 
 	pad = media_entity_get_fwnode_pad(&sd->entity, asc->match.fwnode,
 					  MEDIA_PAD_FL_SOURCE);
 	if (pad < 0)
 		return pad;
 
-	csis->sensor = sd;
+	ret = media_create_pad_link(&sd->entity, pad, &csis->vdev.entity, 0,
+				    MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
+	if (ret)
+		return ret;
+
 	csis->sensor_pad = pad;
-	return media_create_pad_link(&sd->entity, pad, &csis->vdev.entity, 0,
-				     MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
+	smp_store_release(&csis->sensor, sd);
+	return 0;
 }
 
 static int csis_notify_complete(struct v4l2_async_notifier *n)
