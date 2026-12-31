@@ -7,6 +7,8 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
+#include <linux/ktime.h>
+#include <linux/moduleparam.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/platform_device.h>
@@ -113,6 +115,28 @@ void panfrost_gpu_amlogic_quirk(struct panfrost_device *pfdev)
 	gpu_write(pfdev, GPU_PWR_KEY, GPU_PWR_KEY_UNLOCK);
 	gpu_write(pfdev, GPU_PWR_OVERRIDE1, 0xfff | (0x20 << 16));
 }
+
+void panfrost_gpu_exynos9810_quirk(struct panfrost_device *pfdev)
+{
+	static bool logged;
+	u32 coh = gpu_read(pfdev, GPU_COHERENCY_ENABLE);
+	u32 l2 = gpu_read(pfdev, GPU_L2_MMU_CONFIG);
+
+	gpu_write(pfdev, GPU_COHERENCY_ENABLE, pfdev->features.selected_coherency);
+	gpu_write(pfdev, GPU_L2_MMU_CONFIG,
+		  l2 & ~(L2_MMU_CONFIG_LIMIT_EXTERNAL_READS |
+			 L2_MMU_CONFIG_LIMIT_EXTERNAL_WRITES));
+	if (logged)
+		return;
+	logged = true;
+	dev_info(pfdev->base.dev,
+		 "exynos9810: COHERENCY_FEATURES %08x, COHERENCY_ENABLE %08x -> %08x, L2_MMU_CONFIG %08x -> %08x, JM_CONFIG %08x, SHADER_CONFIG %08x, TILER_CONFIG %08x\n",
+		 gpu_read(pfdev, GPU_COHERENCY_FEATURES), coh,
+		 gpu_read(pfdev, GPU_COHERENCY_ENABLE), l2,
+		 gpu_read(pfdev, GPU_L2_MMU_CONFIG), gpu_read(pfdev, GPU_JM_CONFIG),
+		 gpu_read(pfdev, GPU_SHADER_CONFIG), gpu_read(pfdev, GPU_TILER_CONFIG));
+}
+
 
 static void panfrost_gpu_init_quirks(struct panfrost_device *pfdev)
 {
@@ -480,29 +504,75 @@ void panfrost_gpu_power_on(struct panfrost_device *pfdev)
 		dev_err(pfdev->base.dev, "error powering up gpu tiler");
 }
 
-void panfrost_gpu_power_off(struct panfrost_device *pfdev)
+static unsigned int pwroff_late, pwroff_fail, pwroff_max_us;
+module_param(pwroff_late, uint, 0444);
+module_param(pwroff_fail, uint, 0444);
+module_param(pwroff_max_us, uint, 0444);
+
+#define S9P_PWROFF_TIMEOUT_US	100000
+
+static int panfrost_gpu_pwroff_wait(struct panfrost_device *pfdev, const char *what,
+				    u32 trans_reg, u32 ready_reg)
 {
+	u32 trans, ready;
 	int ret;
+
+	/* the transition as PWRTRANS shows it; what upstream waited for */
+	if (gpu_read(pfdev, trans_reg) == 0 && gpu_read(pfdev, ready_reg) != 0)
+		pwroff_late++;
+	ret = readl_poll_timeout(pfdev->iomem + ready_reg, ready,
+				 !ready && !gpu_read(pfdev, trans_reg),
+				 10, S9P_PWROFF_TIMEOUT_US);
+	if (ret) {
+		trans = gpu_read(pfdev, trans_reg);
+		dev_err(pfdev->base.dev, "%s power-off timeout: READY %08x PWRTRANS %08x\n",
+			what, ready, trans);
+	}
+	return ret;
+}
+
+int panfrost_gpu_power_off(struct panfrost_device *pfdev)
+{
+	ktime_t t0 = ktime_get();
 	u32 val;
+	int ret;
+
+	/* the L2 cleaned and invalidated while it is still up */
+	gpu_write(pfdev, GPU_INT_CLEAR, GPU_IRQ_CLEAN_CACHES_COMPLETED);
+	gpu_write(pfdev, GPU_CMD, GPU_CMD_CLEAN_INV_CACHES);
+	ret = readl_relaxed_poll_timeout(pfdev->iomem + GPU_INT_RAWSTAT, val,
+					 val & GPU_IRQ_CLEAN_CACHES_COMPLETED,
+					 10, S9P_PWROFF_TIMEOUT_US);
+	gpu_write(pfdev, GPU_INT_CLEAR, GPU_IRQ_CLEAN_CACHES_COMPLETED);
+	if (ret) {
+		dev_err(pfdev->base.dev, "cache clean before power-off timed out\n");
+		goto fail;
+	}
 
 	gpu_write(pfdev, SHADER_PWROFF_LO, pfdev->features.shader_present);
-	ret = readl_relaxed_poll_timeout(pfdev->iomem + SHADER_PWRTRANS_LO,
-					 val, !val, 1, 2000);
+	ret = panfrost_gpu_pwroff_wait(pfdev, "shader", SHADER_PWRTRANS_LO, SHADER_READY_LO);
 	if (ret)
-		dev_err(pfdev->base.dev, "shader power transition timeout");
+		goto fail;
 
 	gpu_write(pfdev, TILER_PWROFF_LO, pfdev->features.tiler_present);
-	ret = readl_relaxed_poll_timeout(pfdev->iomem + TILER_PWRTRANS_LO,
-					 val, !val, 1, 2000);
+	ret = panfrost_gpu_pwroff_wait(pfdev, "tiler", TILER_PWRTRANS_LO, TILER_READY_LO);
 	if (ret)
-		dev_err(pfdev->base.dev, "tiler power transition timeout");
+		goto fail;
 
 	gpu_write(pfdev, L2_PWROFF_LO, pfdev->features.l2_present);
-	ret = readl_poll_timeout(pfdev->iomem + L2_PWRTRANS_LO,
-				 val, !val, 0, 2000);
+	ret = panfrost_gpu_pwroff_wait(pfdev, "l2", L2_PWRTRANS_LO, L2_READY_LO);
 	if (ret)
-		dev_err(pfdev->base.dev, "l2 power transition timeout");
+		goto fail;
+
+	pwroff_max_us = max_t(unsigned int, pwroff_max_us,
+			      ktime_us_delta(ktime_get(), t0));
+	return 0;
+
+fail:
+	pwroff_fail++;
+	return ret;
 }
+
 
 void panfrost_gpu_suspend_irq(struct panfrost_device *pfdev)
 {

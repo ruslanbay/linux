@@ -1851,26 +1851,17 @@
 		power-domains = <&pd_g3d>;
 		#cooling-cells = <2>;		/* panfrost's devfreq cooling */
 
-		/*
-		 * The port's validated stock points, all at 950 mV (s9p-g3d
-		 * holds BUCK6 there: the lower stock voltages gave Panfrost
-		 * DATA_INVALID_FAULTs). A child of the GPU node: as a sibling,
-		 * fw_devlink held the GPU's probe back 14 s on the S9+.
-		 */
 		gpu_opp_table: opp-table {
 			compatible = "operating-points-v2";
 
 			opp-260000000 {
 				opp-hz = /bits/ 64 <260000000>;
-				opp-microvolt = <950000>;
 			};
 			opp-455000000 {
 				opp-hz = /bits/ 64 <455000000>;
-				opp-microvolt = <950000>;
 			};
 			opp-572000000 {
 				opp-hz = /bits/ 64 <572000000>;
-				opp-microvolt = <950000>;
 			};
 		};
 	};

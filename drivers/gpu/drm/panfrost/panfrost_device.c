@@ -482,7 +482,12 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 	panfrost_jm_suspend_irq(pfdev);
 	panfrost_mmu_suspend_irq(pfdev);
 	panfrost_gpu_suspend_irq(pfdev);
-	panfrost_gpu_power_off(pfdev);
+	if (panfrost_gpu_power_off(pfdev)) {
+		/* the GPU is still (partly) powered: its domain must stay up */
+		panfrost_device_reset(pfdev, true);
+		panfrost_devfreq_resume(pfdev);
+		return -EBUSY;
+	}
 
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
 		clk_disable(pfdev->bus_ace_clock);
