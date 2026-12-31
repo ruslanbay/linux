@@ -1311,9 +1311,9 @@
 		};
 	};
 
-	/* the CMGP ADC (stock adc@14230000, exynos-adc-v3: the 990's layout) */
+	/* the CMGP ADC (Exynos9810 ADCv3) */
 	adc: adc@14230000 {
-		compatible = "samsung,exynos990-adc";
+		compatible = "samsung,exynos9810-adc";
 		reg = <0x14230000 0x100>;
 		interrupts = <GIC_SPI 8 IRQ_TYPE_LEVEL_HIGH>;
 		clocks = <&adc_clk>;
