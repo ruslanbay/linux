@@ -68,6 +68,7 @@ static int s3fwrn5_firmware_update(struct s3fwrn5_info *info)
 	ret = s3fwrn5_set_mode(info, S3FWRN5_MODE_FW);
 	if (ret < 0) {
 		s3fwrn5_set_mode(info, S3FWRN5_MODE_COLD);
+		s3fwrn5_fw_cleanup(&info->fw_info);
 		return ret;
 	}
 
