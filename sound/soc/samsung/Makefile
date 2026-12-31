@@ -6,6 +6,7 @@ snd-soc-samsung-spdif-y := spdif.o
 snd-soc-pcm-y := pcm.o
 snd-soc-i2s-y := i2s.o
 snd-soc-exynos9810-abox-y := exynos9810-abox.o
+snd-soc-starlte-audio-y := starlte_audio.o
 
 obj-$(CONFIG_SND_SOC_SAMSUNG) += snd-soc-s3c-dma.o
 obj-$(CONFIG_SND_SAMSUNG_SPDIF) += snd-soc-samsung-spdif.o
@@ -13,6 +14,7 @@ obj-$(CONFIG_SND_SAMSUNG_PCM) += snd-soc-pcm.o
 obj-$(CONFIG_SND_SAMSUNG_I2S) += snd-soc-i2s.o
 obj-$(CONFIG_SND_SAMSUNG_I2S) += snd-soc-idma.o
 obj-$(CONFIG_SND_SOC_SAMSUNG_EXYNOS9810_ABOX) += snd-soc-exynos9810-abox.o
+obj-$(CONFIG_SND_SOC_SAMSUNG_STARLTE_AUDIO) += snd-soc-starlte-audio.o
 
 # S3C24XX Machine Support
 snd-soc-smdk-wm8994-y := smdk_wm8994.o
