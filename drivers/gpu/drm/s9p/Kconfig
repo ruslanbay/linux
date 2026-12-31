@@ -1,5 +1,5 @@
 config DRM_S9P_DECON
-	tristate "DECON scanout takeover for the Galaxy S9 and S9+ (Exynos 9810)"
+	tristate "DECON scanout takeover for the Galaxy S9 (Exynos 9810)"
 	depends on DRM && OF && ARM64
 	depends on ARCH_EXYNOS || COMPILE_TEST
 	select DRM_GEM_DMA_HELPER

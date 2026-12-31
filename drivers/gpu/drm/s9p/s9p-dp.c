@@ -39,6 +39,7 @@
 #include <drm/drm_bridge.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_edid.h>
+#include <drm/drm_encoder.h>
 #include <drm/drm_modes.h>
 
 #include "s9p-dp.h"
@@ -145,6 +146,7 @@ struct s9dp {
 	struct gpio_desc *sbu_sel;
 	struct gpio_desc *port;
 	struct drm_dp_aux aux;
+	bool aux_registered;
 	struct mutex lock;	/* power, training and video state */
 	struct dentry *debugfs;
 	bool powered;
@@ -608,11 +610,11 @@ static void s9dp_power_off(struct s9dp *dp)
 	dp_write(dp, DP_SST1_BIST_CONTROL, 0);
 	if (dp->lh)
 		s9dp_lh(dp, false);
-	dp_update(dp, DP_SW_FUNCTION_EN, DP_SW_FUNC_EN, 0);
-	/* CEC transmits run outside dp->lock; let one in flight finish */
+	/* Stop new AUX requests and let any in-flight transfer finish. */
 	mutex_lock(&dp->aux.hw_mutex);
 	WRITE_ONCE(dp->powered, false);
 	mutex_unlock(&dp->aux.hw_mutex);
+	dp_update(dp, DP_SW_FUNCTION_EN, DP_SW_FUNC_EN, 0);
 	dp->trained = false;
 	dp->bist = false;
 	dp->video = false;
@@ -1000,7 +1002,21 @@ EXPORT_SYMBOL_GPL(s9dp_stream_off);
 static int s9dp_bridge_attach(struct drm_bridge *bridge, struct drm_encoder *encoder,
 				  enum drm_bridge_attach_flags flags)
 {
-	return flags & DRM_BRIDGE_ATTACH_NO_CONNECTOR ? 0 : -EINVAL;
+	struct s9dp *dp = bridge_to_dp(bridge);
+	int ret;
+
+	if (!(flags & DRM_BRIDGE_ATTACH_NO_CONNECTOR))
+		return -EINVAL;
+
+	dp->aux.drm_dev = encoder->dev;
+	ret = drm_dp_aux_register(&dp->aux);
+	if (ret) {
+		dp->aux.drm_dev = NULL;
+		return ret;
+	}
+	dp->aux_registered = true;
+
+	return 0;
 }
 
 static void s9dp_bridge_detach(struct drm_bridge *bridge)
@@ -1013,6 +1029,11 @@ static void s9dp_bridge_detach(struct drm_bridge *bridge)
 	if (dp->cec_adapter)
 		drm_dp_cec_unregister_connector(&dp->aux);
 	dp->cec_adapter = false;
+	if (dp->aux_registered) {
+		drm_dp_aux_unregister(&dp->aux);
+		dp->aux_registered = false;
+	}
+	dp->aux.drm_dev = NULL;
 }
 
 /*
@@ -1539,5 +1560,5 @@ static struct platform_driver s9dp_driver = {
 };
 module_platform_driver(s9dp_driver);
 
-MODULE_DESCRIPTION("Galaxy S9 (Exynos 9810) DisplayPort link controller, test module");
+MODULE_DESCRIPTION("Galaxy S9 (Exynos 9810) DisplayPort link controller");
 MODULE_LICENSE("GPL");
