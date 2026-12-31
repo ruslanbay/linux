@@ -225,6 +225,8 @@ static void starlte_jack_work(struct work_struct *work)
 	priv->jack_plugged = plugged;
 
 	if (plugged) {
+		int err;
+
 		ret = pm_runtime_resume_and_get(madera->dev);
 		if (ret) {
 			dev_err(card->dev, "jack: codec resume: %d\n", ret);
@@ -232,28 +234,52 @@ static void starlte_jack_work(struct work_struct *work)
 			return;
 		}
 
-		/* a plug: one mic detection on MICBIAS2A */
-		snd_soc_dapm_force_enable_pin(dapm, "MICBIAS2A");
-		snd_soc_dapm_sync(dapm);
-		regmap_update_bits(madera->regmap, MADERA_MIC_DETECT_1_CONTROL_1,
-				   MADERA_MICD_ENA, MADERA_MICD_ENA);
+		ret = snd_soc_dapm_force_enable_pin(dapm, "MICBIAS2A");
+		if (ret < 0)
+			goto put_codec;
+
+		ret = snd_soc_dapm_sync(dapm);
+		if (ret < 0)
+			goto disable_bias;
+
+		ret = regmap_update_bits(madera->regmap,
+					 MADERA_MIC_DETECT_1_CONTROL_1,
+					 MADERA_MICD_ENA, MADERA_MICD_ENA);
+		if (ret < 0)
+			goto disable_micd;
+
 		for (i = 0; i < 20; i++) {
 			msleep(25);
 			ret = regmap_read(madera->regmap,
 					  MADERA_MIC_DETECT_1_CONTROL_3, &micd);
-			if (ret)
-				break;
+			if (ret < 0)
+				goto disable_micd;
 			if ((micd & MADERA_MICD_VALID) &&
 			    (micd & MADERA_MICD_LVL_MASK))
 				break;
 		}
-		regmap_update_bits(madera->regmap, MADERA_MIC_DETECT_1_CONTROL_1,
-				   MADERA_MICD_ENA, 0);
-		snd_soc_dapm_disable_pin(dapm, "MICBIAS2A");
-		snd_soc_dapm_sync(dapm);
 
+	disable_micd:
+		err = regmap_update_bits(madera->regmap,
+					 MADERA_MIC_DETECT_1_CONTROL_1,
+					 MADERA_MICD_ENA, 0);
+		if (ret >= 0)
+			ret = err;
+	disable_bias:
+		err = snd_soc_dapm_disable_pin(dapm, "MICBIAS2A");
+		if (ret >= 0)
+			ret = err;
+		err = snd_soc_dapm_sync(dapm);
+		if (ret >= 0)
+			ret = err;
+	put_codec:
 		pm_runtime_mark_last_busy(madera->dev);
 		pm_runtime_put_autosuspend(madera->dev);
+		if (ret < 0) {
+			dev_err(card->dev, "jack: microphone detection failed: %d\n",
+				ret);
+			return;
+		}
 
 		/* a mic: a high impedance, above the buttons' levels 0-7 */
 		if ((micd & MADERA_MICD_VALID) && (micd & MADERA_MICD_STS) &&
@@ -262,7 +288,6 @@ static void starlte_jack_work(struct work_struct *work)
 		else
 			report = SND_JACK_HEADPHONE;
 	}
-
 	dev_info(card->dev, "jack: %s (status %#06x, MICDET %#06x)\n",
 		 report == SND_JACK_HEADSET ? "headset" :
 		 report ? "headphones" : "none", val, micd);
