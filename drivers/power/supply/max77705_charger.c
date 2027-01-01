@@ -272,10 +272,10 @@ static int max77705_charger_disable(struct max77705_charger_data *chg)
 					MAX77705_CHG_DISABLE);
 
 	if (mode_ret)
-		dev_err(chg->dev, "unable to stop charger through MODE: %d\\n",
+		dev_err(chg->dev, "unable to stop charger through MODE: %d\n",
 			mode_ret);
 	if (chg_en_ret)
-		dev_err(chg->dev, "unable to clear CHG_EN: %d\\n", chg_en_ret);
+		dev_err(chg->dev, "unable to clear CHG_EN: %d\n", chg_en_ret);
 
 	return mode_ret ? mode_ret : chg_en_ret;
 }
@@ -291,7 +291,7 @@ static int max77705_update_charging_locked(struct max77705_charger_data *chg)
 				       MAX77705_CHG_MASK,
 				       on ? MAX77705_CHG_MASK : 0);
 	if (ret)
-		dev_err(chg->dev, "unable to %s charging: %d\\n",
+		dev_err(chg->dev, "unable to %s charging: %d\n",
 			on ? "allow" : "stop", ret);
 
 	return ret;
@@ -313,7 +313,7 @@ static void max77705_charger_stop(void *data)
 	ret = max77705_charger_disable(chg);
 	mutex_unlock(&chg->chg_lock);
 	if (ret)
-		dev_err(chg->dev, "unable to disable charger during unbind: %d\\n", ret);
+		dev_err(chg->dev, "unable to disable charger during unbind: %d\n", ret);
 }
 
 static int max77705_get_online(struct regmap *regmap, int *val)
