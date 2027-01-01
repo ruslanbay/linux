@@ -64,6 +64,12 @@
 		};
 	};
 
+	firmware {
+		rng {
+			compatible = "samsung,exynos9810-trng";
+		};
+	};
+
 	/*
 	 * The MAX77705's bus, USI_CMGP03 (hsi2c@14360000), arrives switched off:
 	 * Samsung's I2C driver gates its clock after each transfer and TWRP's kernel
