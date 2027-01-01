@@ -150,12 +150,12 @@ static int exynos9810_trng_smc_call(struct exynos_trng_dev *trng,
 
 		if (res->a0 != HWRNG_RET_RETRY_ERROR) {
 			if ((long)res->a0 == -1)
-				dev_err(trng->dev,
-					"Secure World RNG SMC is not supported; check that LDFW is loaded\n");
+				dev_err_ratelimited(trng->dev,
+					    "Secure World RNG SMC is not supported; check that LDFW is loaded\n");
 			else
-				dev_err(trng->dev,
-					"Secure World RNG operation %#lx failed with status %#lx\n",
-					operation, res->a0);
+				dev_err_ratelimited(trng->dev,
+					    "Secure World RNG operation %#lx failed with status %#lx\n",
+					    operation, res->a0);
 
 			return -EIO;
 		}
@@ -167,6 +167,9 @@ static int exynos9810_trng_smc_call(struct exynos_trng_dev *trng,
 			usleep_range(50, 100);
 	}
 
+	dev_err_ratelimited(trng->dev,
+			    "Secure World RNG operation %#lx timed out\n",
+			    operation);
 	return -ETIMEDOUT;
 }
 
@@ -211,11 +214,8 @@ static int exynos9810_trng_read(struct hwrng *rng, void *data, size_t max,
 	 */
 	exit_ret = exynos9810_trng_smc_call(trng, HWRNG_EXIT, &res, true);
 	memzero_explicit(&res, sizeof(res));
-	if (exit_ret) {
-		dev_err(trng->dev, "failed to close Secure World RNG session: %d\n",
-			exit_ret);
+	if (exit_ret)
 		return exit_ret;
-	}
 
 	/* Return already received data if the source became temporarily busy. */
 	if (ret == -EAGAIN || (ret == -ETIMEDOUT && copied))
@@ -345,7 +345,11 @@ static int exynos_trng_probe(struct platform_device *pdev)
 		goto err_clock;
 	}
 
-	dev_info(&pdev->dev, "Exynos True Random Number Generator.\n");
+	if (trng->flags & EXYNOS9810_SMC)
+		dev_info(&pdev->dev,
+			 "Exynos9810 Secure World True Random Number Generator.\n");
+	else
+		dev_info(&pdev->dev, "Exynos True Random Number Generator.\n");
 
 	return 0;
 
