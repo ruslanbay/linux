@@ -68,11 +68,8 @@
 
 /* SMC_CMD_RANDOM: return values */
 #define HWRNG_RET_OK			0x0
-#define HWRNG_RET_INVALID_ERROR		0x1
 #define HWRNG_RET_RETRY_ERROR		0x2
-#define HWRNG_RET_INVALID_FLAG_ERROR	0x3
 #define HWRNG_RET_TEST_ERROR		0x4
-#define HWRNG_RET_START_UP_TEST_DONE	0x5
 #define HWRNG_RET_TEST_KAT_ERROR	0xc
 
 #define HWRNG_MAX_TRIES			100
@@ -140,8 +137,8 @@ static int exynos_trng_do_read_smc(struct hwrng *rng, void *data, size_t max,
 }
 
 /*
- * Exynos9810 Secure World owns the RNG clocks and hardware session.
- * A session is opened and closed for each read.
+ * Exynos9810 Secure World owns the RNG clocks. Sessions are normally opened
+ * and closed per read; retain session state if firmware asks to retry EXIT.
  */
 static int exynos9810_trng_smc_call(struct exynos_trng_dev *trng,
 				    unsigned long operation,
