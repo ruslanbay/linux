@@ -6,7 +6,6 @@ config DRM_S9P_DECON
 	select DRM_KMS_HELPER
 	select DRM_MIPI_DSI
 	select DRM_CLIENT_SELECTION
-	default y if ARCH_EXYNOS
 	help
 	  Takes over the DECON0 scanout Samsung's bootloader leaves running
 	  behind DSIM0 with the panel fully configured. Dumb buffers are
