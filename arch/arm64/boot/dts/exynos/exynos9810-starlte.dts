@@ -10,6 +10,7 @@
 #include "exynos9810.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
 #include <dt-bindings/soc/samsung,exynos-usi.h>
 #include <dt-bindings/sound/madera.h>
 #include <dt-bindings/thermal/thermal.h>
@@ -1077,6 +1078,35 @@
 			#interrupt-cells = <1>;
 			pinctrl-0 = <&pmic_int>;
 			pinctrl-names = "default";
+
+
+			/*
+			 * MAX77705 RGB status LED. Keep the primary colours as
+			 * separate LED class devices for independent control.
+			 */
+			leds {
+				compatible = "maxim,max77705-rgb";
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@1 {
+					reg = <1>;
+					color = <LED_COLOR_ID_RED>;
+					function = LED_FUNCTION_STATUS;
+				};
+
+				led@2 {
+					reg = <2>;
+					color = <LED_COLOR_ID_GREEN>;
+					function = LED_FUNCTION_STATUS;
+				};
+
+				led@3 {
+					reg = <3>;
+					color = <LED_COLOR_ID_BLUE>;
+					function = LED_FUNCTION_STATUS;
+				};
+			};
 
 			/*
 			 * The linear vibrator, driven at PWM / 128 (MCONFIG 0x82 at
