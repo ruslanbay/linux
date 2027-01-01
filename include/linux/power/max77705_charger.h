@@ -236,9 +236,8 @@ struct max77705_charger_data {
 	struct delayed_work	temp_work;	/* the hot-battery charge stop */
 	bool			bat_hot;	/* charging stopped for the heat */
 	bool			bat_cold;	/* charging stopped for the cold */
-	/* Serializes thermal/userspace charge policy and MODE's charger bit. */
 	struct mutex		chg_lock;
-	bool			inhibited;	/* userspace charge_behaviour request */
+	bool			inhibited;
 	int			zone_misses;	/* looks without the battery zone */
 	bool			unbinding;	/* no more temperature checks */
 	bool			initialized;	/* properties are safe to query */
@@ -247,6 +246,8 @@ struct max77705_charger_data {
 	/* AICL; the lock covers CHGIN_LIM and this state */
 	struct mutex		aicl_lock;
 	struct delayed_work	aicl_work;
+	int			chgin_irq;
+	int			wcin_irq;
 	int			aicl_irq;
 	bool			aicl_irq_off;	/* masked at the floor */
 	bool			aicl_stepping;	/* stepping down now */
