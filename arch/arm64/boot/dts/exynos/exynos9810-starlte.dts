@@ -1079,7 +1079,6 @@
 			pinctrl-0 = <&pmic_int>;
 			pinctrl-names = "default";
 
-
 			/*
 			 * MAX77705 RGB status LED. Keep the primary colours as
 			 * separate LED class devices for independent control.
