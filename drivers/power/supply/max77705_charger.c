@@ -212,7 +212,8 @@ static irqreturn_t max77705_chgin_irq(int irq, void *irq_drv_data)
 {
 	struct max77705_charger_data *chg = irq_drv_data;
 
-	queue_work(chg->wqueue, &chg->chgin_work);
+	if (!READ_ONCE(chg->unbinding))
+		queue_work(chg->wqueue, &chg->chgin_work);
 
 	return IRQ_HANDLED;
 }
@@ -220,6 +221,9 @@ static irqreturn_t max77705_chgin_irq(int irq, void *irq_drv_data)
 static irqreturn_t max77705_wcin_irq(int irq, void *irq_drv_data)
 {
 	struct max77705_charger_data *chg = irq_drv_data;
+
+	if (READ_ONCE(chg->unbinding))
+		return IRQ_HANDLED;
 
 	mod_delayed_work(chg->wqueue, &chg->wcin_work, 0);
 	mod_delayed_work(chg->wqueue, &chg->temp_work, 0);
@@ -309,6 +313,7 @@ static void max77705_charger_stop(void *data)
 	int ret;
 
 	WRITE_ONCE(chg->unbinding, true);
+	cancel_work_sync(&chg->chgin_work);
 	cancel_delayed_work_sync(&chg->temp_work);
 	cancel_delayed_work_sync(&chg->wcin_work);
 
@@ -893,6 +898,9 @@ static void max77705_chgin_isr_work(struct work_struct *work)
 {
 	struct max77705_charger_data *chg =
 		container_of(work, struct max77705_charger_data, chgin_work);
+
+	if (READ_ONCE(chg->unbinding))
+		return;
 
 	max77705_chgin_check(chg);
 	mod_delayed_work(chg->wqueue, &chg->temp_work, 0);
