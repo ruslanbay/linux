@@ -81,6 +81,10 @@ static int max77705_led_brightness_set(struct regmap *regmap, struct mc_subled *
 {
 	int ret;
 
+	if (!regmap || !subled || num_colors <= 0 ||
+	    num_colors >= MAX77705_LED_NUM_LEDS)
+		return -EINVAL;
+
 	for (int i = 0; i < num_colors; i++) {
 		unsigned int channel, brightness;
 
@@ -96,7 +100,7 @@ static int max77705_led_brightness_set(struct regmap *regmap, struct mc_subled *
 			/* Set current */
 			ret = regmap_write(regmap, MAX77705_LED_REG_BRIGHTNESS(channel),
 					brightness);
-			if (ret < 0)
+			if (ret)
 				return ret;
 
 			ret = regmap_update_bits(regmap,
@@ -104,9 +108,12 @@ static int max77705_led_brightness_set(struct regmap *regmap, struct mc_subled *
 					LED_ON << MAX77705_LED_EN_SHIFT(channel),
 					MAX77705_LED_EN_MASK << MAX77705_LED_EN_SHIFT(channel));
 		}
+
+		if (ret)
+			return ret;
 	}
 
-	return ret;
+	return 0;
 }
 
 static int max77705_led_brightness_set_single(struct led_classdev *cdev,
@@ -156,7 +163,7 @@ static int max77705_parse_subled(struct device *dev, struct fwnode_handle *np,
 static int max77705_add_led(struct device *dev, struct regmap *regmap, struct fwnode_handle *np)
 {
 	int ret, i = 0;
-	unsigned int color, reg;
+	unsigned int color = LED_COLOR_ID_GREEN, reg;
 	struct max77705_led *led;
 	struct led_classdev *cdev;
 	struct mc_subled *info;
@@ -177,6 +184,10 @@ static int max77705_add_led(struct device *dev, struct regmap *regmap, struct fw
 	if (color == LED_COLOR_ID_RGB) {
 		int num_channels = of_get_available_child_count(to_of_node(np));
 
+		if (!num_channels || num_channels >= MAX77705_LED_NUM_LEDS)
+			return dev_err_probe(dev, -EINVAL,
+					     "invalid number of RGB channels\n");
+
 		ret = fwnode_property_read_u32(np, "reg", &reg);
 		if (ret || reg >= MAX77705_LED_NUM_LEDS)
 			return -EINVAL;
@@ -190,7 +201,7 @@ static int max77705_add_led(struct device *dev, struct regmap *regmap, struct fw
 		cdev->brightness_set_blocking = max77705_led_brightness_set_multi;
 		cdev->blink_set = max77705_rgb_blink;
 
-		fwnode_for_each_child_node_scoped(np, child) {
+		fwnode_for_each_available_child_node_scoped(np, child) {
 			ret = max77705_parse_subled(dev, child, &info[i]);
 			if (ret < 0)
 				return ret;
@@ -215,7 +226,9 @@ static int max77705_add_led(struct device *dev, struct regmap *regmap, struct fw
 		if (!info)
 			return -ENOMEM;
 
-		max77705_parse_subled(dev, np, info);
+		ret = max77705_parse_subled(dev, np, info);
+		if (ret)
+			return ret;
 
 		led->subled_info = info;
 		led->cdev.brightness_set_blocking = max77705_led_brightness_set_single;
