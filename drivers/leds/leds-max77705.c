@@ -163,7 +163,7 @@ static int max77705_parse_subled(struct device *dev, struct fwnode_handle *np,
 static int max77705_add_led(struct device *dev, struct regmap *regmap, struct fwnode_handle *np)
 {
 	int ret, i = 0;
-	unsigned int color, reg;
+	unsigned int color = LED_COLOR_ID_GREEN, reg;
 	struct max77705_led *led;
 	struct led_classdev *cdev;
 	struct mc_subled *info;
@@ -201,7 +201,7 @@ static int max77705_add_led(struct device *dev, struct regmap *regmap, struct fw
 		cdev->brightness_set_blocking = max77705_led_brightness_set_multi;
 		cdev->blink_set = max77705_rgb_blink;
 
-		fwnode_for_each_child_node_scoped(np, child) {
+		fwnode_for_each_available_child_node_scoped(np, child) {
 			ret = max77705_parse_subled(dev, child, &info[i]);
 			if (ret < 0)
 				return ret;
