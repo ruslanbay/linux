@@ -46,6 +46,7 @@ static const struct regmap_config max77705_chg_regmap_config = {
 };
 
 static enum power_supply_property max77705_charger_props[] = {
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_STATUS,
@@ -211,7 +212,8 @@ static irqreturn_t max77705_chgin_irq(int irq, void *irq_drv_data)
 {
 	struct max77705_charger_data *chg = irq_drv_data;
 
-	queue_work(chg->wqueue, &chg->chgin_work);
+	if (!READ_ONCE(chg->unbinding))
+		queue_work(chg->wqueue, &chg->chgin_work);
 
 	return IRQ_HANDLED;
 }
@@ -219,6 +221,9 @@ static irqreturn_t max77705_chgin_irq(int irq, void *irq_drv_data)
 static irqreturn_t max77705_wcin_irq(int irq, void *irq_drv_data)
 {
 	struct max77705_charger_data *chg = irq_drv_data;
+
+	if (READ_ONCE(chg->unbinding))
+		return IRQ_HANDLED;
 
 	mod_delayed_work(chg->wqueue, &chg->wcin_work, 0);
 	mod_delayed_work(chg->wqueue, &chg->temp_work, 0);
@@ -259,19 +264,52 @@ static int max77705_charger_enable(struct max77705_charger_data *chg)
 
 static int max77705_charger_disable(struct max77705_charger_data *chg)
 {
-	return regmap_field_write(chg->rfield[MAX77705_CHG_EN], MAX77705_CHG_DISABLE);
+	int mode_ret, chg_en_ret;
+
+	mode_ret = regmap_field_update_bits(chg->rfield[MAX77705_MODE],
+					    MAX77705_CHG_MASK, 0);
+	chg_en_ret = regmap_field_write(chg->rfield[MAX77705_CHG_EN],
+					MAX77705_CHG_DISABLE);
+
+	if (mode_ret)
+		dev_err(chg->dev, "unable to stop charger through MODE: %d\n",
+			mode_ret);
+	if (chg_en_ret)
+		dev_err(chg->dev, "unable to clear CHG_EN: %d\n", chg_en_ret);
+
+	return mode_ret ? mode_ret : chg_en_ret;
 }
 
-/* unbind: no temperature check may enable the charger after this */
+static int max77705_update_charging_locked(struct max77705_charger_data *chg)
+{
+	bool on = !chg->bat_hot && !chg->bat_cold && !chg->inhibited;
+	int ret;
+
+	lockdep_assert_held(&chg->chg_lock);
+
+	ret = regmap_field_update_bits(chg->rfield[MAX77705_MODE],
+				       MAX77705_CHG_MASK,
+				       on ? MAX77705_CHG_MASK : 0);
+	if (ret)
+		dev_err(chg->dev, "unable to %s charging: %d\n",
+			on ? "allow" : "stop", ret);
+
+	return ret;
+}
+
 static void max77705_charger_stop(void *data)
 {
 	struct max77705_charger_data *chg = data;
 	int ret;
 
 	WRITE_ONCE(chg->unbinding, true);
+	cancel_work_sync(&chg->chgin_work);
 	cancel_delayed_work_sync(&chg->temp_work);
 	cancel_delayed_work_sync(&chg->wcin_work);
+
+	mutex_lock(&chg->chg_lock);
 	ret = max77705_charger_disable(chg);
+	mutex_unlock(&chg->chg_lock);
 	if (ret)
 		dev_err(chg->dev, "unable to disable charger during unbind: %d\n", ret);
 }
@@ -327,13 +365,13 @@ static int max77705_check_battery(struct max77705_charger_data *chg, int *val)
 static int max77705_get_charge_type(struct max77705_charger_data *chg, int *val)
 {
 	struct regmap *regmap = chg->regmap;
-	unsigned int reg_data, chg_en;
+	unsigned int reg_data, mode;
 	int ret;
 
-	ret = regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
+	ret = regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
 	if (ret)
 		return ret;
-	if (!chg_en) {
+	if (!(mode & MAX77705_CHG_MASK)) {
 		*val = POWER_SUPPLY_CHARGE_TYPE_NONE;
 		return 0;
 	}
@@ -348,24 +386,25 @@ static int max77705_get_charge_type(struct max77705_charger_data *chg, int *val)
 	case MAX77705_CHARGER_CONSTANT_CURRENT:
 	case MAX77705_CHARGER_CONSTANT_VOLTAGE:
 		*val = POWER_SUPPLY_CHARGE_TYPE_FAST;
-		return 0;
+		break;
 	default:
 		*val = POWER_SUPPLY_CHARGE_TYPE_NONE;
-		return 0;
+		break;
 	}
+
+	return 0;
 }
 
 static int max77705_get_status(struct max77705_charger_data *chg, int *val)
 {
 	struct regmap *regmap = chg->regmap;
-	unsigned int reg_data, chg_en;
+	unsigned int reg_data, mode;
 	int ret;
 
-	ret = regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
+	ret = regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
 	if (ret)
 		return ret;
-	if (!chg_en) {
-		/* stopped (a hot battery): "not charging" only with an input */
+	if (!(mode & MAX77705_CHG_MASK)) {
 		ret = regmap_read(regmap, MAX77705_CHG_REG_INT_OK, &reg_data);
 		if (ret)
 			return ret;
@@ -384,27 +423,28 @@ static int max77705_get_status(struct max77705_charger_data *chg, int *val)
 	case MAX77705_CHARGER_CONSTANT_CURRENT:
 	case MAX77705_CHARGER_CONSTANT_VOLTAGE:
 		*val = POWER_SUPPLY_STATUS_CHARGING;
-		return 0;
+		break;
 	case MAX77705_CHARGER_END_OF_CHARGE:
 	case MAX77705_CHARGER_DONE:
 		*val = POWER_SUPPLY_STATUS_FULL;
-		return 0;
-	/* those values hard coded as in vendor kernel, because of */
-	/* failure to determine it's actual meaning. */
+		break;
+	/* Those values are hard coded as in the vendor kernel. */
 	case 0x05:
 	case 0x06:
 	case 0x07:
 		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
-		return 0;
+		break;
 	case 0x08:
 	case 0xA:
 	case 0xB:
 		*val = POWER_SUPPLY_STATUS_DISCHARGING;
-		return 0;
+		break;
 	default:
 		*val = POWER_SUPPLY_STATUS_UNKNOWN;
-		return 0;
+		break;
 	}
+
+	return 0;
 }
 
 static int max77705_get_vbus_state(struct regmap *regmap, int *value)
@@ -485,13 +525,19 @@ static int max77705_get_battery_health(struct max77705_charger_data *chg,
 static int max77705_get_health(struct max77705_charger_data *chg, int *val)
 {
 	struct regmap *regmap = chg->regmap;
+	bool bat_hot, bat_cold;
 	int ret, is_online = 0;
 
-	if (chg->bat_hot) {
+	mutex_lock(&chg->chg_lock);
+	bat_hot = chg->bat_hot;
+	bat_cold = chg->bat_cold;
+	mutex_unlock(&chg->chg_lock);
+
+	if (bat_hot) {
 		*val = POWER_SUPPLY_HEALTH_OVERHEAT;
 		return 0;
 	}
-	if (chg->bat_cold) {
+	if (bat_cold) {
 		*val = POWER_SUPPLY_HEALTH_COLD;
 		return 0;
 	}
@@ -572,6 +618,54 @@ static int max77705_get_float_voltage(struct max77705_charger_data *chg,
 	return 0;
 }
 
+static int max77705_get_charge_behaviour(struct max77705_charger_data *chg,
+					 int *val)
+{
+	unsigned int mode;
+	int ret;
+
+	mutex_lock(&chg->chg_lock);
+	ret = regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
+	if (!ret) {
+		*val = chg->inhibited && !(mode & MAX77705_CHG_MASK) ?
+		       POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
+		       POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+	}
+	mutex_unlock(&chg->chg_lock);
+
+	return ret;
+}
+
+static int max77705_set_charge_behaviour(struct max77705_charger_data *chg,
+					 int val)
+{
+	bool old_inhibited;
+	int ret;
+
+	if (val != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+	    val != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+		return -EINVAL;
+
+	mutex_lock(&chg->chg_lock);
+	if (READ_ONCE(chg->unbinding)) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	old_inhibited = chg->inhibited;
+	chg->inhibited = val == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+	ret = max77705_update_charging_locked(chg);
+	if (ret)
+		chg->inhibited = old_inhibited;
+out:
+	mutex_unlock(&chg->chg_lock);
+
+	if (!ret)
+		power_supply_changed(chg->psy_chg);
+
+	return ret;
+}
+
 static int max77705_chg_get_property(struct power_supply *psy,
 					enum power_supply_property psp,
 					union power_supply_propval *val)
@@ -602,6 +696,8 @@ static int max77705_chg_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
 		val->intval = chg->bat_info->voltage_max_design_uv;
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		return max77705_get_charge_behaviour(chg, &val->intval);
 	case POWER_SUPPLY_PROP_MODEL_NAME:
 		val->strval = max77705_charger_model;
 		break;
@@ -669,6 +765,9 @@ static int max77705_set_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		err = max77705_set_input_current(chg, val->intval);
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		err = max77705_set_charge_behaviour(chg, val->intval);
+		break;
 	default:
 		err = -EINVAL;
 	}
@@ -682,6 +781,7 @@ static int max77705_property_is_writeable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return true;
 	default:
 		return false;
@@ -736,6 +836,8 @@ static const struct power_supply_desc max77705_wcin_psy_desc = {
 static const struct power_supply_desc max77705_charger_psy_desc = {
 	.name = "max77705-charger",
 	.type = POWER_SUPPLY_TYPE_USB,
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
 	.properties = max77705_charger_props,
 	.property_is_writeable = max77705_property_is_writeable,
 	.num_properties = ARRAY_SIZE(max77705_charger_props),
@@ -777,6 +879,9 @@ static void max77705_chgin_isr_work(struct work_struct *work)
 	struct max77705_charger_data *chg =
 		container_of(work, struct max77705_charger_data, chgin_work);
 
+	if (READ_ONCE(chg->unbinding))
+		return;
+
 	max77705_chgin_check(chg);
 	mod_delayed_work(chg->wqueue, &chg->temp_work, 0);
 	/* an input that comes back gets its limit fitted again */
@@ -802,9 +907,10 @@ static int max77705_battery_mc(int *mc)
  * battery,temp_high_recovery_normal). A board may stop sooner, with its own
  * <stop resume> in maxim,battery-hot-stop-millicelsius (never above 50.0 C),
  * and stop in the cold as well with maxim,battery-cold-stop-millicelsius:
- * at or below its first value, again from its second. Charging stops through
- * CHG_EN only: the input keeps running the phone. Looked at every 10 s while
- * an input is online; the input interrupts start it again. A board without
+ * at or below its first value, again from its second. Charging stops by
+ * clearing MODE's charger bit, leaving the buck enabled to run the phone
+ * from the input. Looked at every 10 s while an input is online; the input
+ * interrupts start the temperature check again. A board without
  * the zone gets no stop, and one warning.
  */
 static void max77705_temp_work(struct work_struct *work)
@@ -813,8 +919,8 @@ static void max77705_temp_work(struct work_struct *work)
 		container_of(to_delayed_work(work), struct max77705_charger_data, temp_work);
 	int stop_mc = MAX77705_BAT_STOP_MC, resume_mc = MAX77705_BAT_RESUME_MC;
 	int cold_mc = INT_MIN, warm_mc = INT_MIN;
-	bool was_stopped = chg->bat_hot || chg->bat_cold;
-	bool want_hot, want_cold, will_stop;
+	bool old_hot, old_cold, want_hot, want_cold;
+	bool was_stopped, will_stop, flags_changed, old_on, new_on;
 	unsigned int ok;
 	u32 t[2];
 	int mc, ret;
@@ -829,6 +935,12 @@ static void max77705_temp_work(struct work_struct *work)
 	}
 	if (!(ok & (MAX77705_CHGIN_OK | MAX77705_WCIN_OK)))
 		return;
+
+	mutex_lock(&chg->chg_lock);
+	ret = max77705_update_charging_locked(chg);
+	mutex_unlock(&chg->chg_lock);
+	if (ret)
+		goto requeue;
 
 	if (!device_property_read_u32_array(chg->dev, "maxim,battery-hot-stop-millicelsius",
 					    t, 2) && t[1] < t[0]) {
@@ -854,20 +966,37 @@ static void max77705_temp_work(struct work_struct *work)
 		goto requeue;
 	}
 
-	want_hot = chg->bat_hot ? mc > resume_mc : mc >= stop_mc;
-	want_cold = cold_mc != INT_MIN &&
-		    (chg->bat_cold ? mc < warm_mc : mc <= cold_mc);
-	will_stop = want_hot || want_cold;
+	mutex_lock(&chg->chg_lock);
+	if (READ_ONCE(chg->unbinding)) {
+		mutex_unlock(&chg->chg_lock);
+		return;
+	}
 
-	if (was_stopped != will_stop) {
-		ret = will_stop ? max77705_charger_disable(chg) :
-				  max77705_charger_enable(chg);
+	old_hot = chg->bat_hot;
+	old_cold = chg->bat_cold;
+	was_stopped = old_hot || old_cold;
+	want_hot = old_hot ? mc > resume_mc : mc >= stop_mc;
+	want_cold = cold_mc != INT_MIN &&
+		    (old_cold ? mc < warm_mc : mc <= cold_mc);
+	will_stop = want_hot || want_cold;
+	flags_changed = old_hot != want_hot || old_cold != want_cold;
+	old_on = !old_hot && !old_cold && !chg->inhibited;
+	new_on = !want_hot && !want_cold && !chg->inhibited;
+
+	chg->bat_hot = want_hot;
+	chg->bat_cold = want_cold;
+	if (old_on != new_on) {
+		ret = max77705_update_charging_locked(chg);
 		if (ret) {
-			dev_err_ratelimited(chg->dev, "temperature policy: failed to %s charging: %d\n",
-					    will_stop ? "stop" : "resume", ret);
+			chg->bat_hot = old_hot;
+			chg->bat_cold = old_cold;
+			mutex_unlock(&chg->chg_lock);
 			goto requeue;
 		}
+	}
+	mutex_unlock(&chg->chg_lock);
 
+	if (was_stopped != will_stop) {
 		if (will_stop) {
 			int release_mc = want_hot ? resume_mc : warm_mc;
 
@@ -878,24 +1007,16 @@ static void max77705_temp_work(struct work_struct *work)
 			dev_info(chg->dev, "battery back at %d.%d degC: charging again\n",
 				 mc / 1000, abs(mc % 1000) / 100);
 		}
-		power_supply_changed(chg->psy_chg);
 	}
-
-	/* Commit the software state only after the hardware transition works. */
-	chg->bat_hot = want_hot;
-	chg->bat_cold = want_cold;
+	if (flags_changed)
+		power_supply_changed(chg->psy_chg);
 
 requeue:
 	if (!READ_ONCE(chg->unbinding))
 		queue_delayed_work(chg->wqueue, &chg->temp_work,
 				   msecs_to_jiffies(MAX77705_BAT_POLL_MS));
 }
-/*
- * Where the wireless input is held down and let go, on the battery: the
- * board's maxim,wcin-derate-millicelsius = <hot cool>, else the S20 FE's
- * stock 41.0 / 38.0 C. Read each time, so that a DT overlay applied after
- * probe counts too.
- */
+
 static void max77705_wcin_derate_temps(struct max77705_charger_data *chg,
 				       int *hot_mc, int *cool_mc)
 {
@@ -1213,6 +1334,10 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 		return -ENOMEM;
 
 	ret = devm_mutex_init(dev, &chg->aicl_lock);
+	if (ret)
+		return ret;
+
+	ret = devm_mutex_init(dev, &chg->chg_lock);
 	if (ret)
 		return ret;
 
