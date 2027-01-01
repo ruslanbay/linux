@@ -18,7 +18,6 @@ config ARM_ALLWINNER_SUN50I_CPUFREQ_NVMEM
 config ARM_AIROHA_SOC_CPUFREQ
 	tristate "Airoha EN7581 SoC CPUFreq support"
 	depends on ARCH_AIROHA || COMPILE_TEST
-	depends on OF
 	select PM_OPP
 	default ARCH_AIROHA
 	help
@@ -51,8 +50,6 @@ config ARM_ARMADA_8K_CPUFREQ
 	  Armada8K device has the AP806 which supports scaling
 	  to any full integer divider.
 
-	  If in doubt, say N.
-
 config ARM_SCPI_CPUFREQ
 	tristate "SCPI based CPUfreq driver"
 	depends on ARM_SCPI_PROTOCOL && COMMON_CLK_SCPI
@@ -69,7 +66,7 @@ config ARM_VEXPRESS_SPC_CPUFREQ
 	depends on ARCH_VEXPRESS_SPC || COMPILE_TEST
 	select PM_OPP
 	help
-	  This add the CPUfreq driver support for Versatile Express
+	  This add the CPUfreq driver support for ARM Versatile Express
 	  big.LITTLE platforms using SPC for power management.
 
 config ARM_BRCMSTB_AVS_CPUFREQ
@@ -108,7 +105,6 @@ config ARM_IMX6Q_CPUFREQ
 config ARM_EXYNOS9810_CPUFREQ
 	tristate "Exynos 9810 CPU clusters"
 	depends on ARCH_EXYNOS && ARM64 && S9P_ACPM
-	default ARCH_EXYNOS
 	help
 	  Frequency scaling for the Exynos 9810's A55 and M3 clusters: the
 	  cluster PLL relocked with the vendor's table entries and the
@@ -229,7 +225,7 @@ config ARM_STI_CPUFREQ
 	  This driver uses the generic OPP framework to match the running
 	  platform with a predefined set of suitable values.  If not provided
 	  we will fall-back so safe-values contained in Device Tree.  Enable
-	  this config option if you wish to add CPUFreq support for STi based
+	  this config option if you wish to add CPUfreq support for STi based
 	  SoCs.
 
 config ARM_TEGRA20_CPUFREQ
@@ -250,7 +246,7 @@ config ARM_TEGRA124_CPUFREQ
 
 config ARM_TEGRA186_CPUFREQ
 	tristate "Tegra186 CPUFreq support"
-	depends on ARCH_TEGRA || COMPILE_TEST
+	depends on ARCH_TEGRA_194_SOC || ARCH_TEGRA_234_SOC
 	depends on TEGRA_BPMP
 	help
 	  This adds the CPUFreq driver support for Tegra186 SOCs.
