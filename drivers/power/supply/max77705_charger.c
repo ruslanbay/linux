@@ -262,11 +262,6 @@ static int max77705_charger_enable(struct max77705_charger_data *chg)
 	return rv;
 }
 
-/*
- * A final, unconditional stop for driver removal. Keep the buck enabled so
- * that the phone can continue running from the input; clear CHG_EN as well.
- * The caller serializes this with the charging policy using chg_lock.
- */
 static int max77705_charger_disable(struct max77705_charger_data *chg)
 {
 	int mode_ret, chg_en_ret;
@@ -277,18 +272,14 @@ static int max77705_charger_disable(struct max77705_charger_data *chg)
 					MAX77705_CHG_DISABLE);
 
 	if (mode_ret)
-		dev_err(chg->dev, "unable to stop charger through MODE: %d\n",
+		dev_err(chg->dev, "unable to stop charger through MODE: %d\\n",
 			mode_ret);
 	if (chg_en_ret)
-		dev_err(chg->dev, "unable to clear CHG_EN: %d\n", chg_en_ret);
+		dev_err(chg->dev, "unable to clear CHG_EN: %d\\n", chg_en_ret);
 
 	return mode_ret ? mode_ret : chg_en_ret;
 }
 
-/*
- * chg_lock must be held. MODE bit 0 controls the charger alone; preserve
- * the buck and boost bits so the system can remain powered from the input.
- */
 static int max77705_update_charging_locked(struct max77705_charger_data *chg)
 {
 	bool on = !chg->bat_hot && !chg->bat_cold && !chg->inhibited;
@@ -300,19 +291,20 @@ static int max77705_update_charging_locked(struct max77705_charger_data *chg)
 				       MAX77705_CHG_MASK,
 				       on ? MAX77705_CHG_MASK : 0);
 	if (ret)
-		dev_err(chg->dev, "unable to %s charging: %d\n",
+		dev_err(chg->dev, "unable to %s charging: %d\\n",
 			on ? "allow" : "stop", ret);
 
 	return ret;
 }
 
-/* unbind: no temperature check or userspace request may re-enable charging */
 static void max77705_charger_stop(void *data)
 {
 	struct max77705_charger_data *chg = data;
 	int ret;
 
 	WRITE_ONCE(chg->unbinding, true);
+	disable_irq(chg->chgin_irq);
+	disable_irq(chg->wcin_irq);
 	cancel_work_sync(&chg->chgin_work);
 	cancel_delayed_work_sync(&chg->temp_work);
 	cancel_delayed_work_sync(&chg->wcin_work);
@@ -321,7 +313,7 @@ static void max77705_charger_stop(void *data)
 	ret = max77705_charger_disable(chg);
 	mutex_unlock(&chg->chg_lock);
 	if (ret)
-		dev_err(chg->dev, "unable to disable charger during unbind: %d\n", ret);
+		dev_err(chg->dev, "unable to disable charger during unbind: %d\\n", ret);
 }
 
 static int max77705_get_online(struct regmap *regmap, int *val)
@@ -418,7 +410,6 @@ static int max77705_get_status(struct max77705_charger_data *chg, int *val)
 	if (ret)
 		goto out;
 	if (!(mode & MAX77705_CHG_MASK)) {
-		/* The buck remains on; report an online input as not charging. */
 		ret = regmap_read(regmap, MAX77705_CHG_REG_INT_OK, &reg_data);
 		if (ret)
 			goto out;
@@ -633,11 +624,6 @@ static int max77705_get_float_voltage(struct max77705_charger_data *chg,
 	return 0;
 }
 
-/*
- * Report userspace's request only while the hardware still enforces it.
- * If MODE was reset and charging resumed, report "auto" so userspace can
- * notice that inhibit-charge is no longer effective.
- */
 static int max77705_get_charge_behaviour(struct max77705_charger_data *chg,
 					 int *val)
 {
@@ -998,10 +984,9 @@ static void max77705_temp_work(struct work_struct *work)
 	old_on = !old_hot && !old_cold && !chg->inhibited;
 	new_on = !want_hot && !want_cold && !chg->inhibited;
 
+	chg->bat_hot = want_hot;
+	chg->bat_cold = want_cold;
 	if (old_on != new_on) {
-		/* Commit only if the matching hardware transition succeeds. */
-		chg->bat_hot = want_hot;
-		chg->bat_cold = want_cold;
 		ret = max77705_update_charging_locked(chg);
 		if (ret) {
 			chg->bat_hot = old_hot;
@@ -1009,10 +994,6 @@ static void max77705_temp_work(struct work_struct *work)
 			mutex_unlock(&chg->chg_lock);
 			goto requeue;
 		}
-	} else {
-		/* Another policy (userspace inhibit) may already hold it stopped. */
-		chg->bat_hot = want_hot;
-		chg->bat_cold = want_cold;
 	}
 	mutex_unlock(&chg->chg_lock);
 
@@ -1406,7 +1387,11 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	/* before its interrupt: from here on only the interrupt work looks */
 	max77705_chgin_check(chg);
 
-	ret = devm_request_threaded_irq(dev, regmap_irq_get_virq(irq_data, MAX77705_CHGIN_I),
+	chg->chgin_irq = regmap_irq_get_virq(irq_data, MAX77705_CHGIN_I);
+	if (chg->chgin_irq < 0)
+		return chg->chgin_irq;
+
+	ret = devm_request_threaded_irq(dev, chg->chgin_irq,
 					NULL, max77705_chgin_irq,
 					IRQF_TRIGGER_NONE,
 					"chgin-irq", chg);
@@ -1422,7 +1407,11 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	if (ret)
 		return ret;
 
-	ret = devm_request_threaded_irq(dev, regmap_irq_get_virq(irq_data, MAX77705_WCIN_I),
+	chg->wcin_irq = regmap_irq_get_virq(irq_data, MAX77705_WCIN_I);
+	if (chg->wcin_irq < 0)
+		return chg->wcin_irq;
+
+	ret = devm_request_threaded_irq(dev, chg->wcin_irq,
 					NULL, max77705_wcin_irq,
 					IRQF_TRIGGER_NONE,
 					"wcin-irq", chg);
