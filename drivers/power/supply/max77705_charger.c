@@ -303,6 +303,7 @@ static void max77705_charger_stop(void *data)
 	int ret;
 
 	WRITE_ONCE(chg->unbinding, true);
+	cancel_work_sync(&chg->chgin_work);
 	cancel_delayed_work_sync(&chg->temp_work);
 	cancel_delayed_work_sync(&chg->wcin_work);
 
@@ -919,7 +920,7 @@ static void max77705_temp_work(struct work_struct *work)
 	int stop_mc = MAX77705_BAT_STOP_MC, resume_mc = MAX77705_BAT_RESUME_MC;
 	int cold_mc = INT_MIN, warm_mc = INT_MIN;
 	bool old_hot, old_cold, want_hot, want_cold;
-	bool was_stopped, will_stop, flags_changed;
+	bool was_stopped, will_stop, flags_changed, old_on, new_on;
 	unsigned int ok;
 	u32 t[2];
 	int mc, ret;
@@ -973,10 +974,12 @@ static void max77705_temp_work(struct work_struct *work)
 		    (old_cold ? mc < warm_mc : mc <= cold_mc);
 	will_stop = want_hot || want_cold;
 	flags_changed = old_hot != want_hot || old_cold != want_cold;
+	old_on = !old_hot && !old_cold && !chg->inhibited;
+	new_on = !want_hot && !want_cold && !chg->inhibited;
 
 	chg->bat_hot = want_hot;
 	chg->bat_cold = want_cold;
-	if (flags_changed) {
+	if (old_on != new_on) {
 		ret = max77705_update_charging_locked(chg);
 		if (ret) {
 			chg->bat_hot = old_hot;
