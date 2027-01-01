@@ -936,6 +936,12 @@ static void max77705_temp_work(struct work_struct *work)
 	if (!(ok & (MAX77705_CHGIN_OK | MAX77705_WCIN_OK)))
 		return;
 
+	mutex_lock(&chg->chg_lock);
+	ret = max77705_update_charging_locked(chg);
+	mutex_unlock(&chg->chg_lock);
+	if (ret)
+		goto requeue;
+
 	if (!device_property_read_u32_array(chg->dev, "maxim,battery-hot-stop-millicelsius",
 					    t, 2) && t[1] < t[0]) {
 		stop_mc = min_t(int, t[0], MAX77705_BAT_STOP_MC);
