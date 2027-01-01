@@ -149,7 +149,7 @@ static int exynos9810_trng_smc_call(struct exynos_trng_dev *trng,
 			return 0;
 
 		if (res->a0 != HWRNG_RET_RETRY_ERROR) {
-			if ((long)res->a0 == -1)
+			if ((s32)res->a0 == SMCCC_RET_NOT_SUPPORTED)
 				dev_err_ratelimited(trng->dev,
 					    "Secure World RNG SMC is not supported; check that LDFW is loaded\n");
 			else
