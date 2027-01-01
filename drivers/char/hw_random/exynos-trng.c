@@ -205,10 +205,11 @@ static int exynos9810_trng_read(struct hwrng *rng, void *data, size_t max,
 	}
 
 	/*
-	 * Once INIT succeeds, always close the session. For nonblocking reads,
-	 * EXIT is attempted without waiting, preserving the HWRNG wait contract.
+	 * Once INIT succeeds, session cleanup is mandatory. Retry EXIT even for
+	 * nonblocking reads: leaving the firmware session open would interfere
+	 * with later requests. Data acquisition itself still respects @wait.
 	 */
-	exit_ret = exynos9810_trng_smc_call(trng, HWRNG_EXIT, &res, wait);
+	exit_ret = exynos9810_trng_smc_call(trng, HWRNG_EXIT, &res, true);
 	memzero_explicit(&res, sizeof(res));
 	if (exit_ret) {
 		dev_err(trng->dev, "failed to close Secure World RNG session: %d\n",
@@ -291,7 +292,9 @@ static int exynos_trng_probe(struct platform_device *pdev)
 
 	trng->flags = (unsigned long)device_get_match_data(&pdev->dev);
 
-	trng->rng.name = devm_kstrdup(&pdev->dev, dev_name(&pdev->dev),
+	trng->rng.name = devm_kstrdup(&pdev->dev,
+				      (trng->flags & EXYNOS9810_SMC) ?
+				      "exynos9810-trng" : dev_name(&pdev->dev),
 				      GFP_KERNEL);
 	if (!trng->rng.name)
 		return ret;
