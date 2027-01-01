@@ -82,6 +82,7 @@ struct exynos_trng_dev {
 	struct hwrng	rng;
 	struct mutex	session_lock;
 	bool		session_open;
+	bool		session_close_pending;
 	unsigned long	flags;
 };
 
@@ -138,7 +139,7 @@ static int exynos_trng_do_read_smc(struct hwrng *rng, void *data, size_t max,
 
 /*
  * Exynos9810 Secure World owns the RNG clocks. Sessions are normally opened
- * and closed per read; retain session state if firmware asks to retry EXIT.
+ * and closed per read; failed EXIT calls must be retried before reusing one.
  */
 static int exynos9810_trng_smc_call(struct exynos_trng_dev *trng,
 				    unsigned long operation,
@@ -189,22 +190,27 @@ static int exynos9810_trng_smc_call(struct exynos_trng_dev *trng,
 }
 
 /*
- * Called with session_lock held. Keep session_open set if firmware refuses
- * to close the session so the next read can continue it rather than issuing
- * another INIT against an already-open firmware session.
+ * Called with session_lock held. If firmware refuses EXIT, remember that
+ * closure is pending and retry EXIT before requesting more random data.
  */
 static int exynos9810_trng_close(struct exynos_trng_dev *trng, bool wait)
 {
 	struct arm_smccc_res res;
 	int ret;
 
-	if (!trng->session_open)
+	if (!trng->session_open) {
+		trng->session_close_pending = false;
 		return 0;
+	}
 
 	ret = exynos9810_trng_smc_call(trng, HWRNG_EXIT, &res, wait);
 	memzero_explicit(&res, sizeof(res));
-	if (!ret)
+	if (!ret) {
 		trng->session_open = false;
+		trng->session_close_pending = false;
+	} else {
+		trng->session_close_pending = true;
+	}
 
 	return ret;
 }
@@ -242,6 +248,16 @@ static int exynos9810_trng_read(struct hwrng *rng, void *data, size_t max,
 
 	mutex_lock(&trng->session_lock);
 
+	/*
+	 * Do not request more data from a session whose previous EXIT failed.
+	 * Once it is closed, this read may safely start a fresh session.
+	 */
+	if (trng->session_close_pending) {
+		ret = exynos9810_trng_close(trng, wait);
+		if (ret)
+			goto out_unlock;
+	}
+
 	if (!trng->session_open) {
 		ret = exynos9810_trng_smc_call(trng, HWRNG_INIT, &res, wait);
 		if (ret) {
@@ -254,10 +270,14 @@ static int exynos9810_trng_read(struct hwrng *rng, void *data, size_t max,
 				exit_ret = exynos9810_trng_smc_call(trng,
 							   HWRNG_EXIT,
 							   &res, wait);
-				if (exit_ret)
+				if (exit_ret) {
+					trng->session_open = true;
+					trng->session_close_pending = true;
+					ret = exit_ret;
 					dev_err_ratelimited(trng->dev,
 						"Failed to close RNG session after INIT health-test failure: %d\n",
 						exit_ret);
+				}
 			}
 			memzero_explicit(&res, sizeof(res));
 			goto out_unlock;
