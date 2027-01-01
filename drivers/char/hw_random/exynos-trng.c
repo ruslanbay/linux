@@ -316,33 +316,35 @@ static int exynos_trng_probe(struct platform_device *pdev)
 			return PTR_ERR(trng->mem);
 	}
 
-	pm_runtime_enable(&pdev->dev);
-	ret = pm_runtime_resume_and_get(&pdev->dev);
-	if (ret < 0) {
-		dev_err(&pdev->dev, "Could not get runtime PM.\n");
-		goto err_pm_get;
-	}
-
 	if (!(trng->flags & EXYNOS9810_SMC)) {
+		pm_runtime_enable(&pdev->dev);
+		ret = pm_runtime_resume_and_get(&pdev->dev);
+		if (ret < 0) {
+			dev_err(&pdev->dev, "Could not get runtime PM.\n");
+			goto err_pm_disable;
+		}
+
 		trng->clk = devm_clk_get_enabled(&pdev->dev, "secss");
 		if (IS_ERR(trng->clk)) {
 			ret = dev_err_probe(&pdev->dev, PTR_ERR(trng->clk),
 					    "Could not get clock\n");
-			goto err_clock;
+			goto err_pm_put;
 		}
 
 		trng->pclk = devm_clk_get_optional_enabled(&pdev->dev, "pclk");
 		if (IS_ERR(trng->pclk)) {
 			ret = dev_err_probe(&pdev->dev, PTR_ERR(trng->pclk),
 					    "Could not get pclk\n");
-			goto err_clock;
+			goto err_pm_put;
 		}
 	}
 
 	ret = devm_hwrng_register(&pdev->dev, &trng->rng);
 	if (ret) {
 		dev_err(&pdev->dev, "Could not register hwrng device.\n");
-		goto err_clock;
+		if (!(trng->flags & EXYNOS9810_SMC))
+			goto err_pm_put;
+		return ret;
 	}
 
 	if (trng->flags & EXYNOS9810_SMC)
@@ -353,10 +355,9 @@ static int exynos_trng_probe(struct platform_device *pdev)
 
 	return 0;
 
-err_clock:
+err_pm_put:
 	pm_runtime_put_noidle(&pdev->dev);
-
-err_pm_get:
+err_pm_disable:
 	pm_runtime_disable(&pdev->dev);
 
 	return ret;
@@ -366,8 +367,10 @@ static void exynos_trng_remove(struct platform_device *pdev)
 {
 	struct exynos_trng_dev *trng = platform_get_drvdata(pdev);
 
-	if ((trng->flags & EXYNOS_SMC) &&
-	    !(trng->flags & EXYNOS9810_SMC)) {
+	if (trng->flags & EXYNOS9810_SMC)
+		return;
+
+	if (trng->flags & EXYNOS_SMC) {
 		struct arm_smccc_res res;
 
 		arm_smccc_smc(SMC_CMD_RANDOM, HWRNG_EXIT, 0, 0, 0, 0, 0, 0,
@@ -383,8 +386,10 @@ static int exynos_trng_suspend(struct device *dev)
 	struct exynos_trng_dev *trng = dev_get_drvdata(dev);
 	struct arm_smccc_res res;
 
-	if ((trng->flags & EXYNOS_SMC) &&
-	    !(trng->flags & EXYNOS9810_SMC)) {
+	if (trng->flags & EXYNOS9810_SMC)
+		return 0;
+
+	if (trng->flags & EXYNOS_SMC) {
 		arm_smccc_smc(SMC_CMD_RANDOM, HWRNG_EXIT, 0, 0, 0, 0, 0, 0,
 			      &res);
 		if (res.a0 != HWRNG_RET_OK)
@@ -401,14 +406,16 @@ static int exynos_trng_resume(struct device *dev)
 	struct exynos_trng_dev *trng = dev_get_drvdata(dev);
 	int ret;
 
+	if (trng->flags & EXYNOS9810_SMC)
+		return 0;
+
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0) {
 		dev_err(dev, "Could not get runtime PM.\n");
 		return ret;
 	}
 
-	if ((trng->flags & EXYNOS_SMC) &&
-	    !(trng->flags & EXYNOS9810_SMC)) {
+	if (trng->flags & EXYNOS_SMC) {
 		struct arm_smccc_res res;
 
 		arm_smccc_smc(SMC_CMD_RANDOM, HWRNG_RESUME, 0, 0, 0, 0, 0, 0,
