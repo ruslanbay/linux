@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: (GPL-2.0 OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/rng/samsung,exynos9810-trng.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Exynos9810 Secure World True Random Number Generator
+
+maintainers:
+  - Krzysztof Kozlowski <krzk@kernel.org>
+  - Łukasz Stelmach <l.stelmach@samsung.com>
+
+description: |
+  The Exynos9810 true random number generator is controlled by Samsung
+  Secure World firmware through the CryptoManager SMC interface. Secure
+  World manages the RNG hardware and its clocks; Linux does not access
+  its registers or acquire its clocks directly.
+
+properties:
+  compatible:
+    const: samsung,exynos9810-trng
+
+required:
+  - compatible
+
+additionalProperties: false
+
+examples:
+  - |
+    / {
+        firmware {
+            rng {
+                compatible = "samsung,exynos9810-trng";
+            };
+        };
+    };
