@@ -20,6 +20,7 @@
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
@@ -67,7 +68,12 @@
 
 /* SMC_CMD_RANDOM: return values */
 #define HWRNG_RET_OK			0x0
+#define HWRNG_RET_INVALID_ERROR		0x1
 #define HWRNG_RET_RETRY_ERROR		0x2
+#define HWRNG_RET_INVALID_FLAG_ERROR	0x3
+#define HWRNG_RET_TEST_ERROR		0x4
+#define HWRNG_RET_START_UP_TEST_DONE	0x5
+#define HWRNG_RET_TEST_KAT_ERROR	0xc
 
 #define HWRNG_MAX_TRIES			100
 
@@ -77,6 +83,8 @@ struct exynos_trng_dev {
 	struct clk	*clk;	/* operating clock */
 	struct clk	*pclk;	/* bus clock */
 	struct hwrng	rng;
+	struct mutex	session_lock;
+	bool		session_open;
 	unsigned long	flags;
 };
 
@@ -149,13 +157,23 @@ static int exynos9810_trng_smc_call(struct exynos_trng_dev *trng,
 			return 0;
 
 		if (res->a0 != HWRNG_RET_RETRY_ERROR) {
-			if ((s32)res->a0 == SMCCC_RET_NOT_SUPPORTED)
+			switch (res->a0) {
+			case HWRNG_RET_TEST_ERROR:
+			case HWRNG_RET_TEST_KAT_ERROR:
 				dev_err_ratelimited(trng->dev,
-					    "Secure World RNG SMC is not supported; check that LDFW is loaded\n");
-			else
-				dev_err_ratelimited(trng->dev,
-					    "Secure World RNG operation %#lx failed with status %#lx\n",
-					    operation, res->a0);
+						    "Secure World RNG health test failed during operation %#lx\\n",
+						    operation);
+				break;
+			default:
+				if ((s32)res->a0 == SMCCC_RET_NOT_SUPPORTED)
+					dev_err_ratelimited(trng->dev,
+						    "Secure World RNG SMC is not supported; check that LDFW is loaded\\n");
+				else
+					dev_err_ratelimited(trng->dev,
+						    "Secure World RNG operation %#lx failed with status %#lx\\n",
+						    operation, res->a0);
+				break;
+			}
 
 			return -EIO;
 		}
@@ -173,6 +191,42 @@ static int exynos9810_trng_smc_call(struct exynos_trng_dev *trng,
 	return -ETIMEDOUT;
 }
 
+/*
+ * Called with session_lock held. Keep session_open set if firmware refuses
+ * to close the session so the next read can continue it rather than issuing
+ * another INIT against an already-open firmware session.
+ */
+static int exynos9810_trng_close(struct exynos_trng_dev *trng, bool wait)
+{
+	struct arm_smccc_res res;
+	int ret;
+
+	if (!trng->session_open)
+		return 0;
+
+	ret = exynos9810_trng_smc_call(trng, HWRNG_EXIT, &res, wait);
+	memzero_explicit(&res, sizeof(res));
+	if (!ret)
+		trng->session_open = false;
+
+	return ret;
+}
+
+static void exynos9810_trng_cleanup(struct hwrng *rng)
+{
+	struct exynos_trng_dev *trng = (struct exynos_trng_dev *)rng->priv;
+	int ret;
+
+	mutex_lock(&trng->session_lock);
+	ret = exynos9810_trng_close(trng, true);
+	mutex_unlock(&trng->session_lock);
+
+	if (ret)
+		dev_err(trng->dev,
+			"Failed to close Secure World RNG session during cleanup: %d\\n",
+			ret);
+}
+
 static int exynos9810_trng_read(struct hwrng *rng, void *data, size_t max,
 				bool wait)
 {
@@ -181,7 +235,7 @@ static int exynos9810_trng_read(struct hwrng *rng, void *data, size_t max,
 	u32 sample[2];
 	size_t copied = 0;
 	size_t len;
-	int ret, exit_ret;
+	int ret = 0, exit_ret;
 
 	if (!max)
 		return 0;
@@ -189,9 +243,31 @@ static int exynos9810_trng_read(struct hwrng *rng, void *data, size_t max,
 	if (!data || max > INT_MAX)
 		return -EINVAL;
 
-	ret = exynos9810_trng_smc_call(trng, HWRNG_INIT, &res, wait);
-	if (ret)
-		return ret;
+	mutex_lock(&trng->session_lock);
+
+	if (!trng->session_open) {
+		ret = exynos9810_trng_smc_call(trng, HWRNG_INIT, &res, wait);
+		if (ret) {
+			/*
+			 * Samsung's driver attempts EXIT after a health-test
+			 * failure during INIT as well.
+			 */
+			if (res.a0 == HWRNG_RET_TEST_ERROR ||
+			    res.a0 == HWRNG_RET_TEST_KAT_ERROR) {
+				exit_ret = exynos9810_trng_smc_call(trng,
+							   HWRNG_EXIT,
+							   &res, wait);
+				if (exit_ret)
+					dev_err_ratelimited(trng->dev,
+						"Failed to close RNG session after INIT health-test failure: %d\\n",
+						exit_ret);
+			}
+			memzero_explicit(&res, sizeof(res));
+			goto out_unlock;
+		}
+
+		trng->session_open = true;
+	}
 
 	while (copied < max) {
 		ret = exynos9810_trng_smc_call(trng, HWRNG_GET_DATA, &res, wait);
@@ -207,24 +283,25 @@ static int exynos9810_trng_read(struct hwrng *rng, void *data, size_t max,
 		copied += len;
 	}
 
-	/*
-	 * Once INIT succeeds, session cleanup is mandatory. Retry EXIT even for
-	 * nonblocking reads: leaving the firmware session open would interfere
-	 * with later requests. Data acquisition itself still respects @wait.
-	 */
-	exit_ret = exynos9810_trng_smc_call(trng, HWRNG_EXIT, &res, true);
 	memzero_explicit(&res, sizeof(res));
-	if (exit_ret)
-		return exit_ret;
 
-	/* Return already received data if the source became temporarily busy. */
-	if (ret == -EAGAIN || (ret == -ETIMEDOUT && copied))
-		return copied;
+	/*
+	 * Keep nonblocking reads nonblocking. If EXIT asks for a retry, retain
+	 * session_open and resume/close that same session on the next read.
+	 */
+	exit_ret = exynos9810_trng_close(trng, wait);
+	if (exit_ret) {
+		ret = exit_ret;
+		goto out_unlock;
+	}
 
-	if (ret)
-		return ret;
+	/* A partial read is valid when the source becomes temporarily busy. */
+	if (!ret || ret == -EAGAIN || (ret == -ETIMEDOUT && copied))
+		ret = copied;
 
-	return copied;
+out_unlock:
+	mutex_unlock(&trng->session_lock);
+	return ret;
 }
 
 static int exynos_trng_init_reg(struct hwrng *rng)
@@ -302,7 +379,9 @@ static int exynos_trng_probe(struct platform_device *pdev)
 	trng->rng.priv = (unsigned long)trng;
 
 	if (trng->flags & EXYNOS9810_SMC) {
+		mutex_init(&trng->session_lock);
 		trng->rng.read = exynos9810_trng_read;
+		trng->rng.cleanup = exynos9810_trng_cleanup;
 		trng->rng.quality = 500;
 	} else if (trng->flags & EXYNOS_SMC) {
 		trng->rng.init = exynos_trng_init_smc;
@@ -385,9 +464,14 @@ static int exynos_trng_suspend(struct device *dev)
 {
 	struct exynos_trng_dev *trng = dev_get_drvdata(dev);
 	struct arm_smccc_res res;
+	int ret;
 
-	if (trng->flags & EXYNOS9810_SMC)
-		return 0;
+	if (trng->flags & EXYNOS9810_SMC) {
+		mutex_lock(&trng->session_lock);
+		ret = exynos9810_trng_close(trng, true);
+		mutex_unlock(&trng->session_lock);
+		return ret;
+	}
 
 	if (trng->flags & EXYNOS_SMC) {
 		arm_smccc_smc(SMC_CMD_RANDOM, HWRNG_EXIT, 0, 0, 0, 0, 0, 0,
@@ -443,7 +527,7 @@ static const struct of_device_id exynos_trng_dt_match[] = {
 		.data = (void *)EXYNOS_SMC,
 	}, {
 		.compatible = "samsung,exynos9810-trng",
-		.data = (void *)(EXYNOS_SMC | EXYNOS9810_SMC),
+		.data = (void *)EXYNOS9810_SMC,
 	},
 	{ },
 };
