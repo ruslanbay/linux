@@ -161,16 +161,16 @@ static int exynos9810_trng_smc_call(struct exynos_trng_dev *trng,
 			case HWRNG_RET_TEST_ERROR:
 			case HWRNG_RET_TEST_KAT_ERROR:
 				dev_err_ratelimited(trng->dev,
-						    "Secure World RNG health test failed during operation %#lx\\n",
+						    "Secure World RNG health test failed during operation %#lx\n",
 						    operation);
 				break;
 			default:
 				if ((s32)res->a0 == SMCCC_RET_NOT_SUPPORTED)
 					dev_err_ratelimited(trng->dev,
-						    "Secure World RNG SMC is not supported; check that LDFW is loaded\\n");
+						    "Secure World RNG SMC is not supported; check that LDFW is loaded\n");
 				else
 					dev_err_ratelimited(trng->dev,
-						    "Secure World RNG operation %#lx failed with status %#lx\\n",
+						    "Secure World RNG operation %#lx failed with status %#lx\n",
 						    operation, res->a0);
 				break;
 			}
@@ -223,7 +223,7 @@ static void exynos9810_trng_cleanup(struct hwrng *rng)
 
 	if (ret)
 		dev_err(trng->dev,
-			"Failed to close Secure World RNG session during cleanup: %d\\n",
+			"Failed to close Secure World RNG session during cleanup: %d\n",
 			ret);
 }
 
@@ -259,7 +259,7 @@ static int exynos9810_trng_read(struct hwrng *rng, void *data, size_t max,
 							   &res, wait);
 				if (exit_ret)
 					dev_err_ratelimited(trng->dev,
-						"Failed to close RNG session after INIT health-test failure: %d\\n",
+						"Failed to close RNG session after INIT health-test failure: %d\n",
 						exit_ret);
 			}
 			memzero_explicit(&res, sizeof(res));
