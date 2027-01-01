@@ -9,6 +9,7 @@
 #ifndef __MAX77705_CHARGER_H
 #define __MAX77705_CHARGER_H __FILE__
 
+#include <linux/mutex.h>
 #include <linux/regmap.h>
 
 /* MAX77705_CHG_REG_CHG_INT */
@@ -235,6 +236,9 @@ struct max77705_charger_data {
 	struct delayed_work	temp_work;	/* the hot-battery charge stop */
 	bool			bat_hot;	/* charging stopped for the heat */
 	bool			bat_cold;	/* charging stopped for the cold */
+	/* Serializes thermal/userspace charge policy and MODE's charger bit. */
+	struct mutex		chg_lock;
+	bool			inhibited;	/* userspace charge_behaviour request */
 	int			zone_misses;	/* looks without the battery zone */
 	bool			unbinding;	/* no more temperature checks */
 	bool			initialized;	/* properties are safe to query */
