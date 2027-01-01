@@ -919,9 +919,10 @@ static int max77705_battery_mc(int *mc)
  * battery,temp_high_recovery_normal). A board may stop sooner, with its own
  * <stop resume> in maxim,battery-hot-stop-millicelsius (never above 50.0 C),
  * and stop in the cold as well with maxim,battery-cold-stop-millicelsius:
- * at or below its first value, again from its second. Charging stops through
- * CHG_EN only: the input keeps running the phone. Looked at every 10 s while
- * an input is online; the input interrupts start it again. A board without
+ * at or below its first value, again from its second. Charging stops by
+ * clearing MODE's charger bit, leaving the buck enabled to run the phone
+ * from the input. Looked at every 10 s while an input is online; the input
+ * interrupts start the temperature check again. A board without
  * the zone gets no stop, and one warning.
  */
 static void max77705_temp_work(struct work_struct *work)
