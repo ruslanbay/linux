@@ -303,9 +303,6 @@ static void max77705_charger_stop(void *data)
 	int ret;
 
 	WRITE_ONCE(chg->unbinding, true);
-	disable_irq(chg->chgin_irq);
-	disable_irq(chg->wcin_irq);
-	cancel_work_sync(&chg->chgin_work);
 	cancel_delayed_work_sync(&chg->temp_work);
 	cancel_delayed_work_sync(&chg->wcin_work);
 
@@ -370,18 +367,17 @@ static int max77705_get_charge_type(struct max77705_charger_data *chg, int *val)
 	unsigned int reg_data, mode;
 	int ret;
 
-	mutex_lock(&chg->chg_lock);
 	ret = regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
 	if (ret)
-		goto out;
+		return ret;
 	if (!(mode & MAX77705_CHG_MASK)) {
 		*val = POWER_SUPPLY_CHARGE_TYPE_NONE;
-		goto out;
+		return 0;
 	}
 
 	ret = regmap_read(regmap, MAX77705_CHG_REG_DETAILS_01, &reg_data);
 	if (ret)
-		goto out;
+		return ret;
 	reg_data &= MAX77705_CHG_DTLS;
 
 	switch (reg_data) {
@@ -394,9 +390,8 @@ static int max77705_get_charge_type(struct max77705_charger_data *chg, int *val)
 		*val = POWER_SUPPLY_CHARGE_TYPE_NONE;
 		break;
 	}
-out:
-	mutex_unlock(&chg->chg_lock);
-	return ret;
+
+	return 0;
 }
 
 static int max77705_get_status(struct max77705_charger_data *chg, int *val)
@@ -405,22 +400,21 @@ static int max77705_get_status(struct max77705_charger_data *chg, int *val)
 	unsigned int reg_data, mode;
 	int ret;
 
-	mutex_lock(&chg->chg_lock);
 	ret = regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
 	if (ret)
-		goto out;
+		return ret;
 	if (!(mode & MAX77705_CHG_MASK)) {
 		ret = regmap_read(regmap, MAX77705_CHG_REG_INT_OK, &reg_data);
 		if (ret)
-			goto out;
+			return ret;
 		*val = reg_data & (MAX77705_CHGIN_OK | MAX77705_WCIN_OK) ?
 		       POWER_SUPPLY_STATUS_NOT_CHARGING : POWER_SUPPLY_STATUS_DISCHARGING;
-		goto out;
+		return 0;
 	}
 
 	ret = regmap_read(regmap, MAX77705_CHG_REG_DETAILS_01, &reg_data);
 	if (ret)
-		goto out;
+		return ret;
 	reg_data &= MAX77705_CHG_DTLS;
 
 	switch (reg_data) {
@@ -448,9 +442,8 @@ static int max77705_get_status(struct max77705_charger_data *chg, int *val)
 		*val = POWER_SUPPLY_STATUS_UNKNOWN;
 		break;
 	}
-out:
-	mutex_unlock(&chg->chg_lock);
-	return ret;
+
+	return 0;
 }
 
 static int max77705_get_vbus_state(struct regmap *regmap, int *value)
@@ -926,7 +919,7 @@ static void max77705_temp_work(struct work_struct *work)
 	int stop_mc = MAX77705_BAT_STOP_MC, resume_mc = MAX77705_BAT_RESUME_MC;
 	int cold_mc = INT_MIN, warm_mc = INT_MIN;
 	bool old_hot, old_cold, want_hot, want_cold;
-	bool was_stopped, will_stop, flags_changed, old_on, new_on;
+	bool was_stopped, will_stop, flags_changed;
 	unsigned int ok;
 	u32 t[2];
 	int mc, ret;
@@ -981,12 +974,9 @@ static void max77705_temp_work(struct work_struct *work)
 	will_stop = want_hot || want_cold;
 	flags_changed = old_hot != want_hot || old_cold != want_cold;
 
-	old_on = !old_hot && !old_cold && !chg->inhibited;
-	new_on = !want_hot && !want_cold && !chg->inhibited;
-
 	chg->bat_hot = want_hot;
 	chg->bat_cold = want_cold;
-	if (old_on != new_on) {
+	if (flags_changed) {
 		ret = max77705_update_charging_locked(chg);
 		if (ret) {
 			chg->bat_hot = old_hot;
@@ -1387,11 +1377,7 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	/* before its interrupt: from here on only the interrupt work looks */
 	max77705_chgin_check(chg);
 
-	chg->chgin_irq = regmap_irq_get_virq(irq_data, MAX77705_CHGIN_I);
-	if (chg->chgin_irq < 0)
-		return chg->chgin_irq;
-
-	ret = devm_request_threaded_irq(dev, chg->chgin_irq,
+	ret = devm_request_threaded_irq(dev, regmap_irq_get_virq(irq_data, MAX77705_CHGIN_I),
 					NULL, max77705_chgin_irq,
 					IRQF_TRIGGER_NONE,
 					"chgin-irq", chg);
@@ -1407,11 +1393,7 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	if (ret)
 		return ret;
 
-	chg->wcin_irq = regmap_irq_get_virq(irq_data, MAX77705_WCIN_I);
-	if (chg->wcin_irq < 0)
-		return chg->wcin_irq;
-
-	ret = devm_request_threaded_irq(dev, chg->wcin_irq,
+	ret = devm_request_threaded_irq(dev, regmap_irq_get_virq(irq_data, MAX77705_WCIN_I),
 					NULL, max77705_wcin_irq,
 					IRQF_TRIGGER_NONE,
 					"wcin-irq", chg);
