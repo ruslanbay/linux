@@ -23,6 +23,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
+#include <linux/string.h>
 
 #define EXYNOS_TRNG_CLKDIV		0x0
 
@@ -47,6 +48,7 @@
 
 /* Driver feature flags */
 #define EXYNOS_SMC			BIT(0)
+#define EXYNOS9810_SMC			BIT(1)
 
 #define EXYNOS_SMC_CALL_VAL(func_num)			\
 	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,		\
@@ -129,6 +131,101 @@ static int exynos_trng_do_read_smc(struct hwrng *rng, void *data, size_t max,
 	return copied;
 }
 
+/*
+ * Exynos9810 Secure World owns the RNG clocks and hardware session.
+ * A session is opened and closed for each read.
+ */
+static int exynos9810_trng_smc_call(struct exynos_trng_dev *trng,
+				    unsigned long operation,
+				    struct arm_smccc_res *res,
+				    bool wait)
+{
+	int attempt;
+
+	for (attempt = 0; attempt < HWRNG_MAX_TRIES; attempt++) {
+		arm_smccc_smc(SMC_CMD_RANDOM, operation, 0, 0, 0, 0, 0, 0, res);
+
+		if (res->a0 == HWRNG_RET_OK)
+			return 0;
+
+		if (res->a0 != HWRNG_RET_RETRY_ERROR) {
+			if ((long)res->a0 == -1)
+				dev_err(trng->dev,
+					"Secure World RNG SMC is not supported; check that LDFW is loaded\n");
+			else
+				dev_err(trng->dev,
+					"Secure World RNG operation %#lx failed with status %#lx\n",
+					operation, res->a0);
+
+			return -EIO;
+		}
+
+		if (!wait)
+			return -EAGAIN;
+
+		if (attempt + 1 < HWRNG_MAX_TRIES)
+			usleep_range(50, 100);
+	}
+
+	return -ETIMEDOUT;
+}
+
+static int exynos9810_trng_read(struct hwrng *rng, void *data, size_t max,
+				bool wait)
+{
+	struct exynos_trng_dev *trng = (struct exynos_trng_dev *)rng->priv;
+	struct arm_smccc_res res;
+	u32 sample[2];
+	size_t copied = 0;
+	size_t len;
+	int ret, exit_ret;
+
+	if (!max)
+		return 0;
+
+	if (!data || max > INT_MAX)
+		return -EINVAL;
+
+	ret = exynos9810_trng_smc_call(trng, HWRNG_INIT, &res, wait);
+	if (ret)
+		return ret;
+
+	while (copied < max) {
+		ret = exynos9810_trng_smc_call(trng, HWRNG_GET_DATA, &res, wait);
+		if (ret)
+			break;
+
+		sample[0] = (u32)res.a2;
+		sample[1] = (u32)res.a3;
+		len = min_t(size_t, sizeof(sample), max - copied);
+		memcpy((u8 *)data + copied, sample, len);
+		memzero_explicit(sample, sizeof(sample));
+		memzero_explicit(&res, sizeof(res));
+		copied += len;
+	}
+
+	/*
+	 * Once INIT succeeds, always close the session. For nonblocking reads,
+	 * EXIT is attempted without waiting, preserving the HWRNG wait contract.
+	 */
+	exit_ret = exynos9810_trng_smc_call(trng, HWRNG_EXIT, &res, wait);
+	memzero_explicit(&res, sizeof(res));
+	if (exit_ret) {
+		dev_err(trng->dev, "failed to close Secure World RNG session: %d\n",
+			exit_ret);
+		return exit_ret;
+	}
+
+	/* Return already received data if the source became temporarily busy. */
+	if (ret == -EAGAIN || (ret == -ETIMEDOUT && copied))
+		return copied;
+
+	if (ret)
+		return ret;
+
+	return copied;
+}
+
 static int exynos_trng_init_reg(struct hwrng *rng)
 {
 	struct exynos_trng_dev *trng = (struct exynos_trng_dev *)rng->priv;
@@ -201,7 +298,10 @@ static int exynos_trng_probe(struct platform_device *pdev)
 
 	trng->rng.priv = (unsigned long)trng;
 
-	if (trng->flags & EXYNOS_SMC) {
+	if (trng->flags & EXYNOS9810_SMC) {
+		trng->rng.read = exynos9810_trng_read;
+		trng->rng.quality = 500;
+	} else if (trng->flags & EXYNOS_SMC) {
 		trng->rng.init = exynos_trng_init_smc;
 		trng->rng.read = exynos_trng_do_read_smc;
 	} else {
@@ -220,18 +320,20 @@ static int exynos_trng_probe(struct platform_device *pdev)
 		goto err_pm_get;
 	}
 
-	trng->clk = devm_clk_get_enabled(&pdev->dev, "secss");
-	if (IS_ERR(trng->clk)) {
-		ret = dev_err_probe(&pdev->dev, PTR_ERR(trng->clk),
-				    "Could not get clock\n");
-		goto err_clock;
-	}
+	if (!(trng->flags & EXYNOS9810_SMC)) {
+		trng->clk = devm_clk_get_enabled(&pdev->dev, "secss");
+		if (IS_ERR(trng->clk)) {
+			ret = dev_err_probe(&pdev->dev, PTR_ERR(trng->clk),
+					    "Could not get clock\n");
+			goto err_clock;
+		}
 
-	trng->pclk = devm_clk_get_optional_enabled(&pdev->dev, "pclk");
-	if (IS_ERR(trng->pclk)) {
-		ret = dev_err_probe(&pdev->dev, PTR_ERR(trng->pclk),
-				    "Could not get pclk\n");
-		goto err_clock;
+		trng->pclk = devm_clk_get_optional_enabled(&pdev->dev, "pclk");
+		if (IS_ERR(trng->pclk)) {
+			ret = dev_err_probe(&pdev->dev, PTR_ERR(trng->pclk),
+					    "Could not get pclk\n");
+			goto err_clock;
+		}
 	}
 
 	ret = devm_hwrng_register(&pdev->dev, &trng->rng);
@@ -257,7 +359,8 @@ static void exynos_trng_remove(struct platform_device *pdev)
 {
 	struct exynos_trng_dev *trng = platform_get_drvdata(pdev);
 
-	if (trng->flags & EXYNOS_SMC) {
+	if ((trng->flags & EXYNOS_SMC) &&
+	    !(trng->flags & EXYNOS9810_SMC)) {
 		struct arm_smccc_res res;
 
 		arm_smccc_smc(SMC_CMD_RANDOM, HWRNG_EXIT, 0, 0, 0, 0, 0, 0,
@@ -273,7 +376,8 @@ static int exynos_trng_suspend(struct device *dev)
 	struct exynos_trng_dev *trng = dev_get_drvdata(dev);
 	struct arm_smccc_res res;
 
-	if (trng->flags & EXYNOS_SMC) {
+	if ((trng->flags & EXYNOS_SMC) &&
+	    !(trng->flags & EXYNOS9810_SMC)) {
 		arm_smccc_smc(SMC_CMD_RANDOM, HWRNG_EXIT, 0, 0, 0, 0, 0, 0,
 			      &res);
 		if (res.a0 != HWRNG_RET_OK)
@@ -296,7 +400,8 @@ static int exynos_trng_resume(struct device *dev)
 		return ret;
 	}
 
-	if (trng->flags & EXYNOS_SMC) {
+	if ((trng->flags & EXYNOS_SMC) &&
+	    !(trng->flags & EXYNOS9810_SMC)) {
 		struct arm_smccc_res res;
 
 		arm_smccc_smc(SMC_CMD_RANDOM, HWRNG_RESUME, 0, 0, 0, 0, 0, 0,
@@ -322,6 +427,9 @@ static const struct of_device_id exynos_trng_dt_match[] = {
 	}, {
 		.compatible = "samsung,exynos850-trng",
 		.data = (void *)EXYNOS_SMC,
+	}, {
+		.compatible = "samsung,exynos9810-trng",
+		.data = (void *)(EXYNOS_SMC | EXYNOS9810_SMC),
 	},
 	{ },
 };
